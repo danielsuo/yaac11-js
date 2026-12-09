@@ -1,53 +1,153 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <title>YAAC - Yet Another Asteroids Clone</title>
-  <link rel="icon" href="data:,">
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      background: #000;
-      overflow: hidden;
-      overscroll-behavior: none;
-      touch-action: none;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      user-select: none;
-      -webkit-user-select: none;
-      -webkit-touch-callout: none;
-      -webkit-tap-highlight-color: transparent;
-    }
-    #game {
-      display: block;
-      background: #000;
-      touch-action: none;
-      -webkit-touch-callout: none;
-      -webkit-tap-highlight-color: transparent;
-    }
-    #status {
-      position: fixed;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: #66f;
-      font: 14px/1.4 monospace;
-      pointer-events: none;
-    }
-    #status[hidden] {
-      display: none;
-    }
-  </style>
+  <title>Y.A.A.C.</title>
+  <link rel="icon" type="image/png" href="./data/icons/mainicon.png">
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <canvas id="game" width="1024" height="768"></canvas>
-  <div id="status">Loading YAAC 0.1.1...</div>
+  <div id="desktop" class="win95-desktop">
+    <!-- Authentic 1996 Borland Delphi 1 TGameForm (ClientWidth=616, ClientHeight=433 at Normal Size) -->
+    <div id="game-window" class="win95-window" role="application" aria-label="Y.A.A.C. Version 1.1">
+      <div id="title-bar" class="win95-titlebar">
+        <div class="win95-title-left">
+          <img src="./data/icons/mainicon.png" alt="" class="win95-title-icon" width="16" height="16">
+          <span id="window-caption" class="win95-title-text">&nbsp;Y.A.A.C.</span>
+        </div>
+        <div class="win95-title-buttons">
+          <button type="button" id="btn-win-min" class="win95-caption-btn" title="Half Size" aria-label="Half Size">
+            <span class="win95-glyph-min"></span>
+          </button>
+          <button type="button" id="btn-win-max" class="win95-caption-btn" title="Maximize" aria-label="Maximize">
+            <span class="win95-glyph-max"></span>
+          </button>
+          <button type="button" id="btn-win-close" class="win95-caption-btn win95-caption-close" title="Close" aria-label="Close">
+            <span class="win95-glyph-close"></span>
+          </button>
+        </div>
+      </div>
+
+      <!-- TMainMenu: Game | Window | Options | Help -->
+      <div id="menu-bar" class="win95-menubar" role="menubar">
+        <div class="win95-menu" data-menu="game">
+          <button type="button" class="win95-menu-trigger" role="menuitem" aria-haspopup="true" aria-expanded="false" data-hint="File and Game Operations"><u>G</u>ame</button>
+          <div class="win95-menu-popup" role="menu">
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="new" data-hint="Start a brand new game"><span class="mi-check"></span><span class="mi-label"><u>N</u>ew</span><span class="mi-accel">Ctrl+N</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="open" data-hint="Load a game from disk"><span class="mi-check"></span><span class="mi-label"><u>O</u>pen...</span><span class="mi-accel">Ctrl+O</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="save" data-hint="Save the current game to disk"><span class="mi-check"></span><span class="mi-label"><u>S</u>ave</span><span class="mi-accel">Ctrl+S</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="saveAs" data-hint="Save the current game under a new name"><span class="mi-check"></span><span class="mi-label">Save <u>A</u>s...</span><span class="mi-accel">Ctrl+A</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="pause" data-hint="Pause the game"><span class="mi-check"></span><span class="mi-label"><u>P</u>ause</span><span class="mi-accel">F3</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="quit" data-hint="Quit this game, return to title"><span class="mi-check"></span><span class="mi-label"><u>Q</u>uit</span><span class="mi-accel">Ctrl+Q</span></button>
+            <div class="win95-menu-sep" role="separator"></div>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="highScores"><span class="mi-check"></span><span class="mi-label"><u>H</u>igh Scores</span><span class="mi-accel"></span></button>
+            <div class="win95-menu-sep" role="separator"></div>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="exit" data-hint="Exit YAAC"><span class="mi-check"></span><span class="mi-label">E<u>x</u>it</span><span class="mi-accel">Ctrl+X</span></button>
+          </div>
+        </div>
+
+        <div class="win95-menu" data-menu="window">
+          <button type="button" class="win95-menu-trigger" role="menuitem" aria-haspopup="true" aria-expanded="false" data-hint="Change the Game Display"><u>W</u>indow</button>
+          <div class="win95-menu-popup" role="menu">
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="halfSize"><span class="mi-check"></span><span class="mi-label"><u>H</u>alf Size</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="normalSize"><span class="mi-check"></span><span class="mi-label"><u>N</u>ormal Size</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="correctAspect"><span class="mi-check"></span><span class="mi-label"><u>C</u>orrect Aspect</span><span class="mi-accel"></span></button>
+          </div>
+        </div>
+
+        <div class="win95-menu" data-menu="options">
+          <button type="button" class="win95-menu-trigger" role="menuitem" aria-haspopup="true" aria-expanded="false"><u>O</u>ptions</button>
+          <div class="win95-menu-popup" role="menu">
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="sound"><span class="mi-check"></span><span class="mi-label"><u>M</u>usic / Sound...</span><span class="mi-accel">Ctrl+V</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="cheats"><span class="mi-check"></span><span class="mi-label"><u>C</u>heats...</span><span class="mi-accel">Ctrl+C</span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="keyboard"><span class="mi-check"></span><span class="mi-label"><u>K</u>eyboard...</span><span class="mi-accel"></span></button>
+            <div class="win95-menu-sep" role="separator"></div>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="drawThrust"><span class="mi-check"></span><span class="mi-label"><u>1</u>. Draw Thrust</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="drawFireball"><span class="mi-check"></span><span class="mi-label"><u>2</u>. Draw Fireballs</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="drawShrapnel"><span class="mi-check"></span><span class="mi-label"><u>3</u>. Draw Shrapnel</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="drawStatus"><span class="mi-check"></span><span class="mi-label"><u>4</u>. Draw Status</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="drawStarfield"><span class="mi-check"></span><span class="mi-label"><u>5</u>. Draw Starfield</span><span class="mi-accel"></span></button>
+          </div>
+        </div>
+
+        <div class="win95-menu" data-menu="help">
+          <button type="button" class="win95-menu-trigger" role="menuitem" aria-haspopup="true" aria-expanded="false" data-hint="Help and Other Information"><u>H</u>elp</button>
+          <div class="win95-menu-popup" role="menu">
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="helpContents"><span class="mi-check"></span><span class="mi-label"><u>C</u>ontents</span><span class="mi-accel"></span></button>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="registration"><span class="mi-check"></span><span class="mi-label"><u>R</u>egistration...</span><span class="mi-accel"></span></button>
+            <div class="win95-menu-sep" role="separator"></div>
+            <a class="win95-menu-item win95-menu-link" role="menuitem" href="./webgl/" data-hint="Open the 2001 3D WebGL YAAC 0.1.1 edition"><span class="mi-check"></span><span class="mi-label"><u>3</u>D WebGL Edition (2001)</span><span class="mi-accel"></span></a>
+            <div class="win95-menu-sep" role="separator"></div>
+            <button type="button" class="win95-menu-item" role="menuitem" data-cmd="about"><span class="mi-check"></span><span class="mi-label"><u>A</u>bout...</span><span class="mi-accel"></span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Client Area: Playfield (500x400) + RightPanel (116x400), then BottomPanel (616x33) -->
+      <div id="client-area" class="yaac-client">
+        <div class="yaac-upper">
+          <div id="playfield-wrap" class="yaac-playfield">
+            <canvas id="game-canvas" width="500" height="400"></canvas>
+            <div id="loading-overlay" class="yaac-loading">Loading Y.A.A.C. v1.1...</div>
+          </div>
+
+          <!-- RightPanel: Width=116, exact DFM coordinates -->
+          <div id="right-panel" class="win95-panel-raised yaac-right-panel">
+            <div class="yaac-lbl" style="left:32px;top:8px;">SCORE</div>
+            <div id="score-panel" class="win95-panel-sunken yaac-value-panel" style="left:8px;top:32px;width:97px;height:25px;" title="Current Score">0</div>
+
+            <div id="engines-gauge" class="yaac-gauge" style="left:10px;top:96px;width:15px;height:100px;" title="Engines Energy Level" role="meter" aria-label="Engines Energy Level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="engines-fill" class="yaac-gauge-fill yaac-gauge-red"></div>
+            </div>
+            <div id="weapons-gauge" class="yaac-gauge" style="left:50px;top:96px;width:15px;height:100px;" title="Weapons Energy Level" role="meter" aria-label="Weapons Energy Level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="weapons-fill" class="yaac-gauge-fill yaac-gauge-green"></div>
+            </div>
+            <div id="shields-gauge" class="yaac-gauge" style="left:90px;top:96px;width:15px;height:100px;" title="Shields Energy Level" role="meter" aria-label="Shields Energy Level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="shields-fill" class="yaac-gauge-fill yaac-gauge-blue"></div>
+            </div>
+
+            <div class="yaac-lbl" style="left:13px;top:197px;">E</div>
+            <div class="yaac-lbl" style="left:50px;top:198px;">W</div>
+            <div class="yaac-lbl" style="left:92px;top:198px;">S</div>
+
+            <div class="yaac-lbl" style="left:16px;top:256px;">SHIPS LEFT</div>
+            <div id="ships-panel" class="win95-panel-sunken yaac-value-panel" style="left:8px;top:280px;width:97px;height:25px;" title="How many ships remaining">0</div>
+
+            <div class="yaac-lbl" style="left:32px;top:328px;">WAVE</div>
+            <div id="wave-panel" class="win95-panel-sunken yaac-value-panel" style="left:8px;top:352px;width:97px;height:25px;" title="Current Wave">0</div>
+          </div>
+        </div>
+
+        <!-- BottomPanel: Height=33, MessagePanel at Left=8 Top=8 Width=489 Height=17 -->
+        <div id="bottom-panel" class="win95-panel-raised yaac-bottom-panel">
+          <div id="message-panel" class="win95-panel-sunken yaac-message-panel" title="Useful information appears here">KEYS:    Left=spin CCW    Up=thrust     Right=spin CW    Space=fire   Shift=Shield   H=Hyperspace</div>
+        </div>
+      </div>
+
+      <!-- Subtle Win95 corner resize handle so Window -> Correct Aspect works on user-resized playfields -->
+      <div id="resize-handle" class="win95-resize-handle" aria-hidden="true"></div>
+    </div>
+
+    <!-- Modal Win95 Dialog Host (TAboutBox, THiScoreDialog, TSoundDialog, TOrderDialog, TCheatsDialog, Save/Open, Keyboard, Help) -->
+    <div id="modal-backdrop" class="win95-modal-backdrop" hidden>
+      <div id="modal-dialog" class="win95-window win95-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="win95-titlebar">
+          <div class="win95-title-left">
+            <span id="modal-title" class="win95-title-text"></span>
+          </div>
+          <div class="win95-title-buttons">
+            <button type="button" id="modal-close" class="win95-caption-btn win95-caption-close" aria-label="Close">
+              <span class="win95-glyph-close"></span>
+            </button>
+          </div>
+        </div>
+        <div id="modal-body" class="win95-dialog-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="sav-file-input" accept=".sav,application/octet-stream,application/json" hidden>
   <script type="module" src="./src/main.js"></script>
 </body>
 </html>

@@ -1,157 +1,1916 @@
-/*
- * 1:1 port of src/main.cpp + src/engine.{h,cpp}.
- * Fixed 10ms (100 Hz) simulation step, exact mouse normalization,
- * and nested level loop (0 intro -> 1 -> 2 -> ... -> finish_killed -> 0 intro).
- */
+// 100% faithful deterministic game engine for 1996 David Bollinger Y.A.A.C. v1.1.
+// Matches YAAC.EXE (seg1..seg4) instruction-for-instruction while remaining completely
+// decoupled from DOM/WebAudio for headless behavioral verification.
 
-import { SoundEngine } from './audio.js';
-import { LightPool } from './lights.js';
-import { createRng } from './math.js';
-import { createStorage } from './storage.js';
-import { STATE, World } from './world.js';
+import {
+  VIRTUAL_WIDTH,
+  VIRTUAL_HEIGHT,
+  TICK_MS,
+  DIR_COUNT,
+  STAR_COUNT,
+  ROCKSET_COUNT,
+  FADE_STEPS,
+  COS32,
+  SIN32,
+  wrapDir,
+  GameState,
+  DEFAULTS,
+  ROCK_TIERS,
+  AlienKind,
+  ALIEN_SCORES,
+  BonusKind,
+  formatKeysStatusMessage,
+  validateMagicWord,
+} from './constants.js';
+import { IndexedFramebuffer } from './assets.js';
+import { sanitizeConfig, sanitizeHighScores, sanitizeSaveData } from './storage.js';
 
-export const TICK_MS = 10;
-// Prevent spiral-of-death when a browser tab resumes from background sleep.
-const MAX_FRAME_DELTA_MS = 250;
+// Fast circle-circle overlap (seg2:3cf2): centers (x + w/2, y - h/2), dx^2 + dy^2 < (r1 + r2)^2.
+function circlesOverlap(a, b) {
+  const ax = a.x + a.width * 0.5;
+  const ay = a.y - a.height * 0.5;
+  const bx = b.x + b.width * 0.5;
+  const by = b.y - b.height * 0.5;
+  const dx = ax - bx;
+  const dy = ay - by;
+  const r = a.radius + b.radius;
+  return dx * dx + dy * dy < r * r;
+}
 
-export class Engine {
-  constructor({
-    width = 1024,
-    height = 768,
-    fullscreen = true,
-    grabmouse = true,
-    renderer = null,
-    sounds = new SoundEngine(),
-    lights = new LightPool(),
-    storage = createStorage(),
-    rng = createRng(),
-  } = {}) {
-    this.screenx = width;
-    this.screeny = height;
-    this.fullscreen = fullscreen;
-    this.grabmouse = grabmouse;
-    this.renderer = renderer;
-    this.sounds = sounds;
-    this.lights = lights;
-    this.storage = storage;
-    this.rng = rng;
+// Compute 1..32 CCW direction index from `src` center toward `dst` center (seg3:2b7d).
+// Note: screen Y grows downward while vy grows upward, so dy_math = src.cy - dst.cy.
+function directionToward(src, dst) {
+  const dx = (dst.x + dst.width * 0.5) - (src.x + src.width * 0.5);
+  const dy = (src.y - src.height * 0.5) - (dst.y - dst.height * 0.5);
+  if (dx === 0 && dy === 0) return src.dir || 1;
+  let angle = Math.atan2(dy, dx);
+  if (angle < 0) angle += 2 * Math.PI;
+  const step = Math.round((angle * DIR_COUNT) / (2 * Math.PI)) % DIR_COUNT;
+  return step + 1;
+}
 
-    this.fps = 0;
-    this.mouse = {
-      x: 0,
-      y: 0,
-      relx: 0,
-      rely: 0,
-      lbutton: false,
-      rbutton: false,
-    };
+// Shortest-arc 1-step turn toward targetDir (seg2:1b78).
+function stepDirToward(curDir, targetDir) {
+  if (curDir === targetDir) return curDir;
+  const ccw = targetDir > curDir ? targetDir - curDir : DIR_COUNT - (curDir - targetDir);
+  const cw = DIR_COUNT - ccw;
+  return ccw < cw ? wrapDir(curDir + 1) : wrapDir(curDir - 1);
+}
 
-    this.world = new World(this);
-    this._nextLevel = 0;
+// Distance between entity top-left/bottom-left origins < range (seg3:2d50).
+function isWithinRange(a, b, range) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return dx * dx + dy * dy < range * range;
+}
+
+// Euclidean distance between two entities (seg3:2e86).
+function entityDistance(a, b) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+export class YaacEngine {
+  constructor(assets, options = {}) {
+    this.assets = assets;
+    this.rng = typeof options.rng === 'function' ? options.rng : Math.random;
+    this.onSfx = typeof options.onSfx === 'function' ? options.onSfx : () => {};
+    this.onMusic = typeof options.onMusic === 'function' ? options.onMusic : () => {};
+    this.onHighScore = typeof options.onHighScore === 'function' ? options.onHighScore : () => {};
+    this.onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : () => {};
+    this.onPersist = typeof options.onPersist === 'function' ? options.onPersist : () => {};
+
+    this.config = sanitizeConfig(options.config);
+    this.highScores = sanitizeHighScores(options.highScores);
+    this.registered = validateMagicWord(this.config.magicWord);
+    this.instantTransitions = Boolean(options.instantTransitions);
+
+    this.fb = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+    this.fadeLevel = 0; // 0..64
+    // Complete full 64-step fade cleanly within ~12 ticks (~0.66s), matching Win95 palette loop feel.
+    this.fadeRate = options.fadeRate || 8;
+
+    // Master timing & FSM state
+    this.tick = 0;
     this._accumMs = 0;
-    this._lastTimestampMs = null;
+    this.state = GameState.BOOT;
+    this.modalOpen = false;
+    this.currentSaveName = '';
+    this.pendingLoadData = null;
+    this.lastHighScoreRank = 0; // 1..4 when newly achieved, else 0
+
+    // HUD & score state
+    this.score = 0;
+    this.scoreDirty = false;
+    this.ships = 0;
+    this.wave = 0;
+    this.statusMessage = formatKeysStatusMessage(this.config.keys);
+
+    // Energy pools (ds:2b1e..2b29, ds:2af6..2afb)
+    this.engMax = DEFAULTS.energyMax;
+    this.wpnMax = DEFAULTS.energyMax;
+    this.shlMax = DEFAULTS.energyMax;
+    this.engCur = 0;
+    this.wpnCur = 0;
+    this.shlCur = 0;
+    this.engRate = DEFAULTS.energyRate;
+    this.wpnRate = DEFAULTS.energyRate;
+    this.shlRate = DEFAULTS.energyRate;
+
+    // Ship equipment & physics (ds:2ada..2aff)
+    this.bultDist = DEFAULTS.bultDist;
+    this.bultSpeed = DEFAULTS.bultSpeed;
+    this.friction = DEFAULTS.friction;
+    this.autoBrake = DEFAULTS.autoBrake;
+    this.mainGuns = DEFAULTS.mainGuns;
+    this.sideGuns = DEFAULTS.sideGuns;
+    this.tailGun = DEFAULTS.tailGun;
+    this.recoilOn = DEFAULTS.recoilOn;
+    this.destructoShield = DEFAULTS.destructoShield;
+    this.repulsorShield = DEFAULTS.repulsorShield;
+    this.turboOn = false;
+    this.turboEndTick = 0;
+
+    // Per-wave flags & counters (ds:2ad6..2ad9, ds:2ba0..2ba8, ds:2a82..2a8a)
+    this.fastRocks = false;
+    this.babyRocks = false;
+    this.justMiners = false;
+    this.bonusORama = false;
+    this.rockSetIndex = 0;
+    this.shotsFired = 0;
+    this.shotsHit = 0;
+    this.lastMarksmanship = 0;
+    this.respawnEndTick = 0;
+    this.alienPhaseActive = false;
+    this.alienPhaseTicks = 0;
+    this.shipDead = false;
+    this.gameOverPending = false;
+
+    // Control latches (both held + edge-triggered, matching seg1:108d..11ff)
+    this.input = {
+      spinCCW: { held: false, edge: false },
+      spinCW:  { held: false, edge: false },
+      thrust:  { held: false, edge: false },
+      fire:    { held: false, edge: false },
+      shield:  { held: false, edge: false },
+      hyper:   { held: false, edge: false },
+    };
+    this._wakePressed = false;
+    this._escapePressed = false;
+
+    // Entity collections (matching ds:1474..149c)
+    this.ship = null;
+    this.stars = [];
+    this.rocks = [];
+    this.aliens = [];
+    this.bullets = [];
+    this.thrustParticles = [];
+    this.fireballs = [];
+    this.shrapnel = [];
+    this.bonuses = [];
+
+    this._initStars();
   }
 
-  initialize() {
-    this.world.initialize();
-    this._nextLevel = 0;
-    this.startLevel(this._nextLevel++);
-    return true;
+  // Random integer in [0, max) (Turbo Pascal System.Random(max)).
+  randInt(max) {
+    if (max <= 1) return 0;
+    return Math.floor(this.rng() * max);
   }
 
-  // Mirrors engine.cpp:239-250 start_level().
-  startLevel(level) {
-    this.world.flushLevel();
-    this.sounds.reset();
-    this.lights.reset();
-    return this.world.startLevel(level);
+  randFloat() {
+    return this.rng();
   }
 
-  // Executes a single 10ms simulation step plus main.cpp:123-133 level transition logic.
-  stepTick() {
-    this.sounds.advanceClock(TICK_MS);
-    const keepRunning = this.world.update();
-    if (!keepRunning) {
-      if (this.world.finished === STATE.FINISH_KILLED) {
-        // main.cpp:130-133: exit inner loop, reset level=0, start_level(level++)
-        this._nextLevel = 0;
-        this.startLevel(this._nextLevel++);
-      } else {
-        // main.cpp:128: advance to next level
-        this.startLevel(this._nextLevel++);
-      }
+  clearInput() {
+    for (const ctrl of Object.values(this.input)) {
+      ctrl.held = false;
+      ctrl.edge = false;
+    }
+    this._wakePressed = false;
+    this._escapePressed = false;
+  }
+
+  setAction(action, down) {
+    const slot = this.input[action];
+    if (!slot) return;
+    if (down) {
+      slot.held = true;
+      slot.edge = true;
+    } else {
+      slot.held = false;
     }
   }
 
-  // Advances `count` exact 10ms ticks (useful for deterministic parity tests & evaluation).
-  stepTicks(count) {
+  // Map a Win32 keyCode (from KeyboardEvent) into control latches (seg1:1082..11ff).
+  // Returns true when consumed as a game action.
+  handleKeyDown(keyCode, { ctrlKey = false, altKey = false, metaKey = false } = {}) {
+    if (this.modalOpen) return false;
+    if (keyCode === 27) {
+      this._escapePressed = true;
+      if (this.state === GameState.PAUSED) {
+        this.resumeGame();
+        return true;
+      }
+      if (this.state === GameState.TITLE) {
+        this.startNewGame();
+        return true;
+      }
+      return false;
+    }
+    if (this.state === GameState.PAUSED && !ctrlKey && !altKey && !metaKey && keyCode > 0x1f) {
+      this._wakePressed = true;
+      this.resumeGame();
+      return true;
+    }
+    if (this.state === GameState.TITLE && !ctrlKey && !altKey && !metaKey && keyCode > 0x1f) {
+      this._wakePressed = true;
+      this.startNewGame();
+      return true;
+    }
+    if (ctrlKey || altKey || metaKey) return false;
+    const k = this.config.keys;
+    let matched = false;
+    if (keyCode === k.spinCCW) { this.setAction('spinCCW', true); matched = true; }
+    else if (keyCode === k.spinCW) { this.setAction('spinCW', true); matched = true; }
+    else if (keyCode === k.thrust) { this.setAction('thrust', true); matched = true; }
+    else if (keyCode === k.fire) { this.setAction('fire', true); matched = true; }
+    else if (keyCode === k.shield) { this.setAction('shield', true); matched = true; }
+    else if (keyCode === k.hyper) { this.setAction('hyper', true); matched = true; }
+    if (keyCode > 0x1f) this._wakePressed = true;
+    return matched;
+  }
+
+  handleKeyUp(keyCode) {
+    const k = this.config.keys;
+    if (keyCode === k.spinCCW) { this.setAction('spinCCW', false); return true; }
+    if (keyCode === k.spinCW) { this.setAction('spinCW', false); return true; }
+    if (keyCode === k.thrust) { this.setAction('thrust', false); return true; }
+    if (keyCode === k.fire) { this.setAction('fire', false); return true; }
+    if (keyCode === k.shield) { this.setAction('shield', false); return true; }
+    if (keyCode === k.hyper) { this.setAction('hyper', false); return true; }
+    return false;
+  }
+
+  handleCanvasClick() {
+    if (this.modalOpen) return;
+    if (this.state === GameState.PAUSED) {
+      this.resumeGame();
+    } else if (this.state === GameState.TITLE) {
+      this.startNewGame();
+    }
+  }
+
+  // Advance real-time clock in ms using exact 55ms fixed ticks (clamped against tab sleep).
+  advanceMs(dtMs) {
+    if (this.modalOpen) return 0;
+    const clamped = Math.max(0, Math.min(250, dtMs));
+    this._accumMs += clamped;
+    let steps = 0;
+    while (this._accumMs >= TICK_MS) {
+      this._accumMs -= TICK_MS;
+      this.stepTick();
+      steps++;
+    }
+    return steps;
+  }
+
+  // Convenience deterministic stepper (advances exact N 55ms ticks even for multi-second tests).
+  stepTicks(count = 1) {
     for (let i = 0; i < count; i++) {
       this.stepTick();
     }
   }
 
-  // Browser requestAnimationFrame driver reproducing engine.cpp:259-283 (100 Hz fixed update).
-  frame(timestampMs) {
-    if (this._lastTimestampMs === null) {
-      this._lastTimestampMs = timestampMs;
-      this.render();
+  isInActiveGame() {
+    return (
+      this.state === GameState.PLAYING ||
+      this.state === GameState.PAUSED ||
+      this.state === GameState.RESPAWN ||
+      this.state === GameState.NEXT_WAVE ||
+      this.state === GameState.START_NEW_FADE_IN ||
+      this.state === GameState.LOAD_FADE_IN
+    );
+  }
+
+  canSaveOrQuit() {
+    return this.state === GameState.PLAYING || this.state === GameState.PAUSED;
+  }
+
+  setStatus(msg, force = false) {
+    if (force || this.config.drawStatus) {
+      this.statusMessage = msg;
+    }
+  }
+
+  setScore(value) {
+    this.score = Math.max(0, Math.min(DEFAULTS.maxScore, Math.trunc(value)));
+  }
+
+  addScore(points) {
+    this.score = Math.max(0, Math.min(DEFAULTS.maxScore, this.score + Math.trunc(points)));
+    this.scoreDirty = true;
+  }
+
+  // SetEnergyMax (seg3:34f0): clamps 1..100 and refills current pools to new maxima.
+  setEnergyMax(e, w, s) {
+    this.engMax = Math.max(1, Math.min(DEFAULTS.energyCap, Math.trunc(e)));
+    this.wpnMax = Math.max(1, Math.min(DEFAULTS.energyCap, Math.trunc(w)));
+    this.shlMax = Math.max(1, Math.min(DEFAULTS.energyCap, Math.trunc(s)));
+    this.engCur = this.engMax;
+    this.wpnCur = this.wpnMax;
+    this.shlCur = this.shlMax;
+  }
+
+  // SetEnergyCur (seg3:353b).
+  setEnergyCur(e, w, s) {
+    this.engCur = Math.max(0, Math.min(DEFAULTS.energyCap, Math.trunc(e)));
+    this.wpnCur = Math.max(0, Math.min(DEFAULTS.energyCap, Math.trunc(w)));
+    this.shlCur = Math.max(0, Math.min(DEFAULTS.energyCap, Math.trunc(s)));
+  }
+
+  // Reset per-game equipment & physics to v1.1 defaults (seg3:36cf..3740).
+  resetEquipmentDefaults() {
+    this.bultDist = DEFAULTS.bultDist;
+    this.bultSpeed = DEFAULTS.bultSpeed;
+    this.friction = DEFAULTS.friction;
+    this.autoBrake = DEFAULTS.autoBrake;
+    this.mainGuns = DEFAULTS.mainGuns;
+    this.sideGuns = DEFAULTS.sideGuns;
+    this.tailGun = DEFAULTS.tailGun;
+    this.recoilOn = DEFAULTS.recoilOn;
+    this.destructoShield = DEFAULTS.destructoShield;
+    this.repulsorShield = DEFAULTS.repulsorShield;
+    this.turboOn = false;
+    this.turboEndTick = 0;
+    this.engRate = DEFAULTS.energyRate;
+    this.wpnRate = DEFAULTS.energyRate;
+    this.shlRate = DEFAULTS.energyRate;
+  }
+
+  // Transition commands (Game menu & keyboard shortcuts)
+  startNewGame() {
+    this.clearInput();
+    this.currentSaveName = '';
+    this.onSfx('newgame');
+    if (this.instantTransitions) {
+      this.onMusic({ type: 'stop' });
+      this._setupNewGame();
+      this.fadeLevel = FADE_STEPS;
+      this.onMusic({ type: 'play', track: 'battle', fade: 1 });
+      this._setState(GameState.PLAYING);
       return;
     }
+    this._setState(GameState.START_NEW_FADE_OUT);
+  }
 
-    const rawDelta = Math.max(0, timestampMs - this._lastTimestampMs);
-    this._lastTimestampMs = timestampMs;
-    const clampedDelta = Math.min(rawDelta, MAX_FRAME_DELTA_MS);
-    this._accumMs += clampedDelta;
-
-    if (rawDelta > 0 && Math.trunc(timestampMs) % 10 === 0) {
-      this.fps = 1000.0 / rawDelta;
+  loadSavedGame(saveData, saveName = '') {
+    this.pendingLoadData = sanitizeSaveData(saveData);
+    this.currentSaveName = saveName || this.currentSaveName;
+    this.clearInput();
+    if (this.instantTransitions) {
+      this.onMusic({ type: 'stop' });
+      this._applyPendingLoad();
+      this.fadeLevel = FADE_STEPS;
+      this.onMusic({ type: 'play', track: 'battle', fade: 1 });
+      this._setState(GameState.PLAYING);
+      return;
     }
-
-    while (this._accumMs >= TICK_MS) {
-      this.stepTick();
-      this._accumMs -= TICK_MS;
-    }
-
-    this.render();
+    this._setState(GameState.LOAD_FADE_OUT);
   }
 
-  render() {
-    if (!this.renderer) return false;
-    this.renderer.beginFrame();
-    this.world.render(this.renderer);
-    return true;
+  exportSaveData() {
+    const turboRem =
+      this.turboOn && this.turboEndTick > this.tick
+        ? Math.min(DEFAULTS.turboDuration, this.turboEndTick - this.tick)
+        : 0;
+    return sanitizeSaveData({
+      wave: Math.max(1, this.wave),
+      score: this.score,
+      ships: this.ships,
+      engMax: this.engMax,
+      wpnMax: this.wpnMax,
+      shlMax: this.shlMax,
+      engCur: this.engCur,
+      wpnCur: this.wpnCur,
+      shlCur: this.shlCur,
+      engRate: this.engRate,
+      wpnRate: this.wpnRate,
+      shlRate: this.shlRate,
+      bultDist: this.bultDist,
+      bultSpeed: this.bultSpeed,
+      friction: this.friction,
+      autoBrake: this.autoBrake,
+      mainGuns: this.mainGuns,
+      recoilOn: this.recoilOn,
+      destructoShield: this.destructoShield,
+      turboRemaining: turboRem,
+      sideGuns: this.sideGuns,
+      tailGun: this.tailGun,
+      repulsorShield: this.repulsorShield,
+    });
   }
 
-  // Mirrors engine.cpp:300-312 SDL_MOUSEMOTION.
-  setMousePosition(x, y, xrel = 0, yrel = 0) {
-    this.mouse.x = Math.trunc(((x - Math.trunc(this.screenx / 2)) * 1024) / this.screenx);
-    this.mouse.y = Math.trunc(((y - Math.trunc(this.screeny / 2)) * 768) / this.screeny);
-    this.mouse.relx = Math.trunc((xrel * this.screenx) / 640);
-    this.mouse.rely = Math.trunc((yrel * this.screeny) / 480);
-  }
-
-  // Mirrors engine.cpp:313-325 SDL_MOUSEBUTTONDOWN / SDL_MOUSEBUTTONUP.
-  // Accepts DOM MouseEvent.button (0 = left, 2 = right).
-  setMouseButton(domButton, pressed) {
-    const down = Boolean(pressed);
-    if (domButton === 0) this.mouse.lbutton = down;
-    else if (domButton === 2) this.mouse.rbutton = down;
-  }
-
-  releaseAllButtons() {
-    this.mouse.lbutton = false;
-    this.mouse.rbutton = false;
-  }
-
-  // Mirrors engine.cpp:294-299 SDLK_ESCAPE (in a browser tab, exits an active run back to intro
-  // while preserving/persisting any new high score).
-  handleEscape() {
-    this.releaseAllButtons();
-    if (this.world.level > 0) {
-      this._nextLevel = 0;
-      this.startLevel(this._nextLevel++);
+  pauseGame() {
+    if (this.state === GameState.PLAYING) {
+      this.clearInput();
+      this._setState(GameState.PAUSED);
       return true;
     }
     return false;
+  }
+
+  resumeGame() {
+    if (this.state === GameState.PAUSED) {
+      this.clearInput();
+      this._setState(GameState.PLAYING);
+      return true;
+    }
+    return false;
+  }
+
+  togglePause() {
+    if (this.state === GameState.PLAYING) return this.pauseGame();
+    if (this.state === GameState.PAUSED) return this.resumeGame();
+    return false;
+  }
+
+  quitToTitle() {
+    if (this.state === GameState.PLAYING || this.state === GameState.PAUSED) {
+      this.clearInput();
+      this._beginGameOver();
+      return true;
+    }
+    return false;
+  }
+
+  // Apply TCheatsDialog values (seg1:2410..2570).
+  applyCheats(values) {
+    const clamp = (v, lo, hi, fb) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.trunc(n))) : fb;
+    };
+    this.engMax = clamp(values.engMax, 1, 100, this.engMax);
+    this.wpnMax = clamp(values.wpnMax, 1, 100, this.wpnMax);
+    this.shlMax = clamp(values.shlMax, 1, 100, this.shlMax);
+    this.engCur = Math.min(this.engCur, this.engMax);
+    this.wpnCur = Math.min(this.wpnCur, this.wpnMax);
+    this.shlCur = Math.min(this.shlCur, this.shlMax);
+    this.engRate = clamp(values.engRate, 1, 9, this.engRate);
+    this.wpnRate = clamp(values.wpnRate, 1, 9, this.wpnRate);
+    this.shlRate = clamp(values.shlRate, 1, 9, this.shlRate);
+    this.bultDist = clamp(values.bultDist, 5, 50, this.bultDist);
+    this.bultSpeed = clamp(values.bultSpeed, 4, 12, this.bultSpeed);
+    const fricPct = clamp(values.frictionPct, 0, 50, Math.round(this.friction * 100));
+    this.friction = fricPct / 100;
+    this.autoBrake = Boolean(values.autoBrake);
+    this.recoilOn = !values.recoilDampers;
+    this.mainGuns = clamp(values.mainGuns, 1, 3, this.mainGuns);
+    this.sideGuns = Boolean(values.sideGuns);
+    this.tailGun = Boolean(values.tailGun);
+    this.destructoShield = Boolean(values.destructoShield);
+    this.repulsorShield = Boolean(values.repulsorShield);
+  }
+
+  getCheatsSnapshot() {
+    return {
+      engMax: this.engMax,
+      wpnMax: this.wpnMax,
+      shlMax: this.shlMax,
+      engRate: this.engRate,
+      wpnRate: this.wpnRate,
+      shlRate: this.shlRate,
+      frictionPct: Math.max(0, Math.min(50, Math.round(this.friction * 100))),
+      autoBrake: this.autoBrake,
+      recoilDampers: !this.recoilOn,
+      mainGuns: this.mainGuns,
+      sideGuns: this.sideGuns,
+      tailGun: this.tailGun,
+      bultDist: this.bultDist,
+      bultSpeed: this.bultSpeed,
+      destructoShield: this.destructoShield,
+      repulsorShield: this.repulsorShield,
+    };
+  }
+
+  setMagicWord(word) {
+    const trimmed = String(word || '').slice(0, 12);
+    this.config.magicWord = trimmed || 'UNREGISTERED';
+    this.registered = validateMagicWord(this.config.magicWord);
+    this.onPersist(this.config, this.highScores);
+    return this.registered;
+  }
+
+  updateHighScoreName(rank1Based, name) {
+    if (rank1Based < 1 || rank1Based > 4) return;
+    this.highScores[rank1Based - 1] = {
+      ...this.highScores[rank1Based - 1],
+      name: String(name || '').slice(0, 16),
+    };
+    this.onPersist(this.config, this.highScores);
+  }
+
+  _setState(next) {
+    if (this.state !== next) {
+      this.state = next;
+      this.onStateChange(next);
+    }
+  }
+
+  // Main 55ms FSM tick (seg1:134c -> seg1:2b6d).
+  stepTick() {
+    this.tick++;
+    switch (this.state) {
+      case GameState.BOOT: {
+        this._enterTitle();
+        break;
+      }
+
+      case GameState.TITLE_FADE_IN: {
+        this.fadeLevel = Math.min(FADE_STEPS, this.fadeLevel + this.fadeRate);
+        this.fb.blitFull(this.assets.titlePixels);
+        if (this.fadeLevel >= FADE_STEPS) {
+          this._setState(GameState.TITLE);
+        }
+        break;
+      }
+
+      case GameState.TITLE: {
+        this.fadeLevel = FADE_STEPS;
+        this.fb.blitFull(this.assets.titlePixels);
+        break;
+      }
+
+      case GameState.START_NEW_FADE_OUT: {
+        this.fadeLevel = Math.max(0, this.fadeLevel - this.fadeRate);
+        if (this.config.volumeControl) {
+          this.onMusic({ type: 'fade', fade: this.fadeLevel / FADE_STEPS });
+        }
+        if (this.fadeLevel <= 0) {
+          this.onMusic({ type: 'stop' });
+          this._setupNewGame();
+          this.onMusic({ type: 'play', track: 'battle', fade: 1 });
+          this._setState(GameState.START_NEW_FADE_IN);
+        }
+        break;
+      }
+
+      case GameState.START_NEW_FADE_IN: {
+        this.fadeLevel = Math.min(FADE_STEPS, this.fadeLevel + this.fadeRate);
+        if (this.fadeLevel >= FADE_STEPS) {
+          this.clearInput();
+          this._setState(GameState.PLAYING);
+        }
+        break;
+      }
+
+      case GameState.LOAD_FADE_OUT: {
+        this.fadeLevel = Math.max(0, this.fadeLevel - this.fadeRate);
+        if (this.config.volumeControl) {
+          this.onMusic({ type: 'fade', fade: this.fadeLevel / FADE_STEPS });
+        }
+        if (this.fadeLevel <= 0) {
+          this.onMusic({ type: 'stop' });
+          this._applyPendingLoad();
+          this.onMusic({ type: 'play', track: 'battle', fade: 1 });
+          this._setState(GameState.LOAD_FADE_IN);
+        }
+        break;
+      }
+
+      case GameState.LOAD_FADE_IN: {
+        this.fadeLevel = Math.min(FADE_STEPS, this.fadeLevel + this.fadeRate);
+        if (this.fadeLevel >= FADE_STEPS) {
+          this.clearInput();
+          this._setState(GameState.PLAYING);
+        }
+        break;
+      }
+
+      case GameState.PLAYING: {
+        this._gameTick();
+        break;
+      }
+
+      case GameState.PAUSED: {
+        // Frozen playfield until any key (> 0x1f), Esc, F3, or mouse click (seg1:1595, 2d0f).
+        break;
+      }
+
+      case GameState.NEXT_WAVE: {
+        this._initWave(this.wave);
+        this._setState(GameState.PLAYING);
+        break;
+      }
+
+      case GameState.RESPAWN: {
+        this._respawnShip();
+        this.clearInput();
+        this._setState(GameState.PLAYING);
+        break;
+      }
+
+      case GameState.GAME_OVER_FADE_OUT: {
+        this.fadeLevel = Math.max(0, this.fadeLevel - this.fadeRate);
+        if (this.config.volumeControl) {
+          this.onMusic({ type: 'fade', fade: this.fadeLevel / FADE_STEPS });
+        }
+        if (this.fadeLevel <= 0) {
+          this._finishGameOver();
+        }
+        break;
+      }
+
+      case GameState.GAME_OVER_HISCORE: {
+        // Waiting for High Score dialog close -> completeGameOverToTitle().
+        break;
+      }
+    }
+  }
+
+  _enterTitle() {
+    this.fb.blitFull(this.assets.titlePixels);
+    this.statusMessage = formatKeysStatusMessage(this.config.keys);
+    this.currentSaveName = '';
+    this.onMusic({ type: 'play', track: 'title', fade: 1 });
+    if (this.instantTransitions) {
+      this.fadeLevel = FADE_STEPS;
+      this._setState(GameState.TITLE);
+    } else {
+      this.fadeLevel = 0;
+      this._setState(GameState.TITLE_FADE_IN);
+    }
+  }
+
+  _beginGameOver() {
+    if (this.instantTransitions) {
+      this.fadeLevel = 0;
+      this._finishGameOver();
+    } else {
+      this._setState(GameState.GAME_OVER_FADE_OUT);
+    }
+  }
+
+  _finishGameOver() {
+    this.onMusic({ type: 'stop' });
+    this.fb.clear();
+    this.setStatus(formatKeysStatusMessage(this.config.keys), true);
+    const rank = this._checkAndInsertHighScore();
+    this.lastHighScoreRank = rank;
+    if (rank > 0) {
+      this.onSfx('hiscore');
+      this._setState(GameState.GAME_OVER_HISCORE);
+      this.onHighScore(rank);
+      // If headless (no modal opened by UI callback), continue directly to title.
+      if (!this.modalOpen) {
+        this._enterTitle();
+      }
+    } else {
+      this._enterTitle();
+    }
+  }
+
+  completeHighScoreToTitle() {
+    if (this.state === GameState.GAME_OVER_HISCORE) {
+      this._enterTitle();
+    }
+  }
+
+  // Insert current score into top-4 sorted table if eligible (seg1:3560..365f).
+  // Returns 1..4 rank if inserted, else 0.
+  _checkAndInsertHighScore() {
+    if (!this.scoreDirty || this.score <= 0) return 0;
+    if (this.score < this.highScores[3].score) return 0;
+    let rank = 4;
+    while (rank > 1 && this.score >= this.highScores[rank - 2].score) {
+      rank--;
+    }
+    const updated = this.highScores.map((e) => ({ ...e }));
+    for (let i = 3; i >= rank; i--) {
+      updated[i] = updated[i - 1];
+    }
+    updated[rank - 1] = {
+      name: '',
+      score: this.score,
+      wave: Math.max(1, this.wave),
+    };
+    this.highScores = updated;
+    this.onPersist(this.config, this.highScores);
+    return rank;
+  }
+
+  _clearEntities() {
+    this.rocks.length = 0;
+    this.aliens.length = 0;
+    this.bullets.length = 0;
+    this.thrustParticles.length = 0;
+    this.fireballs.length = 0;
+    this.shrapnel.length = 0;
+    this.bonuses.length = 0;
+  }
+
+  // ResetGame + InitWave(1) (seg1:2c26..2c76, 3668..373f; newgame.wav already played in state 7).
+  _setupNewGame() {
+    this._clearEntities();
+    this._createShip(DEFAULTS.shipSpawnX, DEFAULTS.shipSpawnY);
+    this.setEnergyMax(DEFAULTS.energyMax, DEFAULTS.energyMax, DEFAULTS.energyMax);
+    this.resetEquipmentDefaults();
+    this.ships = DEFAULTS.ships;
+    this.wave = DEFAULTS.wave;
+    this.setScore(0);
+    this.scoreDirty = false;
+    this.shotsFired = 0;
+    this.shotsHit = 0;
+    this.lastMarksmanship = 0;
+    this.shipDead = false;
+    this.gameOverPending = false;
+    this.respawnEndTick = 0;
+    this._initWave(this.wave);
+    this.renderPlayfield();
+  }
+
+  // Load saved game record into live wave (seg1:2c26..2c76, seg3:3083..30d3).
+  _applyPendingLoad() {
+    const s = sanitizeSaveData(this.pendingLoadData);
+    this.pendingLoadData = null;
+    this._clearEntities();
+    this._createShip(DEFAULTS.shipSpawnX, DEFAULTS.shipSpawnY);
+    this.resetEquipmentDefaults();
+    this.wave = s.wave;
+    this.setScore(s.score);
+    this.scoreDirty = s.score > 0;
+    this.ships = s.ships;
+    this.engMax = s.engMax;
+    this.wpnMax = s.wpnMax;
+    this.shlMax = s.shlMax;
+    this.engCur = s.engCur;
+    this.wpnCur = s.wpnCur;
+    this.shlCur = s.shlCur;
+    this.engRate = s.engRate;
+    this.wpnRate = s.wpnRate;
+    this.shlRate = s.shlRate;
+    this.bultDist = s.bultDist;
+    this.bultSpeed = s.bultSpeed;
+    this.friction = s.friction;
+    this.autoBrake = s.autoBrake;
+    this.mainGuns = s.mainGuns;
+    this.recoilOn = s.recoilOn;
+    this.destructoShield = s.destructoShield;
+    this.turboOn = s.turboRemaining > 0;
+    this.turboEndTick = s.turboRemaining > 0 ? this.tick + s.turboRemaining : 0;
+    this.sideGuns = s.sideGuns;
+    this.tailGun = s.tailGun;
+    this.repulsorShield = s.repulsorShield;
+    this.shotsFired = 0;
+    this.shotsHit = 0;
+    this.shipDead = false;
+    this.gameOverPending = false;
+    this.respawnEndTick = this.tick + DEFAULTS.respawnBlinkTicks;
+    this._initWave(this.wave);
+    this.renderPlayfield();
+  }
+
+  // Create/reset Sparky at center (cx, cy) facing RIGHT (dir = 1) (seg2:1f1c).
+  _createShip(cx, cy) {
+    const half = DEFAULTS.shipSize * 0.5;
+    const x = cx - half;
+    const y = cy + half;
+    this.ship = {
+      kind: 'ship',
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: 0,
+      vy: 0,
+      width: DEFAULTS.shipSize,
+      height: DEFAULTS.shipSize,
+      radius: DEFAULTS.shipRadius,
+      mass: DEFAULTS.shipRadius,
+      hasFriction: true,
+      dir: 1,
+      hp: 100,
+      shieldOn: false,
+      alive: true,
+    };
+  }
+
+  // Respawn after death with 40-tick invulnerability blink (seg1:3adb..3b1a).
+  _respawnShip() {
+    this._createShip(DEFAULTS.shipSpawnX, DEFAULTS.shipSpawnY);
+    this.shipDead = false;
+    this.respawnEndTick = this.tick + DEFAULTS.respawnBlinkTicks;
+  }
+
+  // Initialize 100 depth-parallax stars (seg2:38a6).
+  _initStars() {
+    this.stars = [];
+    for (let i = 0; i < STAR_COUNT; i++) {
+      const z = this.randFloat();
+      this.stars.push({
+        x: this.randFloat() * VIRTUAL_WIDTH,
+        y: this.randFloat() * VIRTUAL_HEIGHT,
+        z,
+        color: Math.round(z * 8) + 20, // palette indices 20..28 (greyscale ramp)
+      });
+    }
+  }
+
+  // Scroll starfield opposite Sparky's velocity scaled by depth z (seg2:39ab).
+  _scrollStars(vx, vy) {
+    if (vx === 0 && vy === 0) return;
+    for (let i = 0; i < this.stars.length; i++) {
+      const st = this.stars[i];
+      let nx = st.x - vx * st.z;
+      let ny = st.y + vy * st.z;
+      while (nx < 0) nx += VIRTUAL_WIDTH;
+      while (nx >= VIRTUAL_WIDTH) nx -= VIRTUAL_WIDTH;
+      while (ny < 0) ny += VIRTUAL_HEIGHT;
+      while (ny >= VIRTUAL_HEIGHT) ny -= VIRTUAL_HEIGHT;
+      st.x = nx;
+      st.y = ny;
+    }
+  }
+
+  // Initialize wave N (seg1:3802..3ad8): stackable special waves 3/4/5/11 + marksmanship + rockset.
+  _initWave(waveNum) {
+    let msg = `WAVE ${waveNum}`;
+    this.fastRocks = waveNum % 3 === 0;
+    if (this.fastRocks) msg += '  [FAST ROCKS]  ';
+    this.babyRocks = waveNum % 4 === 0;
+    if (this.babyRocks) msg += '  [BABY ROCKS]  ';
+    this.justMiners = waveNum % 5 === 0;
+    if (this.justMiners) msg += '  [JUST MINERS]  ';
+    this.bonusORama = waveNum % 11 === 0;
+    if (this.bonusORama) msg += '  [BONUS-O-RAMA]  ';
+
+    if (this.shotsFired > 0) {
+      this.lastMarksmanship = Math.trunc((this.shotsHit * 100) / this.shotsFired);
+      msg += `  (Marksmanship Rating = ${this.lastMarksmanship}%)`;
+    }
+    this.setStatus(msg);
+
+    this.rocks.length = 0;
+    this.rockSetIndex = this.randInt(ROCKSET_COUNT);
+
+    let count = Math.trunc(waveNum / 2) + 3;
+    if (this.babyRocks) count *= 5;
+    for (let i = 0; i < count; i++) {
+      this._spawnEdgeRock();
+    }
+
+    this._initStars();
+    this.shotsHit = 0;
+    this.shotsFired = 0;
+    this.alienPhaseActive = false;
+    this.alienPhaseTicks = 0;
+    this.shipDead = false;
+  }
+
+  // Spawn one initial wave asteroid on a random border edge (seg2:204c..219e).
+  _spawnEdgeRock() {
+    const size = this.babyRocks ? 24 : 64;
+    let x;
+    let y;
+    if (this.randInt(2) === 0) {
+      x = 32 - this.randFloat() * 64;
+      y = this.randInt(VIRTUAL_HEIGHT);
+    } else {
+      x = this.randInt(VIRTUAL_WIDTH);
+      y = 32 - this.randFloat() * 64;
+    }
+    let vx = this.randFloat() * 5 - 2.5;
+    let vy = this.randFloat() * 5 - 2.5;
+    if (this.fastRocks) {
+      vx *= 2;
+      vy *= 2;
+    }
+    this.spawnRock(size, x, y, vx, vy);
+  }
+
+  // Create rock entity (seg2:280b..2960).
+  spawnRock(size, x, y, vx, vy) {
+    const tier = ROCK_TIERS[size];
+    if (!tier) return null;
+    const frame = this.randInt(DIR_COUNT) + 1;
+    const spin = this.randInt(2) === 0 ? 1 : -1;
+    const rock = {
+      kind: 'rock',
+      size,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: size,
+      height: size,
+      radius: tier.radius,
+      mass: tier.mass,
+      hasFriction: false,
+      frame,
+      spin,
+      dead: false,
+    };
+    this.rocks.push(rock);
+    return rock;
+  }
+
+  // Exact YAAC asymmetric asteroid split (seg2:2514..280a):
+  //   64 -> 48(x,y,vx,vy) + 32(x+16,y-32,vx,-vy) + 24(x+40,y-16,-vx,vy)
+  //   48 -> 32(x,y,vx,-vy) + 24(x+24,y-24,-vx,vy)
+  //   32 -> 24(x,y,vx,vy)  + 24(x+8,y-8,-vx,-vy)
+  //   24 -> none
+  _splitRock(rock) {
+    const { size, x, y, vx, vy } = rock;
+    if (size === 32) {
+      this.spawnRock(24, x, y, vx, vy);
+      this.spawnRock(24, x + 8, y - 8, -vx, -vy);
+    } else if (size === 48) {
+      this.spawnRock(32, x, y, vx, -vy);
+      this.spawnRock(24, x + 24, y - 24, -vx, vy);
+    } else if (size === 64) {
+      this.spawnRock(48, x, y, vx, vy);
+      this.spawnRock(32, x + 16, y - 32, vx, -vy);
+      this.spawnRock(24, x + 40, y - 16, -vx, vy);
+    }
+  }
+
+  // Destroy rock with score (player bullet / Destructo shield) or without score (alien bullet / mine)
+  // (seg2:21b3..24ff & seg3:1b0e..1e25).
+  _destroyRock(rock, awardScore, impactSource = null) {
+    if (rock.dead) return;
+    rock.dead = true;
+    if (impactSource) {
+      rock.vx = (rock.vx + impactSource.vx) * 0.5;
+      rock.vy = (rock.vy + impactSource.vy) * 0.5;
+    }
+    this._splitRock(rock);
+    const tier = ROCK_TIERS[rock.size];
+    if (awardScore) {
+      this.addScore(tier.score);
+    }
+    const half = rock.size * 0.5;
+    const sx = impactSource ? impactSource.x + 4 : rock.x + half;
+    const sy = impactSource ? impactSource.y - 4 : rock.y - half;
+    this._spawnShrapnel(sx, sy, tier.shrapnel, false);
+    this._spawnFireball(rock.x + half, rock.y - half, rock.vx, rock.vy);
+    this.onSfx('explode');
+  }
+
+  // Spawn player bullet (BULTSET[1], seg2:2a6b).
+  _spawnPlayerBullet(cx, cy, vx, vy) {
+    const x = cx - 4;
+    const y = cy + 4;
+    this.bullets.push({
+      kind: 'player_bullet',
+      spriteIdx: 1,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: DEFAULTS.bulletSize,
+      height: DEFAULTS.bulletSize,
+      radius: DEFAULTS.bulletRadius,
+      hasFriction: false,
+      life: this.bultDist,
+      dead: false,
+    });
+    this.shotsFired++;
+  }
+
+  // Spawn alien bullet (isMine=false -> BULTSET[2], life 16) or mine (isMine=true -> BULTSET[4], life 64) (seg2:2ba9).
+  _spawnEnemyBullet(isMine, cx, cy, vx, vy) {
+    const x = cx - 4;
+    const y = cy + 4;
+    this.bullets.push({
+      kind: isMine ? 'mine' : 'enemy_bullet',
+      spriteIdx: isMine ? 4 : 2,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: DEFAULTS.bulletSize,
+      height: DEFAULTS.bulletSize,
+      radius: DEFAULTS.bulletRadius,
+      hasFriction: false,
+      life: isMine ? DEFAULTS.alienMineLife : DEFAULTS.alienBulletLife,
+      dead: false,
+    });
+  }
+
+  // Spawn 2x2 thrust particle behind ship or alien (seg2:2d07).
+  _spawnThrustParticle(cx, cy, vx, vy, dir) {
+    if (!this.config.drawThrust) return;
+    const posDir = wrapDir(dir + 15 + this.randInt(3));
+    const px = cx + COS32[posDir] * 16;
+    const py = cy - SIN32[posDir] * 16;
+    const velDir = wrapDir(dir + 14 + this.randInt(5));
+    const pvx = vx + COS32[velDir] * 3;
+    const pvy = vy + SIN32[velDir] * 3;
+    this.thrustParticles.push({
+      kind: 'thrust',
+      x: px,
+      y: py,
+      ix: Math.round(px),
+      iy: Math.round(py),
+      vx: pvx,
+      vy: pvy,
+      width: DEFAULTS.particleSize,
+      height: DEFAULTS.particleSize,
+      hasFriction: false,
+      frame: 1,
+      life: DEFAULTS.particleFrames,
+      dead: false,
+    });
+  }
+
+  // Spawn N 2x2 shrapnel particles (fast=false -> speed 0..6, fast=true -> speed 0..12) (seg2:2fb8/311e).
+  _spawnShrapnel(cx, cy, count, fast = false) {
+    if (!this.config.drawShrapnel) return;
+    const maxSpeed = fast ? DEFAULTS.shrapnelFastSpeed : DEFAULTS.shrapnelSlowSpeed;
+    for (let i = 0; i < count; i++) {
+      const d = this.randInt(DIR_COUNT) + 1;
+      const spd = this.randFloat() * maxSpeed;
+      this.shrapnel.push({
+        kind: 'shrapnel',
+        x: cx,
+        y: cy,
+        ix: Math.round(cx),
+        iy: Math.round(cy),
+        vx: COS32[d] * spd,
+        vy: SIN32[d] * spd,
+        width: DEFAULTS.particleSize,
+        height: DEFAULTS.particleSize,
+        hasFriction: false,
+        frame: 1,
+        life: DEFAULTS.particleFrames,
+        dead: false,
+      });
+    }
+  }
+
+  // Spawn 12-frame 24x24 fireball explosion (seg2:3364).
+  _spawnFireball(cx, cy, vx, vy) {
+    if (!this.config.drawFireball) return;
+    const x = cx - 12;
+    const y = cy + 12;
+    this.fireballs.push({
+      kind: 'fireball',
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: DEFAULTS.fireballSize,
+      height: DEFAULTS.fireballSize,
+      hasFriction: false,
+      frame: 1,
+      life: DEFAULTS.fireballFrames,
+      dead: false,
+    });
+  }
+
+  // Spawn red/green/blue diamond bonus (seg2:3734..3874).
+  spawnBonus(bonusKind, x, y, vx, vy) {
+    const life = Math.max(DEFAULTS.bonusMinLife, DEFAULTS.bonusBaseLife - this.wave);
+    const anim = this.randInt(4);
+    const bonus = {
+      kind: 'bonus',
+      bonusKind, // 0=ENGINE, 1=WEAPON, 2=SHIELD
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: DEFAULTS.bonusSize,
+      height: DEFAULTS.bonusSize,
+      radius: DEFAULTS.bonusRadius,
+      hasFriction: false,
+      anim, // 0..3 -> sprite = bonusKind*2 + (anim >> 1) + 1
+      life,
+      dead: false,
+    };
+    this.bonuses.push(bonus);
+    return bonus;
+  }
+
+  // Spawn badguy on screen edge; overridden to MINER on [JUST MINERS] waves (seg2:348e..3733).
+  spawnAlienOnEdge(alienKind) {
+    let x;
+    let y;
+    if (this.randInt(2) === 0) {
+      x = 16 - this.randFloat() * 32;
+      y = this.randInt(VIRTUAL_HEIGHT);
+    } else {
+      x = this.randInt(VIRTUAL_WIDTH);
+      y = 16 - this.randFloat() * 32;
+    }
+    const vx = this.randFloat() * 5 - 2.5;
+    const vy = this.randFloat() * 5 - 2.5;
+    const actualKind = this.justMiners ? AlienKind.MINER : alienKind;
+    return this.spawnAlien(actualKind, x, y, vx, vy);
+  }
+
+  spawnAlien(alienKind, x, y, vx, vy) {
+    const alien = {
+      kind: 'alien',
+      alienKind,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx,
+      vy,
+      width: DEFAULTS.alienSize,
+      height: DEFAULTS.alienSize,
+      radius: DEFAULTS.alienRadius,
+      mass: DEFAULTS.alienRadius,
+      hasFriction: true,
+      dir: this.randInt(DIR_COUNT) + 1,
+      hp: DEFAULTS.alienHp,
+      thrustTicks: 0,
+      dead: false,
+    };
+    this.aliens.push(alien);
+    this.onSfx('alarm');
+    return alien;
+  }
+
+  // Base TGameObj.Update (seg3:0006..0330): integrate velocity, wrap toroidally, apply friction.
+  _stepMotion(obj) {
+    obj.x += obj.vx;
+    obj.ix = Math.round(obj.x);
+    if (obj.ix < 0) obj.x += VIRTUAL_WIDTH;
+    else if (obj.ix >= VIRTUAL_WIDTH) obj.x -= VIRTUAL_WIDTH;
+    obj.ix = Math.round(obj.x);
+
+    obj.y -= obj.vy;
+    obj.iy = Math.round(obj.y);
+    const top = obj.iy - obj.height;
+    if (top < 0) obj.y += VIRTUAL_HEIGHT;
+    else if (top >= VIRTUAL_HEIGHT) obj.y -= VIRTUAL_HEIGHT;
+    obj.iy = Math.round(obj.y);
+
+    if (obj.hasFriction) {
+      const damp = 1 - this.friction;
+      obj.vx *= damp;
+      obj.vy *= damp;
+    }
+  }
+
+  // Single gameplay tick (seg1:3b1b..3bce).
+  _gameTick() {
+    // 1. Update all entity lists in exact YAAC order (seg1:3e85..3eef):
+    // Rocks -> Fireballs -> Shrapnel -> Thrust -> Bullets -> Aliens -> Bonuses -> Ship.
+    this._updateRocks();
+    this._updateParticles(this.fireballs, DEFAULTS.fireballFrames);
+    this._updateParticles(this.shrapnel, DEFAULTS.particleFrames);
+    this._updateParticles(this.thrustParticles, DEFAULTS.particleFrames);
+    this._updateBullets();
+    this._updateAliens();
+    this._updateBonuses();
+    this._updateShip();
+
+    // 2. Render frame in exact YAAC z-order (seg1:3ef0..3f84).
+    this.renderPlayfield();
+
+    // 3. Check escalating badguy spawns (seg1:3bcf..3e4c).
+    this._checkAlienSpawns();
+
+    // 4. Ship death -> respawn or game over after fireballs clear (seg1:3b81..3bcd).
+    // Evaluated before wave-clear so simultaneous last-rock + death never skips a wave
+    // or inflates `this.wave` on Game Over.
+    if (this.shipDead && this.fireballs.length === 0) {
+      if (this.ships <= 0) {
+        this.gameOverPending = true;
+      } else {
+        this.ships--;
+        this._setState(GameState.RESPAWN);
+      }
+    }
+    if (this.gameOverPending && this.fireballs.length === 0) {
+      this._beginGameOver();
+      return;
+    }
+
+    // 5. Wave cleared when all rocks AND all fireballs are gone and ship is intact (seg1:3e4d..3e84).
+    if (!this.shipDead && !this.gameOverPending && this.rocks.length === 0 && this.fireballs.length === 0) {
+      this.wave++;
+      this.onSfx('endwave');
+      this._setState(GameState.NEXT_WAVE);
+    }
+  }
+
+  _updateRocks() {
+    for (let i = 0; i < this.rocks.length; i++) {
+      const r = this.rocks[i];
+      if (r.dead) continue;
+      this._stepMotion(r);
+      r.frame = wrapDir(r.frame + r.spin);
+    }
+    this._compact(this.rocks);
+  }
+
+  _updateParticles(list, maxFrame) {
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (p.dead) continue;
+      this._stepMotion(p);
+      if (p.frame < maxFrame) p.frame++;
+      p.life--;
+      if (p.life <= 0) p.dead = true;
+    }
+    this._compact(list);
+  }
+
+  _updateBullets() {
+    for (let i = 0; i < this.bullets.length; i++) {
+      const b = this.bullets[i];
+      if (b.dead) continue;
+      this._stepMotion(b);
+
+      if (b.kind === 'player_bullet') {
+        // Player bullet vs rocks (seg3:176e..18ea).
+        for (let j = 0; j < this.rocks.length; j++) {
+          const r = this.rocks[j];
+          if (r.dead || !circlesOverlap(b, r)) continue;
+          b.life = 0;
+          const postVx = (r.vx + b.vx) * 0.5;
+          const postVy = (r.vy + b.vy) * 0.5;
+          if (this.randInt(this.wave + 10) <= 1 || this.bonusORama) {
+            this.spawnBonus(this.randInt(3), r.x, r.y, postVx, postVy);
+          }
+          this._destroyRock(r, true, b);
+          this.shotsHit++;
+          break;
+        }
+        // Player bullet vs badguys (seg3:18f0..19b5).
+        if (b.life > 0) {
+          for (let j = 0; j < this.aliens.length; j++) {
+            const a = this.aliens[j];
+            if (a.dead || a.hp <= 0 || !circlesOverlap(b, a)) continue;
+            a.hp = 0;
+            b.life = 0;
+            this._spawnShrapnel(b.x + 4, b.y - 4, DEFAULTS.alienShrapnel, false);
+            this.shotsHit++;
+            break;
+          }
+        }
+      } else {
+        // Enemy bullet / mine vs rocks: splits & explodes without score (seg3:1a1f..1e37).
+        for (let j = 0; j < this.rocks.length; j++) {
+          const r = this.rocks[j];
+          if (r.dead || !circlesOverlap(b, r)) continue;
+          b.life = 0;
+          this._destroyRock(r, false, b);
+          break;
+        }
+        // Enemy bullet / mine vs unshielded, non-invulnerable Sparky (seg3:1e38..1e95).
+        if (
+          b.life > 0 &&
+          this.ship &&
+          this.ship.alive &&
+          this.tick > this.respawnEndTick &&
+          !this.ship.shieldOn &&
+          circlesOverlap(b, this.ship)
+        ) {
+          this.ship.hp = 0;
+          b.life = 0;
+        }
+      }
+
+      b.life--;
+      if (b.life <= 0) b.dead = true;
+    }
+    this._compact(this.bullets);
+    this._compact(this.rocks);
+  }
+
+  // Badguy AI updates for WIMPY, HEFTY, and MINER (seg3:204c..2aa8).
+  _updateAliens() {
+    for (let i = 0; i < this.aliens.length; i++) {
+      const a = this.aliens[i];
+      if (a.dead) continue;
+      this._stepMotion(a);
+
+      if (a.hp <= 0) {
+        this.addScore(ALIEN_SCORES[a.alienKind] || 1000);
+        this._spawnFireball(a.x + 16, a.y - 16, a.vx, a.vy);
+        this.onSfx('explode');
+        a.dead = true;
+        continue;
+      }
+
+      const ship = this.ship;
+      const target = ship || a;
+      if (a.alienKind === AlienKind.WIMPY) {
+        this._updateWimpy(a, target);
+      } else if (a.alienKind === AlienKind.HEFTY) {
+        this._updateHefty(a, target);
+      } else {
+        this._updateMiner(a, target);
+      }
+    }
+    this._compact(this.aliens);
+  }
+
+  _alienThrust(a) {
+    a.vx += COS32[a.dir];
+    a.vy += SIN32[a.dir];
+    this._spawnThrustParticle(a.x + 16, a.y - 16, a.vx, a.vy, a.dir);
+  }
+
+  // Badguy #1 "WIMPY" (1000 pts, seg3:204c..23ec): timid burst thruster & short-range shooter.
+  _updateWimpy(a, ship) {
+    let baseBurst = 2;
+    if (this.wave >= 4) baseBurst = 3;
+    if (this.wave >= 23) baseBurst = 4;
+    if (this.wave >= 63) baseBurst = 5;
+    if (this.randInt(3) === 0 && a.thrustTicks === 0) {
+      a.thrustTicks = baseBurst + this.randInt(5);
+    }
+    if (a.thrustTicks > 0) {
+      this._alienThrust(a);
+      a.thrustTicks--;
+    }
+
+    const jitter = this.randInt(3) - 1;
+    const targetDir = wrapDir(directionToward(a, ship) + jitter);
+    if (targetDir !== a.dir && entityDistance(a, ship) > 80) {
+      a.dir = stepDirToward(a.dir, targetDir);
+    }
+
+    // Unwrapped Abs(Dir - TargetDir) matches YAAC.EXE seg3:2202..2217 verbatim (no mod-32 wrap).
+    const diff = Math.abs(a.dir - targetDir);
+    let fireOdds = 4;
+    if (this.wave >= 6) fireOdds = 3;
+    if (this.wave >= 47) fireOdds = 2;
+    if (
+      ship.alive &&
+      isWithinRange(a, ship, this.wave + 120) &&
+      diff < 5 &&
+      this.randInt(fireOdds) === 0
+    ) {
+      const cx = a.x + 16 + COS32[a.dir] * 20;
+      const cy = a.y - 16 - SIN32[a.dir] * 20;
+      const vx = a.vx + COS32[a.dir] * DEFAULTS.alienBulletSpeed;
+      const vy = a.vy + SIN32[a.dir] * DEFAULTS.alienBulletSpeed;
+      this._spawnEnemyBullet(false, cx, cy, vx, vy);
+    }
+  }
+
+  // Badguy #2 "HEFTY" (2000 pts, seg3:23fb..2783): fast 2-step turn, double-thrust charger & gunner.
+  _updateHefty(a, ship) {
+    const targetDir = directionToward(a, ship);
+    // Unwrapped Abs(Dir - TargetDir) before 2-step turn matches seg3:24d2..2511 verbatim.
+    const diff = Math.abs(a.dir - targetDir);
+    if (targetDir !== a.dir) a.dir = stepDirToward(a.dir, targetDir);
+    if (targetDir !== a.dir) a.dir = stepDirToward(a.dir, targetDir);
+
+    let baseBurst = 3;
+    if (this.wave >= 7) baseBurst = 4;
+    if (this.wave >= 13) baseBurst = 5;
+    if (this.wave >= 19) baseBurst = 6;
+    if (this.wave >= 31) baseBurst = 7;
+    if (this.wave >= 55) baseBurst = 8;
+    if (this.randInt(2) === 0 && a.thrustTicks === 0) {
+      a.thrustTicks = baseBurst + this.randInt(5);
+    }
+    if (a.thrustTicks > 0 && diff < 7) {
+      this._alienThrust(a);
+      if (diff < 3) this._alienThrust(a);
+      a.thrustTicks--;
+    }
+
+    let fireOdds = 4;
+    if (this.wave >= 8) fireOdds = 3;
+    if (this.wave >= 13) fireOdds = 2;
+    if (this.wave >= 50) fireOdds = 1;
+    if (
+      ship.alive &&
+      isWithinRange(a, ship, this.wave + 100) &&
+      this.randInt(fireOdds) === 0
+    ) {
+      const cx = a.x + 16 + COS32[a.dir] * 20;
+      const cy = a.y - 16 - SIN32[a.dir] * 20;
+      const vx = a.vx + COS32[a.dir] * DEFAULTS.alienBulletSpeed;
+      const vy = a.vy + SIN32[a.dir] * DEFAULTS.alienBulletSpeed;
+      this._spawnEnemyBullet(false, cx, cy, vx, vy);
+    }
+  }
+
+  // Badguy #3 "MINER" (1500 pts, seg3:2792..2aa8): relentless stalker scattering fiery mines.
+  _updateMiner(a, ship) {
+    const targetDir = directionToward(a, ship);
+    // Unwrapped Abs(Dir - TargetDir) and `> 3` turn gate (`cmp 3; jle`) match seg3:2869..2885 verbatim.
+    const diff = Math.abs(a.dir - targetDir);
+    if (diff > 3) {
+      a.dir = stepDirToward(a.dir, targetDir);
+    }
+
+    let baseBurst = 4;
+    if (this.wave >= 9) baseBurst = 5;
+    if (this.wave >= 15) baseBurst = 6;
+    if (this.wave >= 19) baseBurst = 7;
+    if (this.wave >= 23) baseBurst = 8;
+    if (this.wave >= 37) baseBurst = 9;
+    if (this.randInt(2) === 0 && a.thrustTicks === 0) {
+      a.thrustTicks = baseBurst + this.randInt(5);
+    }
+    if (a.thrustTicks > 0 && diff < 7) {
+      this._alienThrust(a);
+      a.thrustTicks--;
+    }
+
+    let mineOdds = 7;
+    if (this.wave >= 11) mineOdds = 6;
+    if (this.wave >= 15) mineOdds = 5;
+    if (this.wave >= 20) mineOdds = 4;
+    if (this.wave >= 27) mineOdds = 3;
+    if (this.wave >= 41) mineOdds = 2;
+    if (this.randInt(mineOdds) === 0) {
+      const rearDir = wrapDir(a.dir + 16);
+      const cx = a.x + 16 + COS32[rearDir] * 10;
+      const cy = a.y - 16 - SIN32[rearDir] * 10;
+      const vx = COS32[rearDir] * DEFAULTS.alienMineSpeed;
+      const vy = SIN32[rearDir] * DEFAULTS.alienMineSpeed;
+      this._spawnEnemyBullet(true, cx, cy, vx, vy);
+    }
+  }
+
+  // Update pulsing 2-frame diamond bonuses (seg3:2aab..2b3a).
+  _updateBonuses() {
+    for (let i = 0; i < this.bonuses.length; i++) {
+      const b = this.bonuses[i];
+      if (b.dead) continue;
+      this._stepMotion(b);
+      b.anim = (b.anim + 1) & 3;
+      b.life--;
+      if (b.life <= 0) b.dead = true;
+    }
+    this._compact(this.bonuses);
+  }
+
+  // Update Sparky: death, controls, weapons, recoil, hyper, shield, motion, collisions, recharge (seg3:0360..1654).
+  _updateShip() {
+    const s = this.ship;
+    if (!s || !s.alive) return;
+
+    // Death check (seg3:03aa..0488).
+    if (s.hp <= 0) {
+      this._spawnShrapnel(s.x + 16, s.y - 16, DEFAULTS.shipDeathShrapnel, true);
+      this._spawnFireball(s.x + 16, s.y - 16, s.vx, s.vy);
+      s.alive = false;
+      s.shieldOn = false;
+      this.shipDead = true;
+      this.onSfx('death');
+      return;
+    }
+
+    // Spin CCW / CW (seg3:048d..04e4).
+    if (this.input.spinCCW.held || this.input.spinCCW.edge) {
+      this.input.spinCCW.edge = false;
+      s.dir = wrapDir(s.dir + 1);
+    }
+    if (this.input.spinCW.held || this.input.spinCW.edge) {
+      this.input.spinCW.edge = false;
+      s.dir = wrapDir(s.dir - 1);
+    }
+
+    // Thrust, Turbo Engines (2x accel for 300 ticks), and Auto-Braking (seg3:04e5..077b).
+    if (this.input.thrust.held || this.input.thrust.edge) {
+      this.input.thrust.edge = false;
+      if (this.engCur >= DEFAULTS.thrustCost) {
+        s.vx += COS32[s.dir];
+        s.vy += SIN32[s.dir];
+        if (this.turboOn) {
+          if (this.tick > this.turboEndTick) {
+            this.turboOn = false;
+          } else {
+            s.vx += COS32[s.dir];
+            s.vy += SIN32[s.dir];
+          }
+        }
+        const cx = s.x + 16;
+        const cy = s.y - 16;
+        this._spawnThrustParticle(cx, cy, s.vx, s.vy, s.dir);
+        this._spawnThrustParticle(cx, cy, s.vx, s.vy, s.dir);
+        this.engCur -= DEFAULTS.thrustCost;
+        this.onSfx('thrust');
+      }
+    } else if (this.autoBrake) {
+      s.vx = 0;
+      s.vy = 0;
+    }
+
+    // Weapons: Single/Double/Triple main guns + Side Guns + Tail Gun + Recoil (seg3:077c..1150).
+    if (this.input.fire.held || this.input.fire.edge) {
+      this.input.fire.edge = false;
+      if (this.wpnCur >= DEFAULTS.fireCost) {
+        const cx = s.x + 16;
+        const cy = s.y - 16;
+        const spd = this.bultSpeed;
+        const fvx = s.vx + COS32[s.dir] * spd;
+        const fvy = s.vy + SIN32[s.dir] * spd;
+
+        if (this.mainGuns === 1 || this.mainGuns === 3) {
+          this._spawnPlayerBullet(cx + COS32[s.dir] * 20, cy - SIN32[s.dir] * 20, fvx, fvy);
+        }
+        if (this.mainGuns === 2 || this.mainGuns === 3) {
+          const leftWing = wrapDir(s.dir + 6);
+          const rightWing = wrapDir(s.dir - 6);
+          this._spawnPlayerBullet(cx + COS32[leftWing] * 15, cy - SIN32[leftWing] * 15, fvx, fvy);
+          this._spawnPlayerBullet(cx + COS32[rightWing] * 15, cy - SIN32[rightWing] * 15, fvx, fvy);
+        }
+        if (this.sideGuns) {
+          const portPos = wrapDir(s.dir + 10);
+          const portDir = wrapDir(s.dir + 8);
+          this._spawnPlayerBullet(
+            cx + COS32[portPos] * 15,
+            cy - SIN32[portPos] * 15,
+            s.vx + COS32[portDir] * spd,
+            s.vy + SIN32[portDir] * spd
+          );
+          const stbdPos = wrapDir(s.dir - 10);
+          const stbdDir = wrapDir(s.dir - 8);
+          this._spawnPlayerBullet(
+            cx + COS32[stbdPos] * 15,
+            cy - SIN32[stbdPos] * 15,
+            s.vx + COS32[stbdDir] * spd,
+            s.vy + SIN32[stbdDir] * spd
+          );
+        }
+        if (this.tailGun) {
+          const rearDir = wrapDir(s.dir + 16);
+          this._spawnPlayerBullet(
+            cx + COS32[rearDir] * 20,
+            cy - SIN32[rearDir] * 20,
+            s.vx + COS32[rearDir] * spd,
+            s.vy + SIN32[rearDir] * spd
+          );
+        }
+
+        if (this.recoilOn) {
+          const kick = (this.mainGuns - (this.tailGun ? 1 : 0)) / 8;
+          s.vx -= COS32[s.dir] * kick;
+          s.vy -= SIN32[s.dir] * kick;
+        }
+
+        this.wpnCur -= DEFAULTS.fireCost;
+        this.onSfx('shoot');
+      }
+    }
+
+    // Hyperspace (edge-triggered, seg3:1151..1195).
+    if (this.input.hyper.edge) {
+      this.input.hyper.edge = false;
+      s.x = this.randFloat() * VIRTUAL_WIDTH;
+      s.y = this.randFloat() * VIRTUAL_HEIGHT;
+      s.ix = Math.round(s.x);
+      s.iy = Math.round(s.y);
+      this.onSfx('hyper');
+    }
+
+    // Shields (seg3:1196..1208).
+    let shieldActive = false;
+    if (this.input.shield.held || this.input.shield.edge) {
+      this.input.shield.edge = false;
+      if (this.shlCur >= DEFAULTS.shieldCost) {
+        this.shlCur -= DEFAULTS.shieldCost;
+        shieldActive = true;
+      }
+    }
+    s.shieldOn = shieldActive;
+
+    // Starfield parallax & Sparky position/friction step (seg3:1209..1245).
+    if (this.config.drawStarfield) {
+      this._scrollStars(s.vx, s.vy);
+    }
+    this._stepMotion(s);
+
+    // Collisions against rocks, bonuses, and aliens (guarded by 40-tick respawn shield, seg3:1256..163a).
+    // Snapshot `rockCount` so Destructo Shield splits do not cascade into newly spawned child rocks
+    // in the same tick (YAAC.EXE prepends children before the linked-list cursor, seg3:127f / seg2:280b).
+    if (this.tick > this.respawnEndTick) {
+      const rockCount = this.rocks.length;
+      for (let i = 0; i < rockCount; i++) {
+        const r = this.rocks[i];
+        if (r.dead || !circlesOverlap(s, r)) continue;
+        if (shieldActive) {
+          s.vx += r.vx;
+          s.vy += r.vy;
+          if (this.repulsorShield) {
+            r.vx -= s.vx;
+            r.vy -= s.vy;
+          }
+          if (this.destructoShield) {
+            this._destroyRock(r, true, null);
+          }
+        } else {
+          s.hp = 0;
+        }
+      }
+      this._compact(this.rocks);
+
+      for (let i = 0; i < this.bonuses.length; i++) {
+        const b = this.bonuses[i];
+        if (b.dead || !circlesOverlap(s, b)) continue;
+        this.applyBonusPickup(b.bonusKind);
+        b.dead = true;
+        this.onSfx('bonus');
+      }
+      this._compact(this.bonuses);
+
+      for (let i = 0; i < this.aliens.length; i++) {
+        const a = this.aliens[i];
+        if (a.dead || a.hp <= 0 || !circlesOverlap(s, a)) continue;
+        if (shieldActive) {
+          s.vx += a.vx;
+          s.vy += a.vy;
+          if (this.repulsorShield) {
+            a.vx -= s.vx;
+            a.vy -= s.vy;
+          }
+          if (this.destructoShield) {
+            a.hp = 0;
+          }
+        } else {
+          s.hp = 0;
+        }
+      }
+    }
+
+    // Per-tick E/W/S recharge clamped to [EngMax, WpnMax, ShlMax] (seg3:3602..3654).
+    this.engCur = Math.min(this.engMax, this.engCur + this.engRate);
+    this.wpnCur = Math.min(this.wpnMax, this.wpnCur + this.wpnRate);
+    this.shlCur = Math.min(this.shlMax, this.shlCur + this.shlRate);
+  }
+
+  // Apply collected Engine / Weapon / Shield bonus (seg3:384d, 3bcd, 3e5b).
+  // Optional forcedRoll ({ extraShip?: bool, choice?: 1..N }) exposed for deterministic testing.
+  applyBonusPickup(bonusKind, forcedRoll = null) {
+    const isExtraShip = forcedRoll
+      ? Boolean(forcedRoll.extraShip)
+      : this.randInt(DEFAULTS.extraShipOdds) === 0;
+    if (isExtraShip) {
+      this.ships++;
+      this.setStatus('Extra Ship!');
+      return 'Extra Ship!';
+    }
+
+    let label = '';
+    if (bonusKind === BonusKind.ENGINE) {
+      const choice = forcedRoll ? forcedRoll.choice : this.randInt(9) + 1;
+      switch (choice) {
+        case 1:
+          this.setEnergyCur(this.engMax, this.wpnCur, this.shlCur);
+          label = 'Engines Recharged';
+          break;
+        case 2:
+          this.setEnergyMax(this.engMax + DEFAULTS.powerUpStep, this.wpnMax, this.shlMax);
+          label = 'Engine PowerUp';
+          break;
+        case 3:
+          if (this.friction > DEFAULTS.frictionMin + 1e-9) {
+            this.friction = Math.max(0, Math.round((this.friction - DEFAULTS.frictionStep) * 100) / 100);
+          }
+          label = 'Friction Decrease';
+          break;
+        case 4:
+          if (this.friction < DEFAULTS.frictionMax - 1e-9) {
+            this.friction = Math.round((this.friction + DEFAULTS.frictionStep) * 100) / 100;
+          }
+          label = 'Friction Increase';
+          break;
+        case 5:
+          this.autoBrake = !this.autoBrake;
+          label = this.autoBrake ? 'Auto-Braking On' : 'Auto-Braking Off';
+          break;
+        case 6:
+          this.turboOn = true;
+          this.turboEndTick = this.tick + DEFAULTS.turboDuration;
+          label = 'Turbo Engines';
+          break;
+        case 7:
+          this.engRate = 1;
+          label = 'Normal Engine Recharge Rate';
+          break;
+        case 8:
+          this.engRate = 2;
+          label = 'Rapid Engine Recharge Rate';
+          break;
+        case 9:
+          this.recoilOn = !this.recoilOn;
+          label = this.recoilOn ? 'Recoil Dampers Disabled' : 'Recoil Dampers Enabled';
+          break;
+      }
+    } else if (bonusKind === BonusKind.WEAPON) {
+      const choice = forcedRoll ? forcedRoll.choice : this.randInt(16) + 1;
+      switch (choice) {
+        case 1:  this.mainGuns = 1;  label = 'Single Fire Weapons'; break;
+        case 2:  this.mainGuns = 2;  label = 'Double Fire Weapons'; break;
+        case 3:  this.mainGuns = 3;  label = 'Triple Fire Weapons'; break;
+        case 4:  this.bultDist = 10; label = 'Short Range Weapons'; break;
+        case 5:  this.bultDist = 20; label = 'Medium Range Weapons'; break;
+        case 6:  this.bultDist = 30; label = 'Long Range Weapons'; break;
+        case 7:  this.bultDist = 40; label = 'Extra Long Range Weapons'; break;
+        case 8:  this.bultSpeed = 6; label = 'Slow Speed Weapons'; break;
+        case 9:  this.bultSpeed = 8; label = 'Medium Speed Weapons'; break;
+        case 10: this.bultSpeed = 10; label = 'Fast Speed Weapons'; break;
+        case 11:
+          this.setEnergyCur(this.engCur, this.wpnMax, this.shlCur);
+          label = 'Weapons Recharged';
+          break;
+        case 12:
+          this.setEnergyMax(this.engMax, this.wpnMax + DEFAULTS.powerUpStep, this.shlMax);
+          label = 'Weapon PowerUp';
+          break;
+        case 13: this.wpnRate = 1; label = 'Normal Weapon Recharge Rate'; break;
+        case 14: this.wpnRate = 2; label = 'Rapid Weapon Recharge Rate'; break;
+        case 15:
+          this.sideGuns = !this.sideGuns;
+          label = this.sideGuns ? 'Side Guns Enabled' : 'Side Guns Disabled';
+          break;
+        case 16:
+          this.tailGun = !this.tailGun;
+          label = this.tailGun ? 'Tail Gun Enabled' : 'Tail Gun Disabled';
+          break;
+      }
+    } else if (bonusKind === BonusKind.SHIELD) {
+      const choice = forcedRoll ? forcedRoll.choice : this.randInt(7) + 1;
+      switch (choice) {
+        case 1: this.destructoShield = true;  label = 'Destructo Shields'; break;
+        case 2: this.destructoShield = false; label = 'Normal Shields'; break;
+        case 3:
+          this.setEnergyCur(this.engCur, this.wpnCur, this.shlMax);
+          label = 'Shields Recharged';
+          break;
+        case 4:
+          this.setEnergyMax(this.engMax, this.wpnMax, this.shlMax + DEFAULTS.powerUpStep);
+          label = 'Shield PowerUp';
+          break;
+        case 5: this.shlRate = 1; label = 'Normal Shield Recharge Rate'; break;
+        case 6: this.shlRate = 2; label = 'Rapid Shield Recharge Rate'; break;
+        case 7:
+          this.repulsorShield = !this.repulsorShield;
+          label = this.repulsorShield ? 'Repulsor Shield Enabled' : 'Repulsor Shield Disabled';
+          break;
+      }
+    }
+
+    if (label) this.setStatus(label);
+    return label;
+  }
+
+  // Exact 9-tier badguy spawn schedule (seg1:3bcf..3e4c).
+  _checkAlienSpawns() {
+    const rockCount = this.rocks.length;
+    if (rockCount < this.wave + 4) {
+      if (!this.alienPhaseActive) {
+        this.alienPhaseActive = true;
+        this.alienPhaseTicks = 0;
+      } else {
+        this.alienPhaseTicks++;
+      }
+
+      const ac = this.aliens.length;
+      if (ac < 1 && this.randInt(60) === 0) {
+        this.spawnAlienOnEdge(AlienKind.WIMPY);
+      }
+      if (this.wave > 4 && ac < 2) {
+        if (this.randInt(1000) === 0) this.spawnAlienOnEdge(AlienKind.WIMPY);
+        if (this.randInt(2000) === 0) this.spawnAlienOnEdge(AlienKind.HEFTY);
+        if (this.randInt(2000) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+      }
+      if (this.wave > 7 && ac < 3) {
+        if (this.randInt(500) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+      }
+    }
+
+    if (!this.alienPhaseActive) return;
+    const t = this.alienPhaseTicks;
+    const ac = this.aliens.length;
+
+    if (this.wave < 3) return;
+    if (t > 150 && ac < 3) {
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.WIMPY);
+      if (this.randInt(1000) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+    }
+    if (this.wave < 6) return;
+    if (t > 300 && ac < 4) {
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.HEFTY);
+    }
+    if (this.wave < 9) return;
+    if (t > 450 && ac < 5) {
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.WIMPY);
+      if (this.randInt(400) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+    }
+    if (this.wave < 12) return;
+    if (t > 600 && ac < 6) {
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.HEFTY);
+      if (this.randInt(300) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+    }
+    if (this.wave < 20) return;
+    if (t > 700 && ac < 8) {
+      if (this.randInt(100) === 0) this.spawnAlienOnEdge(AlienKind.HEFTY);
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+    }
+    if (this.wave < 30) return;
+    if (t > 800 && ac < 10) {
+      if (this.randInt(70) === 0) this.spawnAlienOnEdge(AlienKind.WIMPY);
+      if (this.randInt(100) === 0) this.spawnAlienOnEdge(AlienKind.HEFTY);
+      if (this.randInt(200) === 0) this.spawnAlienOnEdge(AlienKind.MINER);
+    }
+  }
+
+  // Render active playfield in exact YAAC draw order (seg1:3b2a..3b55, 3ef0..3f84):
+  // Black -> Stars -> Rocks -> Aliens -> Fireballs -> Shrapnel -> Thrust -> Bullets -> Bonuses -> Ship.
+  renderPlayfield() {
+    const fb = this.fb;
+    const assets = this.assets;
+    fb.clear();
+
+    if (this.config.drawStarfield) {
+      for (let i = 0; i < this.stars.length; i++) {
+        const st = this.stars[i];
+        fb.putPixel(Math.round(st.x), Math.round(st.y), st.color);
+      }
+    }
+
+    const rockSet = assets.rockSets[this.rockSetIndex] || assets.rockSets[0];
+    for (let i = 0; i < this.rocks.length; i++) {
+      const r = this.rocks[i];
+      if (!r.dead) fb.drawSprite(rockSet[r.size][r.frame], r.ix, r.iy);
+    }
+
+    for (let i = 0; i < this.aliens.length; i++) {
+      const a = this.aliens[i];
+      if (!a.dead) fb.drawSprite(assets.aliens[a.alienKind][a.dir], a.ix, a.iy);
+    }
+
+    if (this.config.drawFireball) {
+      for (let i = 0; i < this.fireballs.length; i++) {
+        const f = this.fireballs[i];
+        if (!f.dead) fb.drawSprite(assets.fireballs[f.frame], f.ix, f.iy);
+      }
+    }
+
+    if (this.config.drawShrapnel) {
+      for (let i = 0; i < this.shrapnel.length; i++) {
+        const p = this.shrapnel[i];
+        if (!p.dead) fb.drawSprite(assets.shrapnel[p.frame], p.ix, p.iy);
+      }
+    }
+
+    if (this.config.drawThrust) {
+      for (let i = 0; i < this.thrustParticles.length; i++) {
+        const p = this.thrustParticles[i];
+        if (!p.dead) fb.drawSprite(assets.thrust[p.frame], p.ix, p.iy);
+      }
+    }
+
+    for (let i = 0; i < this.bullets.length; i++) {
+      const b = this.bullets[i];
+      if (!b.dead) fb.drawSprite(assets.bullets[b.spriteIdx], b.ix, b.iy);
+    }
+
+    for (let i = 0; i < this.bonuses.length; i++) {
+      const b = this.bonuses[i];
+      if (!b.dead) {
+        const idx = b.bonusKind * 2 + (b.anim >> 1) + 1;
+        fb.drawSprite(assets.bonuses[idx], b.ix, b.iy);
+      }
+    }
+
+    if (this.ship && this.ship.alive) {
+      const blinkVisible = this.tick > this.respawnEndTick || (this.tick % 2 === 0);
+      if (blinkVisible) {
+        const sheet = this.ship.shieldOn ? assets.shipShield : assets.ship;
+        fb.drawSprite(sheet[this.ship.dir], this.ship.ix, this.ship.iy);
+      }
+    }
+  }
+
+  // Resolve current virtual framebuffer to RGBA32 (respecting active palette fade).
+  getFrameRgba() {
+    return this.fb.present(this.fadeLevel);
+  }
+
+  _compact(list) {
+    let write = 0;
+    for (let read = 0; read < list.length; read++) {
+      if (!list[read].dead) {
+        list[write++] = list[read];
+      }
+    }
+    list.length = write;
   }
 }

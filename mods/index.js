@@ -1,9 +1,9 @@
 /*
- * Central mod registry for YAAC 0.1.1 JS.
+ * Central mod registry for Y.A.A.C. v1.1 (1996 David Bollinger) JS.
  *
- * Keeps the stock YAAC 0.1.1 core under src/ 100% pure while allowing optional
- * browser enhancements (such as mobile/touch controls) to layer cleanly on top.
- * Pass ?nomods (or ?mods=0) in the URL to run strictly stock YAAC 0.1.1.
+ * Keeps the stock 1996 Y.A.A.C. v1.1 engine and Win95 UI under src/ 100% pure
+ * while layering optional browser ergonomics (auto-detected mobile touch controls)
+ * cleanly on top. Append ?nomods (or ?mods=0) to disable all mods.
  */
 
 import { initTouchControlsMod } from './touch-controls.js';
@@ -20,13 +20,17 @@ export function isModsDisabled(search = '') {
   );
 }
 
-export async function initMods(ctx, registry = MOD_REGISTRY) {
+export function areModsEnabled(search = '') {
+  return !isModsDisabled(search);
+}
+
+export function initMods(ctx, registry = MOD_REGISTRY) {
   if (!ctx || isModsDisabled(ctx.search || '')) {
     return [];
   }
   const active = [];
   for (const initMod of registry) {
-    const mod = await initMod(ctx);
+    const mod = initMod(ctx);
     if (mod) active.push(mod);
   }
   return active;

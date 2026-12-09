@@ -1,463 +1,263 @@
-/*
- * YAAC 0.1.1 asset manifest and pure decoders:
- * - data/init.py (textures, meshes, sounds)
- * - src/texturestore.cpp (24-bit Windows BMP -> OpenGL bottom-up RGB/RGBA with ac alpha)
- * - src/meshparser.cpp (.mesh primitive list parser with 0.2 point scale)
- * - src/soundengine.cpp (8-bit and 16-bit PCM WAV decoder)
- * - src/world.cpp (digital.bmp display-list font metrics & UVs)
- * - src/engine.cpp (32x32 arrow XPM crosshair cursor, hotspot 15,9)
- */
+// Lossless pure-JS decoders for original 1996 Y.A.A.C. v1.1 8-bit assets:
+// - YAAC.PCX (ZSoft PCX v5 8-bit RLE: 500x400 title image + 256-color palette)
+// - All 17 raw Fastgraph bottom-to-top .DAT sprite sheets (index 0 = transparent)
+// - Runtime-generated 16-frame 2x2 thrust (pal[0x8f..0x80]) & shrapnel (pal[0x20..0x11])
+// - Indexed 500x400 Fastgraph virtual buffer -> RGBA32 with 64-step palette fade.
 
-// Exact mirror of data/init.py.
-export const ASSET_MANIFEST = {
-  textures: [
-    { file: 'digital.bmp', name: 'fonts', alpha: true },
-    { file: 'player.bmp', name: 'player_tga', alpha: false },
-    { file: 'can_s.bmp', name: 'can_s', alpha: false },
-    { file: 'enemy01.bmp', name: 'ship', alpha: false },
-    { file: 'bar.bmp', name: 'bar', alpha: true },
-    { file: 'bolt.bmp', name: 'bolt', alpha: true },
-    { file: 'moon.bmp', name: 'rock', alpha: false },
-    { file: 'horsehead.bmp', name: 'horsehead', alpha: false },
-    { file: 'explosion.bmp', name: 'explosion', alpha: true },
-    { file: 'smoke.bmp', name: 'smoke', alpha: true },
-    { file: 'lasergun.bmp', name: 'lasergun', alpha: false },
-    { file: 'jolt.bmp', name: 'jolt', alpha: false },
-    { file: 'rocket.bmp', name: 'rocket', alpha: false },
-  ],
-  meshes: [
-    { file: 'player.mesh', name: 'player' },
-    { file: 'enemy01.mesh', name: 'enemy01' },
-    { file: 'lasergun.mesh', name: 'lasergun' },
-    { file: 'vulcangun.mesh', name: 'vulcangun' },
-    { file: 'rocketlauncher.mesh', name: 'rocketlauncher' },
-    { file: 'smoke.mesh', name: 'smoke' },
-    { file: 'joltcan.mesh', name: 'joltcan' },
-  ],
-  sounds: [
-    { file: 'phaser.wav', name: 'laser' },
-    { file: 'boom.wav', name: 'boom' },
-    { file: 'explosion.wav', name: 'explosion' },
-    { file: 'ping.wav', name: 'ping' },
-    { file: 'jetPackLoop.wav', name: 'thruster' },
-    { file: 'TRFgunLoop.wav', name: 'vulcan' },
-    { file: 'ssThruster.wav', name: 'rocket' },
-  ],
-};
+import {
+  VIRTUAL_WIDTH,
+  VIRTUAL_HEIGHT,
+  DIR_COUNT,
+  ROCKSET_COUNT,
+  FADE_STEPS,
+  DEFAULTS,
+} from './constants.js';
 
-// Mirrors texturestore.cpp LoadBMP() + loadtexture(filename, name, ac).
-// Returns bottom-up rows (row 0 = OpenGL v=0 bottom) in RGB (channels=3) or RGBA (channels=4).
-export function decodeBmp(arrayBuffer, alphaChannel = false) {
-  const bytes = new Uint8Array(arrayBuffer);
-  const view = new DataView(arrayBuffer);
-  if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
-    throw new Error('Invalid BMP header');
+// Decode ZSoft PCX v5 8-bit single-plane file.
+export function decodePcx(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length < 128 + 769 || bytes[0] !== 0x0a || bytes[2] !== 1 || bytes[3] !== 8) {
+    throw new Error('Invalid 8-bit RLE PCX header');
   }
-  const pixelOffset = view.getUint32(10, true);
-  const width = view.getInt32(18, true);
-  const rawHeight = view.getInt32(22, true);
-  const bpp = view.getUint16(28, true);
-  const compression = view.getUint32(30, true);
-  if (width <= 0 || rawHeight === 0 || bpp !== 24 || compression !== 0) {
-    throw new Error(`Unsupported BMP format: ${width}x${rawHeight} ${bpp}bpp comp=${compression}`);
-  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const xmin = view.getUint16(4, true);
+  const ymin = view.getUint16(6, true);
+  const xmax = view.getUint16(8, true);
+  const ymax = view.getUint16(10, true);
+  const bpl = view.getUint16(66, true);
+  const width = xmax - xmin + 1;
+  const height = ymax - ymin + 1;
 
-  const topDown = rawHeight < 0;
-  const height = Math.abs(rawHeight);
-  const rowStride = (width * 3 + 3) & ~3;
-  if (pixelOffset + rowStride * height > bytes.length) {
-    throw new Error('Truncated BMP pixel data');
+  const palMarker = bytes.length - 769;
+  if (bytes[palMarker] !== 0x0c) {
+    throw new Error('Missing 256-color PCX VGA palette marker');
   }
+  const palette = new Uint8Array(768);
+  palette.set(bytes.subarray(palMarker + 1, palMarker + 769));
 
-  const channels = alphaChannel ? 4 : 3;
-  const out = new Uint8Array(width * height * channels);
+  const decoded = new Uint8Array(bpl * height);
+  let src = 128;
   let dst = 0;
-  for (let row = 0; row < height; row++) {
-    // OpenGL expects row 0 = bottom. Standard positive-height BMP stores bottom row first.
-    // Note LoadBMP() in texturestore.cpp swaps row i with row h-1-i for i < h/2 (all YAAC BMPs have even height).
-    const srcRow = topDown ? height - 1 - row : row;
-    let src = pixelOffset + srcRow * rowStride;
-    for (let col = 0; col < width; col++) {
-      const b = bytes[src];
-      const g = bytes[src + 1];
-      const r = bytes[src + 2];
-      src += 3;
-      out[dst] = r;
-      out[dst + 1] = g;
-      out[dst + 2] = b;
-      if (alphaChannel) {
-        // texturestore.cpp:107-108:
-        // int alpha = (r + g + b) * 2;
-        // data[t*4+3] = alpha > 128 ? 255 : alpha;
-        const alpha = (r + g + b) * 2;
-        out[dst + 3] = alpha > 128 ? 255 : alpha;
-        dst += 4;
-      } else {
-        dst += 3;
-      }
-    }
-  }
-  return { width, height, channels, data: out };
-}
-
-export const PRIM_MODE = {
-  TRIANGLES: 'TRIANGLES',
-  TRIANGLE_STRIP: 'TRIANGLE_STRIP',
-  TRIANGLE_FAN: 'TRIANGLE_FAN',
-};
-
-// Mirrors meshparser.cpp mesh::add_primitive() + mesh::render().
-export function parseMesh(text) {
-  const lines = text.split('\n');
-  let curTexture = null; // mesh::render() starts with glDisable(GL_TEXTURE_2D)
-  let curNormal = [0, 0, 1];
-  let curTexCoord = [0, 0];
-  let curColor = null; // null means inherit current GL color (e.g. smoke.mesh)
-  let active = null;
-  const batches = [];
-
-  for (let raw of lines) {
-    if (raw.endsWith('\r')) raw = raw.slice(0, -1);
-    if (raw.length < 4) continue;
-    const cmd = raw.slice(0, 4);
-    const rest = raw.slice(4);
-
-    if (cmd === 'pnt\t') {
-      const parts = rest.trim().split(/\s+/);
-      const x = Math.fround(parseFloat(parts[0]) * 0.2);
-      const y = Math.fround(parseFloat(parts[1]) * 0.2);
-      const z = Math.fround(parseFloat(parts[2]) * 0.2);
-      if (active) {
-        active.positions.push(x, y, z);
-        active.normals.push(curNormal[0], curNormal[1], curNormal[2]);
-        active.uvs.push(curTexCoord[0], curTexCoord[1]);
-        if (curColor) {
-          active.colors.push(curColor[0], curColor[1], curColor[2], curColor[3]);
-          active.hasExplicitColor = true;
-        } else {
-          active.colors.push(1, 1, 1, 1);
-          active.usesInheritedColor = true;
-        }
-        active.count++;
-      }
-    } else if (cmd === 'nor\t') {
-      const parts = rest.trim().split(/\s+/);
-      curNormal = [
-        Math.fround(parseFloat(parts[0])),
-        Math.fround(parseFloat(parts[1])),
-        Math.fround(parseFloat(parts[2])),
-      ];
-    } else if (cmd === 'tec\t') {
-      const parts = rest.trim().split(/\s+/);
-      curTexCoord = [
-        Math.fround(parseFloat(parts[0])),
-        Math.fround(parseFloat(parts[1])),
-      ];
-    } else if (cmd === 'col\t') {
-      const parts = rest.trim().split(/\s+/);
-      curColor = [
-        Math.fround(parseFloat(parts[0])),
-        Math.fround(parseFloat(parts[1])),
-        Math.fround(parseFloat(parts[2])),
-        Math.fround(parseFloat(parts[3])),
-      ];
-    } else if (cmd === 'tex\t') {
-      // meshparser.cpp:120 strips the trailing '\n' (already removed by split).
-      curTexture = rest;
-    } else if (cmd === 'etx\t') {
-      curTexture = null;
-    } else if (cmd === 'btf\t' || cmd === 'bts\t' || cmd === 'btr\t') {
-      const mode =
-        cmd === 'btf\t'
-          ? PRIM_MODE.TRIANGLE_FAN
-          : cmd === 'bts\t'
-            ? PRIM_MODE.TRIANGLE_STRIP
-            : PRIM_MODE.TRIANGLES;
-      active = {
-        mode,
-        texture: curTexture,
-        positions: [],
-        normals: [],
-        uvs: [],
-        colors: [],
-        count: 0,
-        hasExplicitColor: false,
-        usesInheritedColor: false,
-      };
-    } else if (cmd === 'end\t') {
-      if (active && active.count > 0) {
-        batches.push({
-          mode: active.mode,
-          texture: active.texture,
-          positions: new Float32Array(active.positions),
-          normals: new Float32Array(active.normals),
-          uvs: new Float32Array(active.uvs),
-          colors: active.hasExplicitColor && !active.usesInheritedColor
-            ? new Float32Array(active.colors)
-            : null,
-          count: active.count,
-        });
-      }
-      active = null;
+  while (src < palMarker && dst < decoded.length) {
+    const b = bytes[src++];
+    if ((b & 0xc0) === 0xc0) {
+      const count = b & 0x3f;
+      const val = bytes[src++];
+      const end = Math.min(dst + count, decoded.length);
+      decoded.fill(val, dst, end);
+      dst = end;
+    } else {
+      decoded[dst++] = b;
     }
   }
 
-  return {
-    batches,
-    finalColor: curColor ? new Float32Array(curColor) : null,
-  };
+  // Crop top-left 500x400 Fastgraph virtual buffer (all non-zero title pixels are in [0..499]x[0..399]).
+  const titlePixels = new Uint8Array(VIRTUAL_WIDTH * VIRTUAL_HEIGHT);
+  const copyW = Math.min(VIRTUAL_WIDTH, width);
+  const copyH = Math.min(VIRTUAL_HEIGHT, height);
+  for (let y = 0; y < copyH; y++) {
+    const rowStart = y * bpl;
+    titlePixels.set(decoded.subarray(rowStart, rowStart + copyW), y * VIRTUAL_WIDTH);
+  }
+
+  return { width, height, palette, titlePixels };
 }
 
-// Decodes standard uncompressed PCM RIFF/WAVE (8-bit unsigned & 16-bit signed LE).
-export function decodeWav(arrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-  const view = new DataView(arrayBuffer);
-  if (
-    bytes.length < 44 ||
-    readFourCC(bytes, 0) !== 'RIFF' ||
-    readFourCC(bytes, 8) !== 'WAVE'
-  ) {
-    throw new Error('Invalid WAV header');
+// Convert one Fastgraph bottom-to-top sprite (row 0 = bottom, row h-1 = top) to top-to-bottom indexed sprite.
+export function decodeSprite(bytes, offset, width, height) {
+  const size = width * height;
+  if (offset + size > bytes.length) {
+    throw new Error(`Sprite slice out of range: offset=${offset} size=${size} len=${bytes.length}`);
   }
-
-  let format = 0;
-  let numChannels = 0;
-  let sampleRate = 0;
-  let bitsPerSample = 0;
-  let dataOffset = -1;
-  let dataSize = 0;
-
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const id = readFourCC(bytes, offset);
-    const size = view.getUint32(offset + 4, true);
-    const body = offset + 8;
-    if (id === 'fmt ' && size >= 16 && body + 16 <= bytes.length) {
-      format = view.getUint16(body, true);
-      numChannels = view.getUint16(body + 2, true);
-      sampleRate = view.getUint32(body + 4, true);
-      bitsPerSample = view.getUint16(body + 14, true);
-    } else if (id === 'data') {
-      dataOffset = body;
-      dataSize = Math.min(size, bytes.length - body);
-      break;
-    }
-    offset = body + size + (size & 1);
+  const pixels = new Uint8Array(size);
+  for (let dy = 0; dy < height; dy++) {
+    const sy = height - 1 - dy;
+    const srcOff = offset + sy * width;
+    pixels.set(bytes.subarray(srcOff, srcOff + width), dy * width);
   }
-
-  if (
-    format !== 1 ||
-    numChannels < 1 ||
-    sampleRate < 1 ||
-    (bitsPerSample !== 8 && bitsPerSample !== 16) ||
-    dataOffset < 0
-  ) {
-    throw new Error(`Unsupported WAV PCM format: fmt=${format} ch=${numChannels} bits=${bitsPerSample}`);
-  }
-
-  const bytesPerSample = bitsPerSample >> 3;
-  const frameCount = Math.floor(dataSize / (numChannels * bytesPerSample));
-  const channels = Array.from({ length: numChannels }, () => new Float32Array(frameCount));
-
-  let ptr = dataOffset;
-  for (let i = 0; i < frameCount; i++) {
-    for (let ch = 0; ch < numChannels; ch++) {
-      if (bitsPerSample === 8) {
-        channels[ch][i] = (bytes[ptr] - 128) / 128;
-        ptr += 1;
-      } else {
-        const s = view.getInt16(ptr, true);
-        channels[ch][i] = s < 0 ? s / 32768 : s / 32767;
-        ptr += 2;
-      }
-    }
-  }
-
-  return {
-    sampleRate,
-    numChannels,
-    bitsPerSample,
-    frameCount,
-    duration: frameCount / sampleRate,
-    channels,
-  };
+  return { width, height, pixels };
 }
 
-function readFourCC(bytes, offset) {
-  return String.fromCharCode(
-    bytes[offset],
-    bytes[offset + 1],
-    bytes[offset + 2],
-    bytes[offset + 3],
-  );
+// Decode a contiguous 1-indexed array (index 0 unused null, 1..count populated) of fixed-size sprites.
+export function decodeSpriteSheet(buffer, width, height, count, byteOffset = 0) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const frameBytes = width * height;
+  if (byteOffset + frameBytes * count > bytes.length) {
+    throw new Error(`Sheet too small: expected ${byteOffset + frameBytes * count}, got ${bytes.length}`);
+  }
+  const frames = [null];
+  for (let i = 0; i < count; i++) {
+    frames.push(decodeSprite(bytes, byteOffset + i * frameBytes, width, height));
+  }
+  return frames;
 }
 
-// Mirrors world.cpp:58-65 gamestrlen().
-export function gameStrLen(text) {
-  let tot = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c >= 65 && c <= 90) tot += 32;
-    else tot += 16;
+// Decode one ROCKSETn.DAT (256,000 bytes: 32x64x64 + 32x48x48 + 32x32x32 + 32x24x24, seg4:0d23).
+export function decodeRockSet(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length !== 256000) {
+    throw new Error(`Invalid ROCKSET size: expected 256000, got ${bytes.length}`);
   }
-  return tot;
+  let offset = 0;
+  const set = {};
+  for (const size of [64, 48, 32, 24]) {
+    set[size] = decodeSpriteSheet(bytes, size, size, DIR_COUNT, offset);
+    offset += DIR_COUNT * size * size;
+  }
+  return set;
 }
 
-// Mirrors world.cpp:601-670 digital_font display lists (128 ASCII slots).
-// Unmapped slots (such as ':' and '-') are null, producing zero geometry and zero cursor advance,
-// identical to unpopulated OpenGL display lists created by glGenLists(128).
-export function buildFontGlyphs() {
-  const glyphs = new Array(128).fill(null);
-  const ZERO = '0'.charCodeAt(0);
-  const LOWER_A = 'a'.charCodeAt(0);
-  const UPPER_A = 'A'.charCodeAt(0);
+// Build runtime 16-frame 2x2 thrust (0x90 - i) & shrapnel (0x21 - i) sprites (seg4:0693..0791).
+export function buildParticleSprites() {
+  const thrust = [null];
+  const shrapnel = [null];
+  for (let i = 1; i <= DEFAULTS.particleFrames; i++) {
+    const tp = new Uint8Array(4);
+    tp.fill(0x90 - i); // 0x8f (bright yellow-white) down to 0x80 (deep ember red)
+    thrust.push({ width: 2, height: 2, pixels: tp });
 
-  // Digits 1..9, 0, ' ' ('0'-16 = 32), '.' ('0'-2 = 46)
-  const fontOffsets = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, -16, -2];
-  for (let tx = 0; tx < 12; tx++) {
-    const cx = tx * 0.0625;
-    const cy = 0;
-    const code = ZERO + fontOffsets[tx];
-    glyphs[code] = {
-      width: 16,
-      height: 32,
-      advance: 16,
-      u0: cx,
-      v0: 1 - cy - 0.125,
-      u1: cx + 0.0625,
-      v1: 1 - cy,
-    };
+    const sp = new Uint8Array(4);
+    sp.fill(0x21 - i); // 0x20 .. 0x11 (greyscale ramp cooling to dark grey)
+    shrapnel.push({ width: 2, height: 2, pixels: sp });
   }
-
-  // Lowercase 'a'..'z' (16x32)
-  for (let tx = 0; tx < 26; tx++) {
-    const ty = Math.trunc(tx / 16);
-    const sy = 0.125;
-    const sx = 0.0625;
-    const cx = (tx % 16) * sx;
-    const cy = ty * sy + sy;
-    glyphs[LOWER_A + tx] = {
-      width: 16,
-      height: 32,
-      advance: 16,
-      u0: cx,
-      v0: 1 - cy - sy,
-      u1: cx + sx,
-      v1: 1 - cy,
-    };
-  }
-
-  // Uppercase 'A'..'Z' plus '[' ('A'+26 = 91, copyright symbol glyph, 32x32)
-  for (let tx = 0; tx < 27; tx++) {
-    const ty = Math.trunc(tx / 8);
-    const sy = 0.125;
-    const sx = 0.125;
-    const cx = (tx % 8) * sx;
-    const cy = ty * sy + sy * 3;
-    glyphs[UPPER_A + tx] = {
-      width: 32,
-      height: 32,
-      advance: 32,
-      u0: cx,
-      v0: 1 - cy - sy,
-      u1: cx + sx,
-      v1: 1 - cy,
-    };
-  }
-
-  return glyphs;
+  // Note: palette[0x1f] = (248,252,252) bright white, palette[0x20] = (16,8,0); preserve exact seg4:0778 index!
+  return { thrust, shrapnel };
 }
 
-// Mirrors engine.cpp:37-78 arrow[] XPM cursor (32x32, hotspot 15,9).
-export const CROSSHAIR_ROWS = [
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '               X                ',
-  '              X.X               ',
-  '              X.X               ',
-  '              X.X               ',
-  '           XXXX.XXXX            ',
-  '          X.........X           ',
-  '           XXXX.XXXX            ',
-  '              X.X               ',
-  '              X.X               ',
-  '              X.X               ',
-  '               X                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-  '                                ',
-];
-
-export const CROSSHAIR_HOTSPOT = { x: 15, y: 9 };
-
-export function buildCrosshairRgba() {
-  const rgba = new Uint8ClampedArray(32 * 32 * 4);
-  for (let row = 0; row < 32; row++) {
-    const line = CROSSHAIR_ROWS[row];
-    for (let col = 0; col < 32; col++) {
-      const ch = line[col];
-      const idx = (row * 32 + col) * 4;
-      if (ch === 'X') {
-        rgba[idx] = 0;
-        rgba[idx + 1] = 0;
-        rgba[idx + 2] = 0;
-        rgba[idx + 3] = 255;
-      } else if (ch === '.') {
-        rgba[idx] = 255;
-        rgba[idx + 1] = 255;
-        rgba[idx + 2] = 255;
-        rgba[idx + 3] = 255;
-      }
-    }
-  }
-  return rgba;
-}
-
-export async function loadGameAssets(baseUrl = './data/') {
-  const prefix = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-
-  const [textures, meshes, sounds] = await Promise.all([
-    Promise.all(
-      ASSET_MANIFEST.textures.map(async (entry) => {
-        const res = await fetch(`${prefix}${entry.file}`);
-        if (!res.ok) throw new Error(`Failed to load texture ${entry.file}: ${res.status}`);
-        const buf = await res.arrayBuffer();
-        return { name: entry.name, alpha: entry.alpha, image: decodeBmp(buf, entry.alpha) };
-      }),
-    ),
-    Promise.all(
-      ASSET_MANIFEST.meshes.map(async (entry) => {
-        const res = await fetch(`${prefix}${entry.file}`);
-        if (!res.ok) throw new Error(`Failed to load mesh ${entry.file}: ${res.status}`);
-        const text = await res.text();
-        return { name: entry.name, mesh: parseMesh(text) };
-      }),
-    ),
-    Promise.all(
-      ASSET_MANIFEST.sounds.map(async (entry) => {
-        const res = await fetch(`${prefix}${entry.file}`);
-        if (!res.ok) throw new Error(`Failed to load sound ${entry.file}: ${res.status}`);
-        const buf = await res.arrayBuffer();
-        return { name: entry.name, wav: decodeWav(buf) };
-      }),
-    ),
+// Load and decode all 1996 graphical assets using a pluggable binary fetcher `loadBinary(relPath)`.
+export async function loadGraphicsAssets(loadBinary) {
+  const [
+    pcxBuf,
+    shipBuf,
+    ship2Buf,
+    alie1Buf,
+    alie2Buf,
+    alie3Buf,
+    bonusBuf,
+    bultBuf,
+    explBuf,
+    thruBuf,
+    ...rockBufs
+  ] = await Promise.all([
+    loadBinary('data/yaac.pcx'),
+    loadBinary('data/shipset.dat'),
+    loadBinary('data/shipset2.dat'),
+    loadBinary('data/alieset1.dat'),
+    loadBinary('data/alieset2.dat'),
+    loadBinary('data/alieset3.dat'),
+    loadBinary('data/bonuset.dat'),
+    loadBinary('data/bultset.dat'),
+    loadBinary('data/explset.dat'),
+    loadBinary('data/thruset.dat'),
+    ...Array.from({ length: ROCKSET_COUNT }, (_, i) => loadBinary(`data/rockset${i}.dat`)),
   ]);
 
-  return { textures, meshes, sounds };
+  const { palette, titlePixels } = decodePcx(pcxBuf);
+  const thruBytes = thruBuf instanceof Uint8Array ? thruBuf : new Uint8Array(thruBuf);
+  if (thruBytes.length !== 64) {
+    throw new Error(`Invalid THRUSET.DAT length: ${thruBytes.length}`);
+  }
+  const { thrust, shrapnel } = buildParticleSprites();
+
+  return {
+    palette,
+    titlePixels,
+    ship: decodeSpriteSheet(shipBuf, 32, 32, DIR_COUNT),
+    shipShield: decodeSpriteSheet(ship2Buf, 32, 32, DIR_COUNT),
+    aliens: {
+      1: decodeSpriteSheet(alie1Buf, 32, 32, DIR_COUNT), // WIMPY
+      2: decodeSpriteSheet(alie2Buf, 32, 32, DIR_COUNT), // HEFTY
+      3: decodeSpriteSheet(alie3Buf, 32, 32, DIR_COUNT), // MINER
+    },
+    bonuses: decodeSpriteSheet(bonusBuf, 24, 24, 6),
+    bullets: decodeSpriteSheet(bultBuf, 8, 8, 8),
+    fireballs: decodeSpriteSheet(explBuf, 24, 24, 12),
+    thrust,
+    shrapnel,
+    rockSets: rockBufs.map((buf) => decodeRockSet(buf)),
+  };
+}
+
+// Fastgraph-exact 8-bit 500x400 indexed virtual framebuffer with palette-fade LUT.
+export class IndexedFramebuffer {
+  constructor(palette, width = VIRTUAL_WIDTH, height = VIRTUAL_HEIGHT) {
+    this.width = width;
+    this.height = height;
+    this.basePalette = palette;
+    this.indices = new Uint8Array(width * height);
+    this.rgba = new Uint8ClampedArray(width * height * 4);
+    this.rgba32 = new Uint32Array(this.rgba.buffer);
+    this.lut32 = new Uint32Array(256);
+    this._cachedFade = -1;
+    this.setFade(FADE_STEPS);
+  }
+
+  // fadeLevel in 0..64 (0 = full black, 64 = full brightness; seg4:14d0..15c8).
+  setFade(fadeLevel) {
+    const clamped = Math.max(0, Math.min(FADE_STEPS, Math.round(fadeLevel)));
+    if (clamped === this._cachedFade) return;
+    this._cachedFade = clamped;
+    const pal = this.basePalette;
+    // Little-endian ABGR packing for RGBA ImageData.
+    this.lut32[0] = 0xff000000;
+    for (let i = 1; i < 256; i++) {
+      const r = (pal[i * 3] * clamped) >> 6;
+      const g = (pal[i * 3 + 1] * clamped) >> 6;
+      const b = (pal[i * 3 + 2] * clamped) >> 6;
+      this.lut32[i] = 0xff000000 | (b << 16) | (g << 8) | r;
+    }
+  }
+
+  clear() {
+    this.indices.fill(0);
+  }
+
+  blitFull(srcIndices) {
+    this.indices.set(srcIndices);
+  }
+
+  putPixel(x, y, colorIndex) {
+    if (x < 0 || x >= this.width || y < 0 || y >= this.height || colorIndex === 0) return;
+    this.indices[y * this.width + x] = colorIndex;
+  }
+
+  // Fastgraph fg_move(ix, iy) + fg_clpimage(bits, w, h):
+  // ix = left edge, iy = bottom edge (inclusive) -> top = iy - h + 1; color index 0 is transparent.
+  drawSprite(sprite, ix, iy) {
+    if (!sprite) return;
+    const sw = sprite.width;
+    const sh = sprite.height;
+    const top = iy - sh + 1;
+    const x0 = ix < 0 ? 0 : ix;
+    const y0 = top < 0 ? 0 : top;
+    const x1 = ix + sw > this.width ? this.width : ix + sw;
+    const y1 = top + sh > this.height ? this.height : top + sh;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const sp = sprite.pixels;
+    const dst = this.indices;
+    const fbW = this.width;
+    for (let y = y0; y < y1; y++) {
+      let sIdx = (y - top) * sw + (x0 - ix);
+      let dIdx = y * fbW + x0;
+      const span = x1 - x0;
+      for (let k = 0; k < span; k++) {
+        const c = sp[sIdx + k];
+        if (c !== 0) dst[dIdx + k] = c;
+      }
+    }
+  }
+
+  // Resolve 8-bit indices to 32-bit RGBA buffer via active fade LUT.
+  present(fadeLevel = FADE_STEPS) {
+    this.setFade(fadeLevel);
+    const idx = this.indices;
+    const out = this.rgba32;
+    const lut = this.lut32;
+    const n = idx.length;
+    for (let i = 0; i < n; i++) {
+      out[i] = lut[idx[i]];
+    }
+    return this.rgba;
+  }
 }

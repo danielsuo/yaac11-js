@@ -1,0 +1,782 @@
+/* Authentic 1996 Windows 95 / Borland Delphi 1 TGameForm & modal dialog stylesheet.
+   All panel, gauge, label, and dialog dimensions match YAAC.EXE DFM resources 1:1. */
+
+:root {
+  --w95-desktop: #008080;
+  --w95-face: #c0c0c0;
+  --w95-light: #dfdfdf;
+  --w95-hilite: #ffffff;
+  --w95-shadow: #808080;
+  --w95-dkshadow: #000000;
+  --w95-title: #000080;
+  --w95-title-text: #ffffff;
+  --w95-text: #000000;
+  --w95-disabled: #808080;
+  --w95-select: #000080;
+  --w95-select-text: #ffffff;
+  --w95-font-ui: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Geneva, Arial, sans-serif;
+  --w95-font-sys: "Fixedsys", "System", "MS Sans Serif", Tahoma, Arial, sans-serif;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--w95-desktop);
+  color: var(--w95-text);
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.win95-desktop {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* Classic Win95 4px raised window frame */
+.win95-window {
+  position: relative;
+  background: var(--w95-face);
+  padding: 3px;
+  border-top: 1px solid var(--w95-light);
+  border-left: 1px solid var(--w95-light);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow:
+    inset 1px 1px 0 var(--w95-hilite),
+    inset -1px -1px 0 var(--w95-shadow),
+    2px 2px 8px rgba(0, 0, 0, 0.35);
+  flex-shrink: 0;
+}
+
+/* Active title bar (18px tall, classic Win95 navy) */
+.win95-titlebar {
+  height: 18px;
+  background: var(--w95-title);
+  color: var(--w95-title-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1px 2px 1px 3px;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.win95-title-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.win95-title-icon {
+  width: 16px;
+  height: 16px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  flex-shrink: 0;
+}
+
+.win95-title-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 16px;
+}
+
+.win95-title-buttons {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  flex-shrink: 0;
+}
+
+.win95-caption-btn {
+  width: 16px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-hilite);
+  border-left: 1px solid var(--w95-hilite);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow: inset -1px -1px 0 var(--w95-shadow);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  position: relative;
+}
+
+.win95-caption-close {
+  margin-left: 2px;
+}
+
+.win95-caption-btn:active {
+  border-top-color: var(--w95-dkshadow);
+  border-left-color: var(--w95-dkshadow);
+  border-right-color: var(--w95-hilite);
+  border-bottom-color: var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-shadow);
+}
+
+.win95-glyph-min {
+  display: block;
+  width: 6px;
+  height: 2px;
+  background: #000;
+  margin-top: 5px;
+  margin-right: 2px;
+}
+
+.win95-glyph-max {
+  display: block;
+  width: 9px;
+  height: 8px;
+  border: 1px solid #000;
+  border-top-width: 2px;
+}
+
+.win95-glyph-close {
+  position: relative;
+  display: block;
+  width: 8px;
+  height: 7px;
+}
+
+.win95-glyph-close::before,
+.win95-glyph-close::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: -1px;
+  width: 2px;
+  height: 9px;
+  background: #000;
+}
+
+.win95-glyph-close::before { transform: rotate(45deg); }
+.win95-glyph-close::after  { transform: rotate(-45deg); }
+
+/* Win95 Menu bar */
+.win95-menubar {
+  height: 19px;
+  background: var(--w95-face);
+  display: flex;
+  align-items: stretch;
+  padding: 1px 0 0 0;
+  border-bottom: 1px solid var(--w95-face);
+  position: relative;
+  z-index: 30;
+}
+
+.win95-menu {
+  position: relative;
+}
+
+.win95-menu-trigger {
+  height: 18px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--w95-text);
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: default;
+}
+
+.win95-menu-trigger u,
+.win95-menu-item u {
+  text-decoration: underline;
+}
+
+.win95-menu.open > .win95-menu-trigger,
+.win95-menu-trigger:hover {
+  background: var(--w95-select);
+  color: var(--w95-select-text);
+}
+
+.win95-menu-popup {
+  display: none;
+  position: absolute;
+  top: 18px;
+  left: 0;
+  min-width: 168px;
+  background: var(--w95-face);
+  padding: 2px;
+  border-top: 1px solid var(--w95-light);
+  border-left: 1px solid var(--w95-light);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow:
+    inset 1px 1px 0 var(--w95-hilite),
+    inset -1px -1px 0 var(--w95-shadow),
+    2px 2px 4px rgba(0, 0, 0, 0.28);
+  z-index: 50;
+}
+
+.win95-menu.open > .win95-menu-popup {
+  display: block;
+}
+
+.win95-menu-item {
+  width: 100%;
+  height: 18px;
+  padding: 0 10px 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--w95-text);
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.win95-menu-item:hover:not(:disabled) {
+  background: var(--w95-select);
+  color: var(--w95-select-text);
+}
+
+.win95-menu-item:disabled {
+  color: var(--w95-disabled);
+  text-shadow: 1px 1px 0 var(--w95-hilite);
+}
+
+.mi-check {
+  width: 14px;
+  display: inline-block;
+  text-align: center;
+  font-weight: 700;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.win95-menu-item.checked .mi-check::before {
+  content: "✓";
+}
+
+.mi-label {
+  flex: 1;
+}
+
+.mi-accel {
+  margin-left: 18px;
+  font-size: 11px;
+}
+
+.win95-menu-sep {
+  height: 2px;
+  margin: 3px 2px;
+  border-top: 1px solid var(--w95-shadow);
+  border-bottom: 1px solid var(--w95-hilite);
+}
+
+/* Delphi 1 TPanel bevels (bvRaised / bvLowered) */
+.win95-panel-raised {
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-hilite);
+  border-left: 1px solid var(--w95-hilite);
+  border-right: 1px solid var(--w95-shadow);
+  border-bottom: 1px solid var(--w95-shadow);
+}
+
+.win95-panel-sunken {
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+}
+
+.win95-panel-double {
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow:
+    inset 1px 1px 0 var(--w95-hilite),
+    inset -1px -1px 0 var(--w95-shadow);
+}
+
+/* TGameForm Client Area (616x433 at Normal Size: 500x400 playfield + 116 RightPanel + 33 BottomPanel) */
+.yaac-client {
+  display: flex;
+  flex-direction: column;
+  background: var(--w95-face);
+}
+
+.yaac-upper {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.yaac-playfield {
+  position: relative;
+  width: 500px;
+  height: 400px;
+  background: #000000;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+#game-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #000000;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.yaac-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000000;
+  color: #c0c0c0;
+  font-family: var(--w95-font-ui);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.yaac-loading[hidden] {
+  display: none;
+}
+
+/* RightPanel (Width=116, exact Delphi 1 System bold -13 font labels) */
+.yaac-right-panel {
+  position: relative;
+  width: 116px;
+  min-height: 200px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.yaac-lbl {
+  position: absolute;
+  font-family: var(--w95-font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 16px;
+  color: #000000;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+
+.yaac-value-panel {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--w95-font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  color: #000000;
+  overflow: hidden;
+}
+
+/* Delphi 1 TGauge (Kind=gkVerticalBar, BorderStyle=bsSingle, BackColor=clWhite, ForeColor=clRed/Green/Blue) */
+.yaac-gauge {
+  position: absolute;
+  border: 1px solid #000000;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.yaac-gauge-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 0%;
+}
+
+.yaac-gauge-red   { background: #ff0000; }
+.yaac-gauge-green { background: #008000; }
+.yaac-gauge-blue  { background: #0000ff; }
+
+/* BottomPanel (Height=33) + MessagePanel (Left=8, Top=8, Width=489, Height=17) */
+.yaac-bottom-panel {
+  position: relative;
+  height: 33px;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.yaac-message-panel {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  width: 489px;
+  max-width: calc(100% - 16px);
+  height: 17px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 400;
+  color: #000000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 4px;
+}
+
+.win95-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+/* Modal dialogs & authentic Delphi 1 VCL controls */
+.win95-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 8px;
+}
+
+.win95-titlebar.inactive {
+  background: #808080;
+  color: #d4d0c8;
+}
+
+.win95-modal-backdrop[hidden] {
+  display: none;
+}
+
+.win95-dialog {
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+}
+
+.win95-dialog-body {
+  position: relative;
+  background: var(--w95-face);
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  color: #000000;
+  overflow: auto;
+}
+
+.win95-bevel-frame {
+  position: absolute;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow:
+    inset 1px 1px 0 var(--w95-hilite),
+    inset -1px -1px 0 var(--w95-shadow);
+  pointer-events: none;
+}
+
+.win95-bevel-line {
+  position: absolute;
+  border-top: 1px solid var(--w95-shadow);
+  border-bottom: 1px solid var(--w95-hilite);
+  height: 2px;
+}
+
+.win95-btn {
+  height: 27px;
+  min-width: 77px;
+  padding: 0 8px;
+  background: var(--w95-face);
+  color: #000000;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  border-top: 1px solid var(--w95-hilite);
+  border-left: 1px solid var(--w95-hilite);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow: inset -1px -1px 0 var(--w95-shadow);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: default;
+}
+
+.win95-btn:active:not(:disabled) {
+  border-top-color: var(--w95-dkshadow);
+  border-left-color: var(--w95-dkshadow);
+  border-right-color: var(--w95-hilite);
+  border-bottom-color: var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-shadow);
+  padding-top: 1px;
+  padding-left: 9px;
+}
+
+.win95-btn:focus-visible {
+  outline: 1px dotted #000000;
+  outline-offset: -4px;
+}
+
+.win95-btn:disabled {
+  color: var(--w95-disabled);
+  text-shadow: 1px 1px 0 var(--w95-hilite);
+}
+
+.win95-btn img,
+.win95-pixel-img {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.win95-edit,
+.win95-spin {
+  height: 21px;
+  padding: 1px 4px;
+  background: #ffffff;
+  color: #000000;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-dkshadow);
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.win95-edit:disabled {
+  background: #ffffff;
+  color: #808080;
+  opacity: 1;
+}
+
+.win95-memo {
+  background: #ffffff;
+  color: #000000;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 13px;
+  padding: 4px 6px;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-dkshadow);
+  overflow-y: auto;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.win95-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: default;
+}
+
+.win95-check input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  background: #ffffff;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow:
+    inset 1px 1px 0 var(--w95-dkshadow),
+    inset -1px -1px 0 var(--w95-light);
+}
+
+.win95-check input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 7px;
+  height: 7px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='7' shape-rendering='crispEdges'%3E%3Cpath d='M0 3h1v1h1v1h1V4h1V3h1V2h1V1h1v2H6v1H5v1H4v1H3v1H2V6H1V5H0z' fill='%23000'/%3E%3C/svg%3E") no-repeat center;
+}
+
+.win95-scrollbar {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 121px;
+  height: 16px;
+  margin: 0;
+  background-color: var(--w95-light);
+  background-image:
+    linear-gradient(45deg, #ffffff 25%, transparent 25%),
+    linear-gradient(-45deg, #ffffff 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #ffffff 75%),
+    linear-gradient(-45deg, transparent 75%, #ffffff 75%);
+  background-size: 2px 2px;
+  background-position: 0 0, 0 1px, 1px -1px, -1px 0;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+}
+
+.win95-scrollbar::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 14px;
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-hilite);
+  border-left: 1px solid var(--w95-hilite);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow: inset -1px -1px 0 var(--w95-shadow);
+}
+
+.win95-scrollbar::-moz-range-thumb {
+  width: 16px;
+  height: 14px;
+  border-radius: 0;
+  background: var(--w95-face);
+  border-top: 1px solid var(--w95-hilite);
+  border-left: 1px solid var(--w95-hilite);
+  border-right: 1px solid var(--w95-dkshadow);
+  border-bottom: 1px solid var(--w95-dkshadow);
+  box-shadow: inset -1px -1px 0 var(--w95-shadow);
+}
+
+.win95-listbox {
+  background: #ffffff;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-dkshadow);
+  overflow-y: auto;
+  font-weight: 400;
+}
+
+.win95-list-row {
+  padding: 3px 6px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: default;
+}
+
+.win95-list-row.selected {
+  background: var(--w95-select);
+  color: var(--w95-select-text);
+}
+
+/* WinHelp viewer layout */
+.winhelp-wrap {
+  width: 476px;
+  max-width: calc(100vw - 28px);
+  height: 368px;
+  max-height: calc(100vh - 64px);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  gap: 6px;
+}
+
+.winhelp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.winhelp-tab {
+  height: 22px;
+  min-width: 0;
+  padding: 0 7px;
+  font-weight: 400;
+}
+
+.winhelp-tab.active {
+  font-weight: 700;
+  background: var(--w95-light);
+}
+
+.winhelp-content {
+  flex: 1;
+  background: #ffffff;
+  padding: 10px 12px;
+  overflow-y: auto;
+  font-weight: 400;
+  line-height: 1.45;
+  border-top: 1px solid var(--w95-shadow);
+  border-left: 1px solid var(--w95-shadow);
+  border-right: 1px solid var(--w95-hilite);
+  border-bottom: 1px solid var(--w95-hilite);
+  box-shadow: inset 1px 1px 0 var(--w95-dkshadow);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.winhelp-content h3 {
+  margin: 0 0 6px 0;
+  font-size: 13px;
+  color: #008000;
+}
+
+.winhelp-content p {
+  margin: 0 0 8px 0;
+  white-space: pre-line;
+}
+
+.winhelp-link {
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  color: #008000;
+  text-decoration: underline;
+  font-family: var(--w95-font-ui);
+  font-size: 11px;
+  cursor: pointer;
+  display: block;
+  text-align: left;
+}
