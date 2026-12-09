@@ -362,7 +362,6 @@ export class YaacUI {
       };
       const cmd = ctrlMap[k];
       if (cmd) {
-        if (cmd === 'cheats' && !this.engine.registered) return;
         e.preventDefault();
         this.closeMenus();
         this.executeCommand(cmd);
@@ -464,7 +463,6 @@ export class YaacUI {
     setItem('normalSize', { checked: isNorm });
     setItem('correctAspect', { disabled: this.maximized });
 
-    setItem('cheats', { disabled: !this.engine.registered });
     setItem('drawThrust', { checked: cfg.drawThrust });
     setItem('drawFireball', { checked: cfg.drawFireball });
     setItem('drawShrapnel', { checked: cfg.drawShrapnel });
@@ -542,7 +540,7 @@ export class YaacUI {
         this.showSoundDialog();
         break;
       case 'cheats':
-        if (this.engine.registered) this.showCheatsDialog();
+        this.showCheatsDialog();
         break;
       case 'keyboard':
         this.showKeyboardDialog();

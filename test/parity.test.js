@@ -33,6 +33,7 @@ import {
   encodeYsg1Save,
   decodeSaveFile,
 } from '../src/storage.js';
+import { YaacUI } from '../src/ui.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -732,5 +733,52 @@ test('YaacStorage persists INI options, custom keys, high scores, saves, and fal
   assert.equal(fallback.loadIni().highScores[0].name, 'Anteater');
   fallback.saveIni(cfg, scores);
   assert.equal(fallback.loadIni().highScores[0].name, 'Bollinger');
+});
+
+test('Options -> Cheats... (Ctrl+C) is unlocked by default even when unregistered', async () => {
+  const assets = await getAssets();
+  const { engine } = makeEngine(assets);
+  assert.equal(engine.registered, false);
+
+  const cheatsItem = {
+    disabled: true,
+    classList: { toggle() {} },
+  };
+  const ui = Object.create(YaacUI.prototype);
+  ui.engine = engine;
+  ui.audio = { unlock() {} };
+  ui.maximized = false;
+  ui.playfieldW = VIRTUAL_WIDTH;
+  ui.playfieldH = VIRTUAL_HEIGHT;
+  ui._openMenuName = null;
+  ui._keyCaptureHandler = null;
+  ui.modalBackdrop = { hidden: true };
+  ui.menuBar = {
+    querySelector: (sel) => (sel === '.win95-menu-item[data-cmd="cheats"]' ? cheatsItem : null),
+    querySelectorAll: () => [],
+  };
+
+  // Matches index.html (no disabled attribute); syncMenuStates() must leave Cheats enabled.
+  cheatsItem.disabled = false;
+  ui.syncMenuStates();
+  assert.equal(cheatsItem.disabled, false);
+
+  let openedCheats = 0;
+  ui.showCheatsDialog = () => { openedCheats++; };
+  ui.executeCommand('cheats');
+  assert.equal(openedCheats, 1);
+
+  let prevented = false;
+  ui._onKeyDown({
+    key: 'c',
+    code: 'KeyC',
+    keyCode: 67,
+    ctrlKey: true,
+    altKey: false,
+    metaKey: false,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(openedCheats, 2);
 });
 
