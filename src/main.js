@@ -17,8 +17,9 @@ import { WebGLRenderer } from './gl.js';
 import { LightPool } from './lights.js';
 import { createStorage } from './storage.js';
 
-// Parse optional URL query params mirroring main.cpp:39-51 (-w/--width, -h/--height, -M/--no-mousegrab).
-function parseOptions(search) {
+// Parse optional URL query params mirroring main.cpp:39-51 (-w/--width, -h/--height, -M/--no-mousegrab),
+// plus ?nomods / ?mods=0 to disable all mods/ and run strictly stock YAAC 0.1.1.
+export function parseOptions(search) {
   const params = new URLSearchParams(search);
   const w = Number.parseInt(params.get('width') || '', 10);
   const h = Number.parseInt(params.get('height') || '', 10);
@@ -26,7 +27,25 @@ function parseOptions(search) {
   const height = Number.isInteger(h) && h >= 240 && h <= 4096 ? h : 768;
   const grabmouse = params.get('nomousegrab') !== '1';
   const fullscreen = params.get('nofullscreen') !== '1';
-  return { width, height, fullscreen, grabmouse };
+  const nomodsParam = params.get('nomods');
+  const modsDisabled =
+    (params.has('nomods') && nomodsParam !== '0' && nomodsParam !== 'false') ||
+    params.get('mods') === '0' ||
+    params.get('mods') === 'false';
+  return { width, height, fullscreen, grabmouse, mods: !modsDisabled };
+}
+
+export function clientToScreen(canvas, engine, clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  let sx = ((clientX - rect.left) * engine.screenx) / rect.width;
+  let sy = ((clientY - rect.top) * engine.screeny) / rect.height;
+  // Mirrors SDL_WM_GrabInput(SDL_GRAB_ON) confining cursor coords to [0, screenx-1] x [0, screeny-1].
+  if (engine.grabmouse) {
+    sx = Math.max(0, Math.min(engine.screenx - 1, sx));
+    sy = Math.max(0, Math.min(engine.screeny - 1, sy));
+  }
+  return { sx, sy, rectWidth: rect.width, rectHeight: rect.height };
 }
 
 // Encodes engine.cpp:37-119 32x32 arrow[] XPM cursor into a CSS cursor: url(...) value.
@@ -107,18 +126,11 @@ async function boot() {
     if (statusEl) statusEl.hidden = true;
 
     const updateMouseFromEvent = (e) => {
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      let sx = ((e.clientX - rect.left) * engine.screenx) / rect.width;
-      let sy = ((e.clientY - rect.top) * engine.screeny) / rect.height;
-      // Mirrors SDL_WM_GrabInput(SDL_GRAB_ON) confining cursor coords to [0, screenx-1] x [0, screeny-1].
-      if (engine.grabmouse) {
-        sx = Math.max(0, Math.min(engine.screenx - 1, sx));
-        sy = Math.max(0, Math.min(engine.screeny - 1, sy));
-      }
-      const rx = ((e.movementX || 0) * engine.screenx) / rect.width;
-      const ry = ((e.movementY || 0) * engine.screeny) / rect.height;
-      engine.setMousePosition(sx, sy, rx, ry);
+      const mapped = clientToScreen(canvas, engine, e.clientX, e.clientY);
+      if (!mapped) return;
+      const rx = ((e.movementX || 0) * engine.screenx) / mapped.rectWidth;
+      const ry = ((e.movementY || 0) * engine.screeny) / mapped.rectHeight;
+      engine.setMousePosition(mapped.sx, mapped.sy, rx, ry);
     };
 
     // Listen on window so aiming, firing, and right-button thrust never drop across 4:3 pillarbox edges.
@@ -164,8 +176,34 @@ async function boot() {
       engine.world.persistPendingHiScore();
     });
 
+    const mods = [];
+    if (opts.mods) {
+      try {
+        const { initMods } = await import('../mods/index.js');
+        const loaded = await initMods({
+          engine,
+          canvas,
+          sounds,
+          renderer,
+          storage,
+          opts,
+          search: window.location.search,
+          clientToScreen: (cx, cy) => clientToScreen(canvas, engine, cx, cy),
+        });
+        if (Array.isArray(loaded)) mods.push(...loaded);
+      } catch (err) {
+        console.warn('YAAC mods failed to load; continuing in stock mode:', err);
+      }
+    }
+
     const loop = (now) => {
+      for (const mod of mods) {
+        if (mod && typeof mod.beforeFrame === 'function') mod.beforeFrame(now);
+      }
       engine.frame(now);
+      for (const mod of mods) {
+        if (mod && typeof mod.afterFrame === 'function') mod.afterFrame(now);
+      }
       window.requestAnimationFrame(loop);
     };
     window.requestAnimationFrame(loop);
@@ -178,4 +216,6 @@ async function boot() {
   }
 }
 
-boot();
+if (typeof document !== 'undefined') {
+  boot();
+}

@@ -5,6 +5,6 @@
   "license": "GPL-2.0-or-later",
   "type": "module",
   "scripts": {
-    "test": "node --test test/parity.test.js"
+    "test": "node --test test/parity.test.js test/mods.test.js"
   }
 }

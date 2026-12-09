@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>YAAC - Yet Another Asteroids Clone</title>
   <link rel="icon" href="data:,">
   <style>
@@ -13,15 +13,22 @@
       height: 100%;
       background: #000;
       overflow: hidden;
+      overscroll-behavior: none;
+      touch-action: none;
       display: flex;
       align-items: center;
       justify-content: center;
       user-select: none;
       -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
     }
     #game {
       display: block;
       background: #000;
+      touch-action: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
     }
     #status {
       position: fixed;
