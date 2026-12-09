@@ -12,6 +12,13 @@ import {
   createEasyController,
   initEasyButtonMod,
 } from '../mods/easy-button.js';
+import {
+  STOCK_MAX_SCORE,
+  formatUnboundedScore,
+  pickScoreFontSize,
+  createUnboundedScoreController,
+  initUnboundedScoreMod,
+} from '../mods/unbounded-score.js';
 import { GameState, BonusKind, AlienKind, wrapDir } from '../src/constants.js';
 import { loadGraphicsAssets } from '../src/assets.js';
 import { YaacEngine } from '../src/engine.js';
@@ -85,7 +92,7 @@ test('parseLaunchOptions keeps mods separate from instant transition helper', ()
   assert.deepEqual(parseLaunchOptions(''), { mods: true, instant: false });
   assert.deepEqual(parseLaunchOptions('?nomods'), { mods: false, instant: false });
   assert.deepEqual(parseLaunchOptions('?nomods&instant=1'), { mods: false, instant: true });
-  assert.equal(MOD_REGISTRY.length, 2);
+  assert.equal(MOD_REGISTRY.length, 3);
 });
 
 test('easy-button controller snapshots, maxes all good stats (preserving friction), and restores cleanly on toggle', async () => {
@@ -541,6 +548,159 @@ test('easy-button DOM mod toggles on click/tap, blurs focus, ignores release/blu
   mod.button.dispatch('click');
   assert.equal(engine.engMax, 60);
   assert.equal(engine.mainGuns, 2);
+
+  mod.destroy();
+});
+
+test('unbounded-score controller tracks exact BigInt score past 9,999,999 without altering stock cap & handles lifecycle', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+
+  assert.equal(STOCK_MAX_SCORE, 9999999n);
+  assert.equal(formatUnboundedScore(0n), '0');
+  assert.equal(formatUnboundedScore(12345675n), '12,345,675');
+  assert.equal(formatUnboundedScore(1234567890123n), '1,234,567,890,123');
+  assert.equal(pickScoreFontSize('0'), '15px');
+  assert.equal(pickScoreFontSize('12,345,675'), '13px');
+  assert.equal(pickScoreFontSize('1,234,567,890'), '11px');
+  assert.equal(pickScoreFontSize('123,456,789,012'), '9.5px');
+
+  const events = [];
+  const ctrl = createUnboundedScoreController({
+    engine,
+    onChange: (val, overCap) => events.push({ val, overCap }),
+  });
+
+  assert.equal(ctrl.getScore(), 0n);
+  assert.equal(ctrl.isOverCap(), false);
+
+  // Add past 9,999,999: stock engine.score clamps to 9,999,999 while mod keeps exact BigInt total.
+  engine.addScore(9999900);
+  assert.equal(engine.score, 9999900);
+  assert.equal(ctrl.getScore(), 9999900n);
+  assert.equal(ctrl.isOverCap(), false);
+
+  engine.addScore(2000);
+  assert.equal(engine.score, 9999999);
+  assert.equal(ctrl.getScore(), 10001900n);
+  assert.equal(ctrl.isOverCap(), true);
+  assert.equal(ctrl.getFormattedScore(), '10,001,900');
+
+  // Keep climbing far beyond 32-bit / 9,999,999!
+  engine.addScore(2500000000);
+  assert.equal(engine.score, 9999999);
+  assert.equal(ctrl.getScore(), 2510001900n);
+  assert.equal(ctrl.getFormattedScore(), '2,510,001,900');
+
+  // Direct setScore syncs both stock and unbounded score.
+  engine.setScore(42000);
+  assert.equal(engine.score, 42000);
+  assert.equal(ctrl.getScore(), 42000n);
+  assert.equal(ctrl.isOverCap(), false);
+
+  // loadSavedGame syncs from saveData.score.
+  const save = { ...engine.exportSaveData(), score: 123456 };
+  engine.loadSavedGame(save, 'slot1');
+  assert.equal(engine.score, 123456);
+  assert.equal(ctrl.getScore(), 123456n);
+
+  // quitToTitle resets uncapped score cleanly to 0n.
+  assert.equal(engine.quitToTitle(), true);
+  assert.equal(ctrl.getScore(), 0n);
+
+  // startNewGame resets uncapped score to 0n.
+  engine.startNewGame();
+  engine.addScore(10000500);
+  assert.equal(ctrl.getScore(), 10000500n);
+  engine.startNewGame();
+  assert.equal(ctrl.getScore(), 0n);
+  assert.equal(engine.score, 0);
+
+  // destroy restores original engine methods cleanly.
+  ctrl.destroy();
+  const prevLen = events.length;
+  engine.addScore(500);
+  assert.equal(events.length, prevLen);
+  assert.equal(engine.score, 500);
+});
+
+test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9,999,999, and honors ?nomods', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      title: '',
+      textContent: '',
+      style: {},
+      children: [],
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) {
+            if (classes.has(cls)) { classes.delete(cls); return false; }
+            classes.add(cls); return true;
+          }
+          if (force) classes.add(cls);
+          else classes.delete(cls);
+          return force;
+        },
+        contains: (cls) => classes.has(cls),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      append(...items) { node.children.push(...items); },
+      appendChild(item) { node.children.push(item); return item; },
+      remove() {},
+      getBoundingClientRect: () => ({ left: 200, top: 145, right: 824, bottom: 623, width: 104, height: 64 }),
+    };
+    Object.defineProperty(node, 'className', {
+      get: () => [...classes].join(' '),
+      set: (v) => {
+        classes.clear();
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+    });
+    return node;
+  };
+
+  const doc = {
+    head: makeEl('head'),
+    body: makeEl('body'),
+    createElement: makeEl,
+    getElementById: () => null,
+  };
+  const win = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const ui = { windowEl: makeEl('div') };
+
+  assert.deepEqual(initMods({ engine, ui, search: '?nomods', doc, win }, [initUnboundedScoreMod]), []);
+
+  const [mod] = initMods({ engine, ui, search: '', doc, win }, [initUnboundedScoreMod]);
+  assert.equal(mod.id, 'unbounded-score');
+  assert.equal(mod.readout.textContent, '0');
+  assert.equal(mod.dock.classList.contains('uncapped'), false);
+  assert.equal(mod.dock.children[2].textContent, 'UNBOUNDED');
+
+  engine.addScore(12345675);
+  assert.equal(engine.score, 9999999);
+  assert.equal(mod.readout.textContent, '12,345,675');
+  assert.equal(mod.readout.style.fontSize, '13px');
+  assert.equal(mod.dock.classList.contains('uncapped'), true);
+  assert.equal(mod.dock.children[2].textContent, 'OVER 9.99M!');
+
+  engine.startNewGame();
+  assert.equal(mod.readout.textContent, '0');
+  assert.equal(mod.dock.classList.contains('uncapped'), false);
 
   mod.destroy();
 });

@@ -8,8 +8,9 @@
 
 import { initTouchControlsMod } from './touch-controls.js';
 import { initEasyButtonMod } from './easy-button.js';
+import { initUnboundedScoreMod } from './unbounded-score.js';
 
-export const MOD_REGISTRY = [initTouchControlsMod, initEasyButtonMod];
+export const MOD_REGISTRY = [initTouchControlsMod, initEasyButtonMod, initUnboundedScoreMod];
 
 export function isModsDisabled(search = '') {
   const params = new URLSearchParams(search);
