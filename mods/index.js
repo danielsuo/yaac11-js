@@ -7,8 +7,9 @@
  */
 
 import { initTouchControlsMod } from './touch-controls.js';
+import { initEasyButtonMod } from './easy-button.js';
 
-export const MOD_REGISTRY = [initTouchControlsMod];
+export const MOD_REGISTRY = [initTouchControlsMod, initEasyButtonMod];
 
 export function isModsDisabled(search = '') {
   const params = new URLSearchParams(search);

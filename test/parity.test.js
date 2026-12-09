@@ -735,13 +735,13 @@ test('YaacStorage persists INI options, custom keys, high scores, saves, and fal
   assert.equal(fallback.loadIni().highScores[0].name, 'Bollinger');
 });
 
-test('Options -> Cheats... (Ctrl+C) is unlocked by default even when unregistered', async () => {
+test('Options -> Cheats... (Ctrl+C) stays locked until registered with a valid Magic Word', async () => {
   const assets = await getAssets();
   const { engine } = makeEngine(assets);
   assert.equal(engine.registered, false);
 
   const cheatsItem = {
-    disabled: true,
+    disabled: false,
     classList: { toggle() {} },
   };
   const ui = Object.create(YaacUI.prototype);
@@ -758,17 +758,37 @@ test('Options -> Cheats... (Ctrl+C) is unlocked by default even when unregistere
     querySelectorAll: () => [],
   };
 
-  // Matches index.html (no disabled attribute); syncMenuStates() must leave Cheats enabled.
-  cheatsItem.disabled = false;
+  // Unregistered: Cheats menu item is disabled and Ctrl+C / executeCommand('cheats') are blocked.
   ui.syncMenuStates();
-  assert.equal(cheatsItem.disabled, false);
+  assert.equal(cheatsItem.disabled, true);
 
   let openedCheats = 0;
   ui.showCheatsDialog = () => { openedCheats++; };
   ui.executeCommand('cheats');
-  assert.equal(openedCheats, 1);
+  assert.equal(openedCheats, 0);
 
   let prevented = false;
+  ui._onKeyDown({
+    key: 'c',
+    code: 'KeyC',
+    keyCode: 67,
+    ctrlKey: true,
+    altKey: false,
+    metaKey: false,
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, false);
+  assert.equal(openedCheats, 0);
+
+  // Register with valid Magic Word -> Cheats unlocks immediately.
+  assert.equal(engine.setMagicWord('YAACV1182193'), true);
+  assert.equal(engine.registered, true);
+  ui.syncMenuStates();
+  assert.equal(cheatsItem.disabled, false);
+
+  ui.executeCommand('cheats');
+  assert.equal(openedCheats, 1);
+
   ui._onKeyDown({
     key: 'c',
     code: 'KeyC',
