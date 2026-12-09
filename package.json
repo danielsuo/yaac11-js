@@ -1,0 +1,10 @@
+{
+  "name": "yaac11-js",
+  "version": "0.1.1",
+  "description": "100% faithful static-web JavaScript/WebGL/WebAudio port of YAAC 0.1.1 (Yet Another Asteroids Clone, 2001 by Jere Knaappila)",
+  "license": "GPL-2.0-or-later",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/parity.test.js"
+  }
+}
