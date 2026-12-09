@@ -8,9 +8,8 @@
 
 import { initTouchControlsMod } from './touch-controls.js';
 import { initEasyButtonMod } from './easy-button.js';
-import { initPbrModeMod } from './pbr-mode.js';
 
-export const MOD_REGISTRY = [initTouchControlsMod, initEasyButtonMod, initPbrModeMod];
+export const MOD_REGISTRY = [initTouchControlsMod, initEasyButtonMod];
 
 export function isModsDisabled(search = '') {
   const params = new URLSearchParams(search);
