@@ -5,10 +5,12 @@
  * - Renders a tactile Win95-framed big red EASY button in the most ergonomic,
  *   non-overlapping position in Desktop, Mobile Portrait, and Mobile Landscape.
  * - Press-and-hold snapshots current ship/cheat settings, maxes all good stats
- *   and checks all 6 good toggles (leaving friction untouched), and cleanly
- *   restores the exact snapshot on release (pointerup / pointercancel /
- *   lostpointercapture / touchend / touchcancel / blur / visibilitychange).
- * - Multi-touch safe on mobile alongside steering, thrust, fire, and shield.
+ *   and checks all 6 good toggles (leaving friction untouched), and continuously
+ *   engages maxed bounce+destroy shields, maxed firing, and clockwise (CW) spin
+ *   every frame while held. Cleanly disengages EASY's virtual inputs and restores
+ *   the exact snapshot on release (pointerup / pointercancel / lostpointercapture /
+ *   touchend / touchcancel / blur / visibilitychange / modal open).
+ * - Multi-touch and keyboard-composition safe alongside manual controls.
  */
 
 import { GameState } from '../src/constants.js';
@@ -33,6 +35,9 @@ export const EASY_MAX_SETTINGS = Object.freeze({
   destructoShield: true,
   repulsorShield: true,
 });
+
+export const EASY_ACTIONS = Object.freeze(['spinCW', 'fire', 'shield']);
+const EASY_ACTION_SET = new Set(EASY_ACTIONS);
 
 const SNAPSHOT_KEYS = Object.keys(EASY_MAX_SETTINGS);
 
@@ -90,6 +95,52 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
   let snapshot = null;
   let lastState = engine?.state;
 
+  const origSetAction = typeof engine?.setAction === 'function' ? engine.setAction.bind(engine) : null;
+  const origClearInput = typeof engine?.clearInput === 'function' ? engine.clearInput.bind(engine) : null;
+  const origStepTick = typeof engine?.stepTick === 'function' ? engine.stepTick.bind(engine) : null;
+
+  const manualHeld = {
+    spinCW: Boolean(engine?.input?.spinCW?.held),
+    fire: Boolean(engine?.input?.fire?.held),
+    shield: Boolean(engine?.input?.shield?.held),
+  };
+
+  const syncManualFromEngine = () => {
+    if (!engine?.input) return;
+    for (const action of EASY_ACTIONS) {
+      manualHeld[action] = Boolean(engine.input[action]?.held);
+    }
+  };
+
+  const engageVirtualInputs = () => {
+    if (!engine?.input) return;
+    for (const action of EASY_ACTIONS) {
+      const slot = engine.input[action];
+      if (!slot) continue;
+      if (origSetAction) {
+        if (!slot.held) origSetAction(action, true);
+      } else {
+        slot.held = true;
+        slot.edge = true;
+      }
+    }
+  };
+
+  const disengageVirtualInputs = () => {
+    if (!engine?.input) return;
+    for (const action of EASY_ACTIONS) {
+      const slot = engine.input[action];
+      if (!slot) continue;
+      if (manualHeld[action]) {
+        if (origSetAction) origSetAction(action, true);
+        else slot.held = true;
+      } else {
+        slot.held = false;
+        slot.edge = false;
+      }
+    }
+  };
+
   const syncUi = () => {
     if (ui && typeof ui.syncHud === 'function') {
       ui.syncHud(true);
@@ -107,10 +158,12 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     if (kind === 'touch') touches.add(id);
     else pointers.add(id);
     if (!active) {
+      syncManualFromEngine();
       snapshot = captureEasySnapshot(engine);
       applyEasyMax(engine);
       active = true;
       lastState = engine.state;
+      engageVirtualInputs();
       syncUi();
       emitChange(true);
     }
@@ -122,6 +175,7 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     snapshot = null;
     active = false;
     restoreEasySnapshot(engine, snap);
+    disengageVirtualInputs();
     syncUi();
     emitChange(false);
     return true;
@@ -152,6 +206,7 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     snapshot = null;
     active = false;
     if (wasActive) {
+      disengageVirtualInputs();
       syncUi();
       emitChange(false);
     }
@@ -168,6 +223,54 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     return false;
   };
 
+  if (origSetAction) {
+    engine.setAction = function wrappedSetAction(action, down) {
+      if (EASY_ACTION_SET.has(action)) {
+        manualHeld[action] = Boolean(down);
+        if (active) {
+          if (down) return origSetAction(action, true);
+          if (engine.input?.[action]) {
+            engine.input[action].held = true;
+          }
+          return;
+        }
+      }
+      return origSetAction(action, down);
+    };
+  }
+
+  if (origClearInput) {
+    engine.clearInput = function wrappedClearInput() {
+      manualHeld.spinCW = false;
+      manualHeld.fire = false;
+      manualHeld.shield = false;
+      return origClearInput();
+    };
+  }
+
+  if (origStepTick) {
+    engine.stepTick = function wrappedStepTick(...args) {
+      if (active && engine.state === GameState.PLAYING) {
+        applyEasyMax(engine);
+        engageVirtualInputs();
+      }
+      const res = origStepTick(...args);
+      onEngineState(engine.state);
+      if (active && engine.state === GameState.PLAYING) {
+        applyEasyMax(engine);
+        engageVirtualInputs();
+      }
+      return res;
+    };
+  }
+
+  const destroy = () => {
+    releaseAll();
+    if (origSetAction) engine.setAction = origSetAction;
+    if (origClearInput) engine.clearInput = origClearInput;
+    if (origStepTick) engine.stepTick = origStepTick;
+  };
+
   return {
     isActive: () => active,
     getSnapshot: () => (snapshot ? { ...snapshot } : null),
@@ -176,6 +279,7 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     releaseAll,
     cancelHold,
     onEngineState,
+    destroy,
   };
 }
 
@@ -344,7 +448,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   btn.type = 'button';
   btn.className = 'yaac-easy-btn';
   btn.textContent = 'EASY';
-  btn.setAttribute('aria-label', 'Easy Mode (hold to max ship upgrades, release to restore)');
+  btn.setAttribute('aria-label', 'Easy Mode (hold to max upgrades, shield, fire and spin CW; release to restore)');
   btn.setAttribute('aria-pressed', 'false');
   well.appendChild(btn);
 
@@ -555,7 +659,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     controller: ctrl,
     positionDock,
     destroy() {
-      ctrl.releaseAll();
+      ctrl.destroy();
       engine.startNewGame = origStartNewGame;
       engine.loadSavedGame = origLoadSavedGame;
       engine.quitToTitle = origQuitToTitle;
