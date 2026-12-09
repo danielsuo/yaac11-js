@@ -88,7 +88,7 @@ test('parseLaunchOptions keeps mods separate from instant transition helper', ()
   assert.equal(MOD_REGISTRY.length, 2);
 });
 
-test('easy-button controller snapshots, maxes all good stats (preserving friction), and restores cleanly', async () => {
+test('easy-button controller snapshots, maxes all good stats (preserving friction), and restores cleanly on toggle', async () => {
   const assets = await getAssets();
   const engine = new YaacEngine(assets, { instantTransitions: true });
   engine.startNewGame();
@@ -116,26 +116,27 @@ test('easy-button controller snapshots, maxes all good stats (preserving frictio
   engine.repulsorShield = true;
 
   let hudSyncs = 0;
-  const holdEvents = [];
+  const changeEvents = [];
   const ui = { syncHud: () => { hudSyncs++; } };
   const ctrl = createEasyController({
     engine,
     ui,
-    onHoldChange: (held) => holdEvents.push(held),
+    onChange: (engaged) => changeEvents.push(engaged),
   });
 
-  // Press & hold with pointer 1.
-  assert.equal(ctrl.beginHold(1, 'pointer'), true);
+  // Engage once (latches ON; redundant engage is a no-op).
+  assert.equal(ctrl.engage(), true);
+  assert.equal(ctrl.engage(), false);
   assert.equal(ctrl.isActive(), true);
   assert.equal(hudSyncs, 1);
-  assert.deepEqual(holdEvents, [true]);
+  assert.deepEqual(changeEvents, [true]);
 
   for (const [key, val] of Object.entries(EASY_MAX_SETTINGS)) {
     assert.equal(engine[key], val, `expected maxed ${key} === ${val}`);
   }
-  assert.equal(engine.friction, 0.03, 'friction must remain untouched while EASY is held');
+  assert.equal(engine.friction, 0.03, 'friction must remain untouched while EASY is engaged');
 
-  // Step gameplay ticks while held WITHOUT manual fire/shield/spinCW:
+  // Step gameplay ticks while latched ON WITHOUT manual fire/shield/spinCW:
   // EASY auto-engages shields (maxed bounce+destroy), maxed firing, and CW spin!
   engine.rocks.length = 0;
   engine.rocks.push({
@@ -166,20 +167,15 @@ test('easy-button controller snapshots, maxes all good stats (preserving frictio
   assert.equal(engine.ship.dir, wrapDir(startDir - 5), 'EASY must spin ship clockwise (CW) every frame');
   assert.ok(engine.bullets.length >= 6, 'EASY must fire triple + side + tail maxed volley automatically');
 
-  // Second concurrent pointer keeps EASY held until ALL pointers release.
-  assert.equal(ctrl.beginHold(2, 'pointer'), true);
-  assert.equal(ctrl.endHold(1, 'pointer'), false);
-  assert.equal(ctrl.isActive(), true);
-
-  // Final release restores exact saved snapshot and cleanly disengages EASY virtual inputs
+  // Toggle OFF restores exact saved snapshot and cleanly disengages EASY virtual inputs
   // without breaking concurrent manual thrust.
-  assert.equal(ctrl.endHold(2, 'pointer'), true);
+  assert.equal(ctrl.toggle(), false);
   assert.equal(ctrl.isActive(), false);
   assert.equal(hudSyncs, 2);
-  assert.deepEqual(holdEvents, [true, false]);
+  assert.deepEqual(changeEvents, [true, false]);
   for (const action of EASY_ACTIONS) {
-    assert.equal(engine.input[action].held, false, `EASY ${action} must disengage on release`);
-    assert.equal(engine.input[action].edge, false, `EASY ${action} edge must clear on release`);
+    assert.equal(engine.input[action].held, false, `EASY ${action} must disengage on toggle off`);
+    assert.equal(engine.input[action].edge, false, `EASY ${action} edge must clear on toggle off`);
   }
   assert.equal(engine.input.thrust.held, true, 'concurrent manual thrust must remain active');
   engine.setAction('thrust', false);
@@ -204,16 +200,16 @@ test('easy-button controller snapshots, maxes all good stats (preserving frictio
   assert.equal(engine.destructoShield, false);
   assert.equal(engine.repulsorShield, true);
 
-  const dirAfterRelease = engine.ship.dir;
-  const bulletsAfterRelease = engine.bullets.length;
+  const dirAfterDisengage = engine.ship.dir;
+  const bulletsAfterDisengage = engine.bullets.length;
   engine.stepTicks(2);
-  assert.equal(engine.ship.shieldOn, false, 'shield must turn off after EASY release');
-  assert.equal(engine.ship.dir, dirAfterRelease, 'CW spin must stop after EASY release');
-  assert.ok(engine.bullets.length <= bulletsAfterRelease, 'firing must stop after EASY release');
+  assert.equal(engine.ship.shieldOn, false, 'shield must turn off after EASY disengage');
+  assert.equal(engine.ship.dir, dirAfterDisengage, 'CW spin must stop after EASY disengage');
+  assert.ok(engine.bullets.length <= bulletsAfterDisengage, 'firing must stop after EASY disengage');
 
-  // Regression: wave advance, respawn, and pause/resume while held MUST keep hold active and restore on release.
-  const preHoldEngCur = engine.engCur;
-  assert.equal(ctrl.beginHold(3, 'pointer'), true);
+  // Regression: wave advance, respawn, and pause/resume while latched MUST stay active and restore on toggle off.
+  const preEngageEngCur = engine.engCur;
+  assert.equal(ctrl.toggle(), true);
   assert.equal(engine.mainGuns, 3);
   for (const state of [
     GameState.NEXT_WAVE,
@@ -228,11 +224,12 @@ test('easy-button controller snapshots, maxes all good stats (preserving frictio
     assert.equal(engine.mainGuns, 3);
     assert.equal(engine.engMax, 100);
   }
-  assert.equal(ctrl.endHold(3, 'pointer'), true);
+  assert.equal(ctrl.disengage(), true);
+  assert.equal(ctrl.disengage(), false);
   assert.equal(ctrl.isActive(), false);
   assert.equal(engine.mainGuns, 2);
   assert.equal(engine.engMax, 65);
-  assert.equal(engine.engCur, preHoldEngCur);
+  assert.equal(engine.engCur, preEngageEngCur);
   ctrl.destroy();
 });
 
@@ -270,7 +267,7 @@ test('easy-button auto-shield bounces & destroys collisions, resists downgrade b
   });
   const alien = engine.spawnAlien(AlienKind.WIMPY, engine.ship.x, engine.ship.y, -2, 1);
 
-  assert.equal(ctrl.beginHold(1, 'pointer'), true);
+  assert.equal(ctrl.engage(), true);
   engine.stepTicks(1);
 
   assert.equal(engine.ship.alive, true, 'maxed shield must protect Sparky from rock + alien collision');
@@ -282,7 +279,7 @@ test('easy-button auto-shield bounces & destroys collisions, resists downgrade b
   assert.equal(alien.hp, 0, 'Destructo Shield destroys overlapping alien');
   assert.ok(alien.vx !== -2 || alien.vy !== 1, 'Repulsor Shield bounces colliding alien velocity');
 
-  // Negative bonus pickups while holding EASY cannot downgrade maxed stats.
+  // Negative bonus pickups while EASY is latched cannot downgrade maxed stats.
   engine.applyBonusPickup(BonusKind.SHIELD, { extraShip: false, choice: 2 }); // Normal Shields
   engine.applyBonusPickup(BonusKind.SHIELD, { extraShip: false, choice: 5 }); // Normal Shield Rate
   engine.applyBonusPickup(BonusKind.WEAPON, { extraShip: false, choice: 1 }); // Single Fire
@@ -293,8 +290,8 @@ test('easy-button auto-shield bounces & destroys collisions, resists downgrade b
   assert.equal(engine.shlCur, 100);
   assert.equal(engine.wpnCur, 100);
 
-  // Release EASY and verify clean stop.
-  assert.equal(ctrl.endHold(1, 'pointer'), true);
+  // Disengage EASY and verify clean stop.
+  assert.equal(ctrl.disengage(), true);
   assert.equal(engine.destructoShield, false);
   assert.equal(engine.mainGuns, 1);
   assert.equal(engine.input.shield.held, false);
@@ -302,41 +299,41 @@ test('easy-button auto-shield bounces & destroys collisions, resists downgrade b
   assert.equal(engine.input.spinCW.held, false);
 
   // Concurrent manual input composition:
-  // 1) Manual fire held BEFORE EASY -> remains held after EASY release until manual release.
+  // 1) Manual fire held BEFORE EASY -> remains held after EASY disengage until manual release.
   engine.setAction('fire', true);
-  assert.equal(ctrl.beginHold(2, 'pointer'), true);
+  assert.equal(ctrl.engage(), true);
   engine.stepTicks(1);
   assert.equal(engine.input.fire.held, true);
   assert.equal(engine.input.shield.held, true);
   assert.equal(engine.input.spinCW.held, true);
-  assert.equal(ctrl.endHold(2, 'pointer'), true);
+  assert.equal(ctrl.disengage(), true);
   assert.equal(engine.input.fire.held, true, 'pre-existing manual fire must remain held');
   assert.equal(engine.input.shield.held, false);
   assert.equal(engine.input.spinCW.held, false);
   engine.setAction('fire', false);
   assert.equal(engine.input.fire.held, false);
 
-  // 2) Manual fire pressed & released WHILE holding EASY -> EASY stays firing until EASY release.
-  assert.equal(ctrl.beginHold(3, 'pointer'), true);
+  // 2) Manual fire pressed & released WHILE EASY is latched -> EASY stays firing until disengage.
+  assert.equal(ctrl.engage(), true);
   engine.setAction('fire', true);
   engine.setAction('fire', false);
-  assert.equal(engine.input.fire.held, true, 'releasing manual fire during EASY hold keeps EASY firing');
-  assert.equal(ctrl.endHold(3, 'pointer'), true);
-  assert.equal(engine.input.fire.held, false, 'releasing EASY disengages fire cleanly');
+  assert.equal(engine.input.fire.held, true, 'releasing manual fire during EASY keeps EASY firing');
+  assert.equal(ctrl.disengage(), true);
+  assert.equal(engine.input.fire.held, false, 'disengaging EASY stops fire cleanly');
 
   // 3) RESPAWN clears engine input, and EASY re-engages immediately on next PLAYING tick.
   engine._setState(GameState.RESPAWN);
-  assert.equal(ctrl.beginHold(4, 'pointer'), true);
+  assert.equal(ctrl.engage(), true);
   engine.stepTicks(1); // runs RESPAWN -> clearInput() -> PLAYING -> re-engages EASY
   assert.equal(engine.state, GameState.PLAYING);
   assert.equal(engine.input.shield.held, true);
   assert.equal(engine.input.fire.held, true);
   assert.equal(engine.input.spinCW.held, true);
-  assert.equal(ctrl.endHold(4, 'pointer'), true);
+  assert.equal(ctrl.disengage(), true);
   ctrl.destroy();
 });
 
-test('easy-button DOM mod handles release, blur, visibilitychange, new game reset, and ?nomods cleanly', async () => {
+test('easy-button DOM mod toggles on click/tap, blurs focus, ignores release/blur, resets on new game/modal, and honors ?nomods', async () => {
   const assets = await getAssets();
   const engine = new YaacEngine(assets, { instantTransitions: true });
   engine.startNewGame();
@@ -350,7 +347,9 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
       tagName: tag.toUpperCase(),
       id: '',
       type: '',
+      title: '',
       textContent: '',
+      blurCount: 0,
       style: {},
       dataset: {},
       children: [],
@@ -371,6 +370,7 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
       append(...items) { node.children.push(...items); },
       appendChild(item) { node.children.push(item); return item; },
       remove() {},
+      blur() { node.blurCount++; },
       getBoundingClientRect: () => ({ left: 200, top: 145, right: 824, bottom: 623, width: 104, height: 120 }),
       addEventListener(ev, fn) {
         if (!listeners.has(ev)) listeners.set(ev, []);
@@ -387,7 +387,6 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
           fn({ preventDefault() {}, ...payload });
         }
       },
-      setPointerCapture() {},
     };
     Object.defineProperty(node, 'className', {
       get: () => [...classes].join(' '),
@@ -425,7 +424,6 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
   const win = {
     innerWidth: 1024,
     innerHeight: 768,
-    PointerEvent: function PointerEvent() {},
     addEventListener(ev, fn) {
       if (!winListeners.has(ev)) winListeners.set(ev, []);
       winListeners.get(ev).push(fn);
@@ -454,41 +452,51 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
   // Enabled by default.
   const [mod] = initMods({ engine, ui, search: '', doc, win }, [initEasyButtonMod]);
   assert.equal(mod.id, 'easy-button');
+  const captionEl = mod.dock.children[2];
+  assert.equal(captionEl.textContent, 'CLICK TO MAX');
+  assert.equal(mod.button.getAttribute('aria-pressed'), 'false');
 
-  // 1) Hold -> maxed & virtual inputs engaged, window blur -> restored & disengaged.
-  mod.button.dispatch('pointerdown', { pointerId: 7 });
+  // 1) First click engages & latches ON, blurs button focus, and pointerup/blur/visibilitychange do NOT disengage!
+  mod.button.dispatch('click');
   assert.equal(mod.controller.isActive(), true);
+  assert.equal(mod.button.blurCount, 1, 'click must blur button so Spacebar never re-toggles it');
   assert.equal(engine.mainGuns, 3);
   assert.equal(engine.input.shield.held, true);
   assert.equal(engine.input.fire.held, true);
   assert.equal(engine.input.spinCW.held, true);
   assert.equal(mod.button.getAttribute('aria-pressed'), 'true');
+  assert.equal(mod.button.classList.contains('active'), true);
+  assert.equal(mod.dock.classList.contains('active'), true);
+  assert.equal(captionEl.textContent, 'ENGAGED');
 
+  // Pointer/touch release and window blur/tab hide leave toggle latched ON.
+  mod.button.dispatch('pointerup', { pointerId: 7 });
+  mod.button.dispatch('touchend');
   for (const fn of winListeners.get('blur') || []) fn();
+  doc.hidden = true;
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  doc.hidden = false;
+  assert.equal(mod.controller.isActive(), true);
+  assert.equal(engine.mainGuns, 3);
+  assert.equal(engine.input.fire.held, true);
+
+  // 2) Second click disengages cleanly & restores snapshot.
+  mod.button.dispatch('click');
   assert.equal(mod.controller.isActive(), false);
+  assert.equal(mod.button.blurCount, 2);
   assert.equal(engine.mainGuns, 1);
   assert.equal(engine.input.shield.held, false);
   assert.equal(engine.input.fire.held, false);
   assert.equal(engine.input.spinCW.held, false);
   assert.equal(mod.button.getAttribute('aria-pressed'), 'false');
+  assert.equal(mod.button.classList.contains('active'), false);
+  assert.equal(mod.dock.classList.contains('active'), false);
+  assert.equal(captionEl.textContent, 'CLICK TO MAX');
 
-  // 2) Hold -> maxed, tab hidden (visibilitychange) -> restored & disengaged.
-  mod.button.dispatch('pointerdown', { pointerId: 8 });
-  assert.equal(engine.sideGuns, true);
-  assert.equal(engine.input.fire.held, true);
-  doc.hidden = true;
-  for (const fn of docListeners.get('visibilitychange') || []) fn();
-  assert.equal(mod.controller.isActive(), false);
-  assert.equal(engine.sideGuns, false);
-  assert.equal(engine.input.shield.held, false);
-  assert.equal(engine.input.fire.held, false);
-  assert.equal(engine.input.spinCW.held, false);
-  doc.hidden = false;
-
-  // 3) Hold with customized prior state, startNewGame while held -> stale snapshot dropped, fresh defaults kept!
+  // 3) Toggle ON with customized prior state, startNewGame while active -> stale snapshot dropped, fresh defaults kept!
   engine.mainGuns = 2;
   engine.engMax = 75;
-  mod.button.dispatch('pointerdown', { pointerId: 9 });
+  mod.button.dispatch('click');
   assert.equal(engine.mainGuns, 3);
   engine.startNewGame();
   assert.equal(mod.controller.isActive(), false);
@@ -497,33 +505,31 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
   assert.equal(engine.input.shield.held, false);
   assert.equal(engine.input.fire.held, false);
   assert.equal(engine.input.spinCW.held, false);
-  // Late pointerup after New Game must NOT overwrite fresh game with old wave's 2/75 snapshot.
-  mod.button.dispatch('pointerup', { pointerId: 9 });
+  assert.equal(captionEl.textContent, 'CLICK TO MAX');
+
+  // Toggling ON then OFF in the new game restores the fresh Wave 1 defaults (1/50), NOT stale 2/75.
+  mod.button.dispatch('click');
+  assert.equal(engine.mainGuns, 3);
+  mod.button.dispatch('click');
   assert.equal(engine.mainGuns, 1);
   assert.equal(engine.engMax, 50);
 
-  // 4) pointercancel & openModal also restore and disengage cleanly.
-  mod.button.dispatch('pointerdown', { pointerId: 10 });
-  assert.equal(engine.tailGun, true);
-  assert.equal(engine.input.spinCW.held, true);
-  mod.button.dispatch('pointercancel', { pointerId: 10 });
-  assert.equal(engine.tailGun, false);
-  assert.equal(engine.input.spinCW.held, false);
-
-  mod.button.dispatch('pointerdown', { pointerId: 12 });
+  // 4) openModal disengages and restores cleanly.
+  mod.button.dispatch('click');
   assert.equal(engine.input.shield.held, true);
   ui.openModal();
   assert.equal(mod.controller.isActive(), false);
   assert.equal(engine.input.shield.held, false);
   assert.equal(engine.input.fire.held, false);
   assert.equal(engine.input.spinCW.held, false);
+  assert.equal(captionEl.textContent, 'CLICK TO MAX');
 
-  // 5) Quick-save (exportSaveData) while EASY is held persists pre-hold snapshot, not maxed EASY stats.
+  // 5) Quick-save (exportSaveData) while EASY is latched persists pre-toggle snapshot, not maxed EASY stats.
   engine.engMax = 60;
   engine.mainGuns = 2;
   engine.sideGuns = true;
   engine.tailGun = false;
-  mod.button.dispatch('pointerdown', { pointerId: 11 });
+  mod.button.dispatch('click');
   assert.equal(engine.engMax, 100);
   assert.equal(engine.mainGuns, 3);
   assert.equal(engine.tailGun, true);
@@ -532,7 +538,7 @@ test('easy-button DOM mod handles release, blur, visibilitychange, new game rese
   assert.equal(exported.mainGuns, 2);
   assert.equal(exported.sideGuns, true);
   assert.equal(exported.tailGun, false);
-  mod.button.dispatch('pointerup', { pointerId: 11 });
+  mod.button.dispatch('click');
   assert.equal(engine.engMax, 60);
   assert.equal(engine.mainGuns, 2);
 

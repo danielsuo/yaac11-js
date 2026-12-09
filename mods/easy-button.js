@@ -4,12 +4,12 @@
  * - Enabled by default; cleanly skipped when ?nomods or ?mods=0 is set.
  * - Renders a tactile Win95-framed big red EASY button in the most ergonomic,
  *   non-overlapping position in Desktop, Mobile Portrait, and Mobile Landscape.
- * - Press-and-hold snapshots current ship/cheat settings, maxes all good stats
- *   and checks all 6 good toggles (leaving friction untouched), and continuously
- *   engages maxed bounce+destroy shields, maxed firing, and clockwise (CW) spin
- *   every frame while held. Cleanly disengages EASY's virtual inputs and restores
- *   the exact snapshot on release (pointerup / pointercancel / lostpointercapture /
- *   touchend / touchcancel / blur / visibilitychange / modal open).
+ * - Click/tap once to engage & latch ON: snapshots current ship/cheat settings,
+ *   maxes all good stats and checks all 6 good toggles (leaving friction untouched),
+ *   and continuously engages maxed bounce+destroy shields, maxed firing, and
+ *   clockwise (CW) spin every frame while latched.
+ * - Click/tap again to disengage & latch OFF: cleanly disengages EASY's virtual
+ *   inputs and restores the exact saved snapshot.
  * - Multi-touch and keyboard-composition safe alongside manual controls.
  */
 
@@ -88,9 +88,7 @@ export function restoreEasySnapshot(engine, snapshot) {
   return true;
 }
 
-export function createEasyController({ engine, ui, onHoldChange } = {}) {
-  const pointers = new Set();
-  const touches = new Set();
+export function createEasyController({ engine, ui, onChange, onHoldChange } = {}) {
   let active = false;
   let snapshot = null;
   let lastState = engine?.state;
@@ -147,30 +145,28 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     }
   };
 
-  const emitChange = (held) => {
-    if (typeof onHoldChange === 'function') {
-      onHoldChange(held);
+  const emitChange = (engaged) => {
+    const cb = onChange || onHoldChange;
+    if (typeof cb === 'function') {
+      cb(engaged);
     }
   };
 
-  const beginHold = (id = 'default', kind = 'pointer') => {
-    if (!engine || engine.modalOpen) return false;
-    if (kind === 'touch') touches.add(id);
-    else pointers.add(id);
-    if (!active) {
-      syncManualFromEngine();
-      snapshot = captureEasySnapshot(engine);
-      applyEasyMax(engine);
-      active = true;
-      lastState = engine.state;
-      engageVirtualInputs();
-      syncUi();
-      emitChange(true);
-    }
+  const engage = () => {
+    if (!engine || engine.modalOpen || active) return false;
+    syncManualFromEngine();
+    snapshot = captureEasySnapshot(engine);
+    applyEasyMax(engine);
+    active = true;
+    lastState = engine.state;
+    engageVirtualInputs();
+    syncUi();
+    emitChange(true);
     return true;
   };
 
-  const finishRestore = () => {
+  const disengage = () => {
+    if (!active) return false;
     const snap = snapshot;
     snapshot = null;
     active = false;
@@ -181,28 +177,14 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     return true;
   };
 
-  const endHold = (id = 'default', kind = 'pointer') => {
-    if (kind === 'touch') touches.delete(id);
-    else pointers.delete(id);
-    if (active && pointers.size === 0 && touches.size === 0) {
-      return finishRestore();
-    }
-    return false;
+  const toggle = () => {
+    if (active) disengage();
+    else engage();
+    return active;
   };
 
-  const releaseAll = () => {
-    pointers.clear();
-    touches.clear();
-    if (active) {
-      return finishRestore();
-    }
-    return false;
-  };
-
-  const cancelHold = () => {
-    const wasActive = active || pointers.size > 0 || touches.size > 0;
-    pointers.clear();
-    touches.clear();
+  const cancel = () => {
+    const wasActive = active;
     snapshot = null;
     active = false;
     if (wasActive) {
@@ -218,7 +200,7 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
     lastState = nextState;
     if (!active) return false;
     if (RESET_STATES.has(nextState) || (transitioned && nextState === GameState.TITLE)) {
-      return cancelHold();
+      return cancel();
     }
     return false;
   };
@@ -265,7 +247,7 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
   }
 
   const destroy = () => {
-    releaseAll();
+    disengage();
     if (origSetAction) engine.setAction = origSetAction;
     if (origClearInput) engine.clearInput = origClearInput;
     if (origStepTick) engine.stepTick = origStepTick;
@@ -274,10 +256,10 @@ export function createEasyController({ engine, ui, onHoldChange } = {}) {
   return {
     isActive: () => active,
     getSnapshot: () => (snapshot ? { ...snapshot } : null),
-    beginHold,
-    endHold,
-    releaseAll,
-    cancelHold,
+    engage,
+    disengage,
+    toggle,
+    cancel,
     onEngineState,
     destroy,
   };
@@ -338,8 +320,8 @@ const EASY_CSS = `
   box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.25);
 }
 .yaac-easy-dock.active .yaac-easy-led {
-  background: #ff3030;
-  box-shadow: 0 0 6px #ff4040, inset 1px 1px 0 #ffd0d0;
+  background: #28ff58;
+  box-shadow: 0 0 6px #30ff60, inset 1px 1px 0 #d8ffe0;
 }
 .yaac-easy-well {
   width: 82px;
@@ -375,7 +357,7 @@ const EASY_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  touch-action: none;
+  touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
   outline: none;
   padding: 0;
@@ -448,13 +430,14 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   btn.type = 'button';
   btn.className = 'yaac-easy-btn';
   btn.textContent = 'EASY';
-  btn.setAttribute('aria-label', 'Easy Mode (hold to max upgrades, shield, fire and spin CW; release to restore)');
+  btn.title = 'Click to toggle Easy Mode (maxes upgrades, shields, fire & CW spin)';
+  btn.setAttribute('aria-label', 'Easy Mode (click to toggle maxed upgrades, shield, fire and spin CW)');
   btn.setAttribute('aria-pressed', 'false');
   well.appendChild(btn);
 
   const caption = d.createElement('div');
   caption.className = 'yaac-easy-caption';
-  caption.textContent = 'HOLD TO MAX';
+  caption.textContent = 'CLICK TO MAX';
 
   dock.append(header, well, caption);
   root.appendChild(dock);
@@ -463,15 +446,15 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   const ctrl = createEasyController({
     engine,
     ui,
-    onHoldChange(held) {
-      dock.classList.toggle('active', held);
-      btn.classList.toggle('active', held);
-      btn.setAttribute('aria-pressed', held ? 'true' : 'false');
-      caption.textContent = held ? 'MAXED!' : 'HOLD TO MAX';
+    onChange(engaged) {
+      dock.classList.toggle('active', engaged);
+      btn.classList.toggle('active', engaged);
+      btn.setAttribute('aria-pressed', engaged ? 'true' : 'false');
+      caption.textContent = engaged ? 'ENGAGED' : 'CLICK TO MAX';
     },
   });
 
-  // Wrap game lifecycle & modal hooks cleanly so hold state never leaks across resets/dialogs/saves.
+  // Wrap game lifecycle & modal hooks cleanly so toggle state never leaks across resets/dialogs/saves.
   const origStartNewGame = engine.startNewGame.bind(engine);
   const origLoadSavedGame = engine.loadSavedGame.bind(engine);
   const origQuitToTitle = engine.quitToTitle.bind(engine);
@@ -480,15 +463,15 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   const origOpenModal = ui.openModal.bind(ui);
 
   engine.startNewGame = function wrappedStartNewGame(...args) {
-    ctrl.cancelHold();
+    ctrl.cancel();
     return origStartNewGame(...args);
   };
   engine.loadSavedGame = function wrappedLoadSavedGame(...args) {
-    ctrl.cancelHold();
+    ctrl.cancel();
     return origLoadSavedGame(...args);
   };
   engine.quitToTitle = function wrappedQuitToTitle(...args) {
-    ctrl.cancelHold();
+    ctrl.cancel();
     return origQuitToTitle(...args);
   };
   engine.exportSaveData = function wrappedExportSaveData(...args) {
@@ -508,7 +491,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     return origSyncMenuStates(...args);
   };
   ui.openModal = function wrappedOpenModal(...args) {
-    ctrl.releaseAll();
+    ctrl.disengage();
     return origOpenModal(...args);
   };
 
@@ -594,51 +577,16 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     }
   };
 
-  const hasPointerEvent = typeof w.PointerEvent !== 'undefined';
-
-  const onPointerDown = (e) => {
-    e.preventDefault();
+  const onClick = (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
     if (audio) audio.unlock();
-    if (ctrl.beginHold(e.pointerId ?? 'mouse', 'pointer')) {
-      try { btn.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
-    }
+    ctrl.toggle();
+    if (typeof btn.blur === 'function') btn.blur();
   };
-  const onPointerRelease = (e) => {
-    ctrl.endHold(e.pointerId ?? 'mouse', 'pointer');
-  };
-
-  const onTouchStart = (e) => {
-    e.preventDefault();
-    if (audio) audio.unlock();
-    for (const t of e.changedTouches || []) {
-      ctrl.beginHold(t.identifier, 'touch');
-    }
-  };
-  const onTouchEnd = (e) => {
-    for (const t of e.changedTouches || []) {
-      ctrl.endHold(t.identifier, 'touch');
-    }
-  };
-
-  if (hasPointerEvent) {
-    btn.addEventListener('pointerdown', onPointerDown);
-    btn.addEventListener('pointerup', onPointerRelease);
-    btn.addEventListener('pointercancel', onPointerRelease);
-    btn.addEventListener('lostpointercapture', onPointerRelease);
-  } else {
-    btn.addEventListener('touchstart', onTouchStart, { passive: false });
-    btn.addEventListener('touchend', onTouchEnd);
-    btn.addEventListener('touchcancel', onTouchEnd);
-    btn.addEventListener('mousedown', onPointerDown);
-    w.addEventListener('mouseup', onPointerRelease);
-  }
   const preventCtx = (e) => e.preventDefault();
-  btn.addEventListener('contextmenu', preventCtx);
 
-  const onBlur = () => ctrl.releaseAll();
-  const onVis = () => { if (d.hidden) ctrl.releaseAll(); };
-  w.addEventListener('blur', onBlur);
-  d.addEventListener('visibilitychange', onVis);
+  btn.addEventListener('click', onClick);
+  btn.addEventListener('contextmenu', preventCtx);
   w.addEventListener('resize', positionDock);
   w.addEventListener('orientationchange', positionDock);
 
@@ -667,13 +615,10 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
       ui.syncMenuStates = origSyncMenuStates;
       ui.openModal = origOpenModal;
       if (observer) observer.disconnect();
-      w.removeEventListener('blur', onBlur);
-      d.removeEventListener('visibilitychange', onVis);
+      btn.removeEventListener('click', onClick);
+      btn.removeEventListener('contextmenu', preventCtx);
       w.removeEventListener('resize', positionDock);
       w.removeEventListener('orientationchange', positionDock);
-      if (!hasPointerEvent) {
-        w.removeEventListener('mouseup', onPointerRelease);
-      }
       if (ownedDesktopPad && ui.desktop) {
         delete ui.desktop.dataset.padX;
         ui.fitToViewport();
