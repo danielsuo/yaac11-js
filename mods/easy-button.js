@@ -14,6 +14,7 @@
  */
 
 import { GameState } from '../src/constants.js';
+import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 
 export const EASY_MAX_SETTINGS = Object.freeze({
   engMax: 100,
@@ -295,6 +296,7 @@ const EASY_CSS = `
   gap: 5px;
   pointer-events: auto;
   touch-action: none;
+  overflow: hidden;
 }
 .yaac-easy-header {
   width: 100%;
@@ -439,9 +441,15 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   caption.className = 'yaac-easy-caption';
   caption.textContent = 'CLICK TO MAX';
 
-  dock.append(header, well, caption);
+  const grip = d.createElement('div');
+  grip.className = 'yaac-win-grip';
+  grip.title = 'Drag to resize MOD / EASY';
+
+  dock.append(header, well, caption, grip);
   root.appendChild(dock);
   d.body.appendChild(root);
+
+  const wm = acquireWindowManager({ ui, doc: d, win: w });
 
   const ctrl = createEasyController({
     engine,
@@ -495,47 +503,60 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     return origOpenModal(...args);
   };
 
-  let ownedDesktopPad = false;
-  let positioning = false;
+  const applyEasySize = (width) => {
+    const wPx = Math.max(84, Math.min(180, Math.round(width)));
+    const wellPx = Math.max(64, Math.min(156, Math.round(wPx * (82 / 104))));
+    const fontPx = Math.max(12, Math.min(26, Math.round(wPx * (15 / 104))));
+    dock.style.width = `${wPx}px`;
+    well.style.width = `${wellPx}px`;
+    well.style.height = `${wellPx}px`;
+    btn.style.fontSize = `${fontPx}px`;
+  };
 
-  const positionDock = () => {
+  const resetEasySize = () => {
+    dock.style.width = '';
+    well.style.width = '';
+    well.style.height = '';
+    btn.style.fontSize = '';
+  };
+
+  let positioning = false;
+  const layoutEasyDock = (plan, ctx) => {
     if (positioning || !ui.windowEl) return;
     positioning = true;
     try {
-      const vw = w.innerWidth || 1024;
-      const vh = w.innerHeight || 768;
-      const isPortraitTouch = d.body.classList.contains('yaac-touch-portrait');
-      const isLandscapeTouch = d.body.classList.contains('yaac-touch-landscape');
+      const vw = ctx?.vw || w.innerWidth || 1024;
+      const vh = ctx?.vh || w.innerHeight || 768;
+      const isPortraitTouch = Boolean(d.body?.classList?.contains('yaac-touch-portrait'));
+      const isLandscapeTouch = Boolean(d.body?.classList?.contains('yaac-touch-landscape'));
       const isTouch = isPortraitTouch || isLandscapeTouch;
-
-      if (!isTouch && ui.desktop) {
-        const natW = (ui.playfieldW || 500) + 124;
-        const needPad = !ui.maximized && vw < natW + 240;
-        const desiredPadX = needPad ? '232' : '';
-        if (needPad && ui.desktop.dataset.padX !== desiredPadX) {
-          ui.desktop.dataset.padX = desiredPadX;
-          ownedDesktopPad = true;
-          ui.fitToViewport();
-        } else if (!needPad && ownedDesktopPad) {
-          delete ui.desktop.dataset.padX;
-          ownedDesktopPad = false;
-          ui.fitToViewport();
-        }
-      } else if (ownedDesktopPad && ui.desktop) {
-        delete ui.desktop.dataset.padX;
-        ownedDesktopPad = false;
-      }
 
       const dockRect = dock.getBoundingClientRect();
       const dockW = Math.round(dockRect.width) || 104;
-      const dockH = Math.round(dockRect.height) || 120;
-      const winRect = ui.windowEl.getBoundingClientRect();
+      const dockH = Math.round(dockRect.height) || 126;
+      const wmState = wm?.getWindowState('easy');
 
+      if (wmState?.userMoved) {
+        const clamped = clampWindowRect(wmState.left, wmState.top, dockW, dockH, vw, vh, 4);
+        wmState.left = clamped.left;
+        wmState.top = clamped.top;
+        dock.style.left = `${clamped.left}px`;
+        dock.style.top = `${clamped.top}px`;
+        return;
+      }
+
+      if (!isTouch && plan?.easy && !ui.maximized) {
+        dock.style.left = `${plan.easy.left}px`;
+        dock.style.top = `${plan.easy.top}px`;
+        return;
+      }
+
+      const winRect = ui.windowEl.getBoundingClientRect();
       let left;
       let top;
 
       if (isPortraitTouch) {
-        const barEl = d.querySelector('.yaac-touch-bar');
+        const barEl = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-bar') : null;
         const barTop = barEl ? barEl.getBoundingClientRect().top : vh - 190;
         const gapTop = Math.round(winRect.bottom);
         const gap = Math.max(0, barTop - gapTop);
@@ -543,7 +564,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
         top = Math.round(gapTop + Math.max(6, (gap - dockH) * 0.6));
         top = Math.max(gapTop + 6, Math.min(Math.round(barTop - dockH - 6), top));
       } else if (isLandscapeTouch) {
-        const rightPad = d.querySelector('.yaac-touch-pad.right');
+        const rightPad = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-pad.right') : null;
         const padRect = rightPad ? rightPad.getBoundingClientRect() : null;
         if (padRect) {
           left = Math.round(padRect.left + (padRect.width - dockW) / 2);
@@ -554,8 +575,10 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
         }
         left = Math.max(Math.round(winRect.right + 6), Math.min(vw - dockW - 6, left));
         top = Math.max(8, Math.min(padRect ? Math.round(padRect.top - dockH - 6) : vh - dockH - 8, top));
+      } else if (ui.maximized) {
+        left = Math.round(vw - dockW - 8);
+        top = Math.round(vh - dockH - 8);
       } else {
-        // Desktop: anchor cleanly alongside the right HUD (aligned with bottom of Win95 window).
         const spaceRight = vw - winRect.right;
         const spaceBottom = vh - winRect.bottom;
         if (spaceRight >= dockW + 14) {
@@ -570,11 +593,50 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
         }
       }
 
-      dock.style.left = `${Math.max(4, Math.min(vw - dockW - 4, left))}px`;
-      dock.style.top = `${Math.max(4, Math.min(vh - dockH - 4, top))}px`;
+      const clamped = clampWindowRect(left, top, dockW, dockH, vw, vh, 4);
+      dock.style.left = `${clamped.left}px`;
+      dock.style.top = `${clamped.top}px`;
     } finally {
       positioning = false;
     }
+  };
+
+  if (wm) {
+    wm.registerWindow('easy', {
+      el: dock,
+      zEl: root,
+      onLayout: layoutEasyDock,
+    });
+    wm.setupWindowInteractions({
+      id: 'easy',
+      el: dock,
+      handleEl: header,
+      onDoubleClick: resetEasySize,
+    });
+    wm.attachResizeHandle({
+      id: 'easy',
+      el: dock,
+      gripEl: grip,
+      axis: 'both',
+      minWidth: 84,
+      minHeight: 96,
+      maxWidth: 180,
+      maxHeight: 210,
+      onResize({ width }) {
+        applyEasySize(width);
+        const st = wm.getWindowState('easy');
+        if (st) {
+          const rect = dock.getBoundingClientRect();
+          st.userW = Math.round(rect.width) || width;
+          st.userH = Math.round(rect.height) || 126;
+        }
+      },
+    });
+  }
+
+  const positionDock = () => {
+    if (wm) wm.relayout();
+    else layoutEasyDock(null, {});
   };
 
   const onClick = (e) => {
@@ -587,15 +649,6 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
 
   btn.addEventListener('click', onClick);
   btn.addEventListener('contextmenu', preventCtx);
-  w.addEventListener('resize', positionDock);
-  w.addEventListener('orientationchange', positionDock);
-
-  let observer = null;
-  if (typeof w.MutationObserver === 'function' && ui.windowEl) {
-    observer = new w.MutationObserver(() => positionDock());
-    observer.observe(ui.windowEl, { attributes: true, attributeFilter: ['style'] });
-    observer.observe(d.body, { attributes: true, attributeFilter: ['class'] });
-  }
 
   positionDock();
 
@@ -603,6 +656,8 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     id: 'easy-button',
     root,
     dock,
+    header,
+    grip,
     button: btn,
     controller: ctrl,
     positionDock,
@@ -614,14 +669,11 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
       engine.exportSaveData = origExportSaveData;
       ui.syncMenuStates = origSyncMenuStates;
       ui.openModal = origOpenModal;
-      if (observer) observer.disconnect();
       btn.removeEventListener('click', onClick);
       btn.removeEventListener('contextmenu', preventCtx);
-      w.removeEventListener('resize', positionDock);
-      w.removeEventListener('orientationchange', positionDock);
-      if (ownedDesktopPad && ui.desktop) {
-        delete ui.desktop.dataset.padX;
-        ui.fitToViewport();
+      if (wm) {
+        wm.unregisterWindow('easy');
+        wm.release();
       }
       root.remove();
       styleEl.remove();

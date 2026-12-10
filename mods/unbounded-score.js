@@ -24,6 +24,7 @@ import {
   VIRTUAL_WIDTH,
   wrapDir,
 } from '../src/constants.js';
+import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 
 export const STOCK_MAX_SCORE = BigInt(DEFAULTS.maxScore);
 export const BEST_SCORE_STORAGE_KEY = 'yaac11.scorePlus.bestScore';
@@ -48,6 +49,10 @@ export function toNonNegativeBigInt(value) {
 export function formatUnboundedScore(value) {
   const safe = toNonNegativeBigInt(value);
   return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+export function formatCount(value) {
+  return formatUnboundedScore(value);
 }
 
 export function pickScoreFontSize(formatted) {
@@ -1277,7 +1282,7 @@ const SCORE_CSS = `
 }
 .yaac-score-dock {
   position: fixed;
-  width: 192px;
+  width: 212px;
   padding: 4px 5px 5px;
   background: #c0c0c0;
   border-top: 2px solid #ffffff;
@@ -1295,10 +1300,19 @@ const SCORE_CSS = `
   pointer-events: auto;
   color: #000000;
 }
+.yaac-score-dock:not(.collapsed) {
+  max-height: calc(100vh - 16px);
+  padding-bottom: 14px;
+}
 .yaac-score-dock.collapsed {
   width: 104px;
   padding: 4px 6px 5px;
   align-items: center;
+}
+.yaac-score-dock.collapsed .yaac-win-grip,
+.yaac-score-dock.collapsed .yaac-win-edge-r,
+.yaac-score-dock.collapsed .yaac-win-edge-b {
+  display: none;
 }
 .yaac-score-header {
   width: 100%;
@@ -1413,6 +1427,8 @@ const SCORE_CSS = `
 }
 .yaac-score-stats {
   width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1561,6 +1577,12 @@ const SCORE_CSS = `
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 2px;
 }
+.yaac-score-rocks-grid,
+.yaac-score-4grid.dense-2x2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+}
 .yaac-score-3grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1577,6 +1599,7 @@ const SCORE_CSS = `
   flex-direction: column;
   align-items: center;
   line-height: 1.1;
+  min-width: 0;
 }
 .yaac-score-cell-k {
   font-size: 8px;
@@ -1589,9 +1612,103 @@ const SCORE_CSS = `
   color: #000000;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   max-width: 100%;
+}
+.yaac-score-cell-v.dense {
+  font-size: 8.5px;
+  letter-spacing: -0.2px;
+}
+.yaac-score-dock.landscape:not(.collapsed) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  align-items: center;
+  gap: 3px 6px;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-header {
+  grid-column: 1 / -1;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-readout {
+  grid-column: 1;
+  min-height: 22px;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-caption {
+  grid-column: 2;
+  padding: 3px 6px;
+  background: #d6d6d6;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  white-space: nowrap;
+}
+.yaac-score-dock.landscape:not(.collapsed).uncapped .yaac-score-caption {
+  background: #fff9df;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-stats {
+  grid-column: 1 / -1;
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: auto;
+  align-items: stretch;
+  gap: 3px;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-run {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-rocks {
+  grid-column: 2;
+  grid-row: 1;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-aliens {
+  grid-column: 2;
+  grid-row: 2;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-combat {
+  grid-column: 3;
+  grid-row: 1;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-bonus {
+  grid-column: 3;
+  grid-row: 2;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-saves {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 6px;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-saves .yaac-score-group-hdr {
+  grid-column: 1 / -1;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row {
+  justify-content: flex-start;
+  gap: 4px;
+}
+.yaac-score-dock.landscape:not(.collapsed) .yaac-score-group-saves .yaac-score-io-row {
+  flex-direction: column;
+  gap: 2px;
+}
+.yaac-score-dock.landscape.compact-saves:not(.collapsed) .yaac-score-group-saves {
+  grid-template-columns: 1fr auto;
+}
+.yaac-score-dock.landscape.compact-saves:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid {
+  grid-column: 1 / -1;
+}
+.yaac-score-dock.landscape.compact-saves:not(.collapsed) .yaac-score-group-saves .yaac-score-io-row {
+  flex-direction: row;
+}
+.yaac-score-dock.landscape.narrow-cols:not(.collapsed) .yaac-score-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.yaac-score-dock.landscape.narrow-cols:not(.collapsed) .yaac-score-group-aliens,
+.yaac-score-dock.landscape.narrow-cols:not(.collapsed) .yaac-score-group-combat,
+.yaac-score-dock.landscape.narrow-cols:not(.collapsed) .yaac-score-group-bonus {
+  grid-column: auto;
+  grid-row: auto;
 }
 .yaac-score-row {
   display: flex;
@@ -1646,15 +1763,18 @@ body.yaac-touch-landscape .yaac-score-dock.collapsed {
   width: 96px;
   padding: 3px 5px 4px;
 }
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed),
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) {
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) {
   width: min(336px, calc(100vw - 16px));
   max-height: calc(100vh - 20px);
   overflow-y: auto;
   z-index: 50;
 }
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-stats,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-stats {
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) {
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  z-index: 50;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-stats {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
@@ -1679,12 +1799,10 @@ body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-slot {
   padding: 1px 2px;
   gap: 1px;
 }
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-run,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-run {
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-run {
   grid-row: span 2;
 }
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves {
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves {
   grid-column: 1 / -1;
   display: grid;
   grid-template-columns: 1fr auto;
@@ -1692,15 +1810,18 @@ body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-sav
   align-items: center;
 }
 body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-group-hdr,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-group-hdr,
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid {
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid {
   grid-column: 1 / -1;
 }
-body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row,
-body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row {
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row {
+  grid-column: 1;
+  grid-row: 2;
   justify-content: flex-start;
   gap: 4px;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-io-row {
+  grid-column: 2;
+  grid-row: 2;
 }
 `;
 
@@ -1794,12 +1915,12 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   runGroup.append(runHdr, bestRow.row, paceRow.row, waveRow.row, shipHyperRow.row, peakRocksRow.row, modsWrap);
 
   // Group 2: Rocks Destroyed (64 / 48 / 32 / 24)
-  const rocksGroup = makeEl('div', 'yaac-score-group');
+  const rocksGroup = makeEl('div', 'yaac-score-group yaac-score-group-rocks');
   const rocksHdr = makeEl('div', 'yaac-score-group-hdr');
   const rocksTitle = makeEl('span', '', 'ROCKS');
   const rocksTotalVal = makeEl('span', '', '0');
   rocksHdr.append(rocksTitle, rocksTotalVal);
-  const rocksGrid = makeEl('div', 'yaac-score-4grid');
+  const rocksGrid = makeEl('div', 'yaac-score-rocks-grid');
   const r64 = makeCell('64');
   const r48 = makeCell('48');
   const r32 = makeCell('32');
@@ -1808,7 +1929,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   rocksGroup.append(rocksHdr, rocksGrid);
 
   // Group 3: Badguys Destroyed (Wimpy / Miner / Hefty)
-  const aliensGroup = makeEl('div', 'yaac-score-group');
+  const aliensGroup = makeEl('div', 'yaac-score-group yaac-score-group-aliens');
   const aliensHdr = makeEl('div', 'yaac-score-group-hdr');
   const aliensTitle = makeEl('span', '', 'BADGUYS');
   const aliensTotalVal = makeEl('span', '', '0');
@@ -1821,7 +1942,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   aliensGroup.append(aliensHdr, aliensGrid);
 
   // Group 4: Combat & Accuracy
-  const combatGroup = makeEl('div', 'yaac-score-group');
+  const combatGroup = makeEl('div', 'yaac-score-group yaac-score-group-combat');
   const combatHdr = makeEl('div', 'yaac-score-group-hdr');
   const combatTitle = makeEl('span', '', 'COMBAT');
   const markVal = makeEl('span', '', '0% ACC');
@@ -1831,7 +1952,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   combatGroup.append(combatHdr, shotsRow.row, killsRow.row);
 
   // Group 5: Bonuses Collected
-  const bonusGroup = makeEl('div', 'yaac-score-group');
+  const bonusGroup = makeEl('div', 'yaac-score-group yaac-score-group-bonus');
   const bonusHdr = makeEl('div', 'yaac-score-group-hdr');
   const bonusTitle = makeEl('span', '', 'BONUSES');
   const bonusTotalVal = makeEl('span', '', '0');
@@ -1895,11 +2016,20 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
 
   saveGroup.append(saveHdr, waveStartRow, slotsGrid, ioRow);
 
+  const gripEl = makeEl('div', 'yaac-win-grip');
+  gripEl.title = 'Drag to resize SCORE+';
+  const edgeR = makeEl('div', 'yaac-win-edge-r');
+  edgeR.title = 'Drag to resize SCORE+ width';
+  const edgeB = makeEl('div', 'yaac-win-edge-b');
+  edgeB.title = 'Drag to resize SCORE+ height';
+
   statsEl.append(runGroup, rocksGroup, aliensGroup, combatGroup, bonusGroup, saveGroup);
   // Keep children[0..2] strictly [header, readout, caption] for compatibility.
-  dock.append(header, readout, caption, miniBar, statsEl);
+  dock.append(header, readout, caption, miniBar, statsEl, gripEl, edgeR, edgeB);
   root.appendChild(dock);
   d.body.appendChild(root);
+
+  const wm = acquireWindowManager({ ui, doc: d, win: w });
 
   const isTouchMode = () =>
     d.body.classList.contains('yaac-touch-portrait') ||
@@ -1911,9 +2041,32 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     return isTouchMode();
   };
 
+  const syncOrientationClasses = (widthPx, forceLandscape = null) => {
+    const collapsed = isCollapsed();
+    const wNum = Number(widthPx) || 0;
+    const isLand = !collapsed && (forceLandscape !== null ? forceLandscape : wNum >= 300);
+    dock.classList.toggle('landscape', isLand);
+    dock.classList.toggle('compact-saves', isLand && wNum > 0 && wNum < 450);
+    dock.classList.toggle('narrow-cols', isLand && wNum > 0 && wNum < 410);
+  };
+
   const syncCollapseUi = () => {
     const collapsed = isCollapsed();
     dock.classList.toggle('collapsed', collapsed);
+    if (collapsed) {
+      dock.classList.toggle('landscape', false);
+      dock.classList.toggle('compact-saves', false);
+      dock.classList.toggle('narrow-cols', false);
+      dock.style.width = '';
+      dock.style.height = '';
+    } else {
+      const wmState = wm?.getWindowState('score');
+      if (wmState?.userResized && wmState.userW) {
+        dock.style.width = `${wmState.userW}px`;
+        if (wmState.userH) dock.style.height = `${wmState.userH}px`;
+        syncOrientationClasses(wmState.userW);
+      }
+    }
     toggleBtn.textContent = collapsed ? '+' : '−';
     toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     toggleBtn.setAttribute('aria-label', collapsed ? 'Expand Live Stats Dashboard' : 'Collapse Live Stats Dashboard');
@@ -1925,10 +2078,32 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   };
   let lastModsKey = null;
   let lastSlotsKey = null;
+  let saveStatusTimer = null;
+  let saveStatusWave = null;
 
-  const setSaveStatus = (msg, isError = false) => {
+  const setSaveStatus = (msg, isError = false, autoClearMs = 3500) => {
+    if (saveStatusTimer) {
+      clearTimeout(saveStatusTimer);
+      saveStatusTimer = null;
+    }
     setText(saveMsg, msg || '');
     saveMsg.classList.toggle('err', Boolean(isError));
+    saveStatusWave = msg ? (Number(engine.wave) || 1) : null;
+    if (msg && autoClearMs > 0) {
+      saveStatusTimer = setTimeout(() => {
+        saveStatusTimer = null;
+        saveStatusWave = null;
+        setText(saveMsg, '');
+        saveMsg.classList.toggle('err', false);
+      }, autoClearMs);
+    }
+  };
+
+  const setCellCount = (cellObj, val) => {
+    const str = formatCount(val);
+    setText(cellObj.val, str);
+    cellObj.val.classList.toggle('dense', str.length >= 9);
+    return str.length;
   };
 
   const renderStats = (scoreVal, overCap, stats) => {
@@ -1941,15 +2116,18 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     setText(caption, overCap ? 'OVER 9.99M!' : 'UNBOUNDED');
 
     if (!stats) return;
+    if (saveStatusWave !== null && stats.wave !== saveStatusWave) {
+      setSaveStatus('', false, 0);
+    }
     setText(miniAcc, `ACC ${stats.combat.marksmanship}%`);
-    setText(miniWave, `W${stats.wave}`);
+    setText(miniWave, `W${formatCount(stats.wave)}`);
 
     setText(runTimeVal, stats.runTime);
     setText(bestRow.val, formatUnboundedScore(stats.bestScore));
     setText(paceRow.val, `${formatUnboundedScore(stats.pacePtsPerMin)}/m`);
-    setText(waveRow.val, `${stats.wave} / ${stats.wavesCleared}`);
-    setText(shipHyperRow.val, `${stats.shipsLost} / ${stats.hyperspaceJumps}`);
-    setText(peakRocksRow.val, stats.peakRocks);
+    setText(waveRow.val, `${formatCount(stats.wave)} / ${formatCount(stats.wavesCleared)}`);
+    setText(shipHyperRow.val, `${formatCount(stats.shipsLost)} / ${formatCount(stats.hyperspaceJumps)}`);
+    setText(peakRocksRow.val, formatCount(stats.peakRocks));
 
     const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
     const modsKey = `${startOffset}|${stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD'}`;
@@ -1963,7 +2141,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
           modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge', m));
         }
         if (startOffset > 1) {
-          modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge start', `STARTED W${startOffset}`));
+          modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge start', `STARTED W${formatCount(startOffset)}`));
         }
       }
     }
@@ -1983,7 +2161,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
           const metaText = `W${s.wave}·${formatCompactScore(s.score)}`;
           setText(view.slotMeta, metaText);
           const tsLabel = s.savedAt ? ` (${s.savedAt})` : '';
-          view.slotEl.title = `Slot ${i + 1}: Wave ${s.wave}, Score ${formatUnboundedScore(s.score)}${tsLabel}`;
+          view.slotEl.title = `Slot ${i + 1}: Wave ${formatCount(s.wave)}, Score ${formatUnboundedScore(s.score)}${tsLabel}`;
         } else {
           setText(view.slotMeta, 'Empty');
           view.slotEl.title = `Slot ${i + 1}: Empty`;
@@ -1992,26 +2170,34 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       exportBtn.disabled = !stats.canSave && !anySlot;
     }
 
-    setText(rocksTotalVal, stats.rocks.total);
-    setText(r64.val, stats.rocks[64]);
-    setText(r48.val, stats.rocks[48]);
-    setText(r32.val, stats.rocks[32]);
-    setText(r24.val, stats.rocks[24]);
+    setText(rocksTotalVal, formatCount(stats.rocks.total));
+    setCellCount(r64, stats.rocks[64]);
+    setCellCount(r48, stats.rocks[48]);
+    setCellCount(r32, stats.rocks[32]);
+    setCellCount(r24, stats.rocks[24]);
 
-    setText(aliensTotalVal, stats.aliens.total);
-    setText(aWimpy.val, stats.aliens.wimpy);
-    setText(aMiner.val, stats.aliens.miner);
-    setText(aHefty.val, stats.aliens.hefty);
+    setText(aliensTotalVal, formatCount(stats.aliens.total));
+    const maxAlienLen = Math.max(
+      setCellCount(aWimpy, stats.aliens.wimpy),
+      setCellCount(aMiner, stats.aliens.miner),
+      setCellCount(aHefty, stats.aliens.hefty),
+    );
+    aWimpy.val.classList.toggle('dense', maxAlienLen >= 6);
+    aMiner.val.classList.toggle('dense', maxAlienLen >= 6);
+    aHefty.val.classList.toggle('dense', maxAlienLen >= 6);
 
     setText(markVal, `${stats.combat.marksmanship}% ACC`);
-    setText(shotsRow.val, `${stats.combat.bulletsFired} / ${stats.combat.bulletsHit}`);
-    setText(killsRow.val, `${stats.combat.bulletKills} / ${stats.combat.shieldRamKills}`);
+    setText(shotsRow.val, `${formatCount(stats.combat.bulletsFired)} / ${formatCount(stats.combat.bulletsHit)}`);
+    setText(killsRow.val, `${formatCount(stats.combat.bulletKills)} / ${formatCount(stats.combat.shieldRamKills)}`);
 
-    setText(bonusTotalVal, stats.bonuses.total);
-    setText(bEng.val, stats.bonuses.engine);
-    setText(bWpn.val, stats.bonuses.weapon);
-    setText(bShl.val, stats.bonuses.shield);
-    setText(bShip.val, stats.bonuses.extraShip);
+    setText(bonusTotalVal, formatCount(stats.bonuses.total));
+    const maxBonusLen = Math.max(
+      setCellCount(bEng, stats.bonuses.engine),
+      setCellCount(bWpn, stats.bonuses.weapon),
+      setCellCount(bShl, stats.bonuses.shield),
+      setCellCount(bShip, stats.bonuses.extraShip),
+    );
+    bonusGrid.classList.toggle('dense-2x2', maxBonusLen >= 5);
   };
 
   const ctrl = createUnboundedScoreController({
@@ -2025,16 +2211,18 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   renderStats(ctrl.getScore(), ctrl.isOverCap(), ctrl.getStats());
 
   let positioning = false;
-  const positionDock = () => {
+  const layoutScoreDock = (plan, ctx) => {
     if (positioning || !ui.windowEl) return;
     positioning = true;
     try {
       syncCollapseUi();
-      const vw = w.innerWidth || 1024;
-      const vh = w.innerHeight || 768;
-      const isPortraitTouch = d.body.classList.contains('yaac-touch-portrait');
-      const isLandscapeTouch = d.body.classList.contains('yaac-touch-landscape');
+      const vw = ctx?.vw || w.innerWidth || 1024;
+      const vh = ctx?.vh || w.innerHeight || 768;
+      const isPortraitTouch = Boolean(d.body?.classList?.contains('yaac-touch-portrait'));
+      const isLandscapeTouch = Boolean(d.body?.classList?.contains('yaac-touch-landscape'));
+      const isTouch = isPortraitTouch || isLandscapeTouch;
       const collapsed = isCollapsed();
+      const wmState = wm?.getWindowState('score');
 
       const winRect = ui.windowEl.getBoundingClientRect();
       const easyEl = typeof d.getElementById === 'function' ? d.getElementById('yaac-easy-dock') : null;
@@ -2042,7 +2230,36 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       const touchBarEl = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-bar') : null;
       const touchBarRect = touchBarEl ? touchBarEl.getBoundingClientRect() : null;
 
-      if (!collapsed && isPortraitTouch) {
+      if (!isTouch && !collapsed && plan?.score && !wmState?.userResized && !ui.maximized) {
+        if (plan.score.orientation === 'landscape') {
+          dock.style.width = `${plan.score.width}px`;
+          dock.style.height = '';
+          syncOrientationClasses(plan.score.width, true);
+        } else {
+          dock.style.width = '';
+          dock.style.height = '';
+          syncOrientationClasses(plan.score.width, false);
+        }
+      } else if (!collapsed && wmState?.userResized && wmState.userW) {
+        dock.style.width = `${wmState.userW}px`;
+        if (wmState.userH) dock.style.height = `${wmState.userH}px`;
+        syncOrientationClasses(wmState.userW);
+      } else if (!collapsed && isLandscapeTouch) {
+        const landTouchW = Math.min(520, Math.max(320, vw - 16));
+        dock.style.width = `${landTouchW}px`;
+        dock.style.height = '';
+        syncOrientationClasses(landTouchW, true);
+      } else if (!collapsed && isPortraitTouch) {
+        dock.style.width = '';
+        dock.style.height = '';
+        syncOrientationClasses(0, false);
+      } else if (!collapsed) {
+        dock.style.width = '';
+        dock.style.height = '';
+        syncOrientationClasses(0, false);
+      }
+
+      if (!collapsed && isPortraitTouch && !wmState?.userResized) {
         const minTop = Math.round(winRect.bottom + 6);
         const maxBottom = touchBarRect ? Math.round(touchBarRect.top - 6) : vh - 8;
         const avail = Math.max(180, maxBottom - minTop);
@@ -2051,15 +2268,24 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
         const capH = caption.getBoundingClientRect().height || 10;
         const chromeH = Math.ceil(hdrH + rdtH + capH + 26);
         statsEl.style.maxHeight = `${Math.max(96, avail - chromeH)}px`;
-      } else if (!collapsed && isLandscapeTouch) {
+      } else if (!collapsed && isLandscapeTouch && !wmState?.userResized) {
         statsEl.style.maxHeight = `${Math.max(96, vh - 86)}px`;
       } else {
         statsEl.style.maxHeight = '';
       }
 
       const scoreRect = dock.getBoundingClientRect();
-      const scoreW = Math.round(scoreRect.width) || (collapsed ? 104 : 192);
-      const scoreH = Math.round(scoreRect.height) || (collapsed ? 74 : 410);
+      const scoreW = Math.round(scoreRect.width) || (collapsed ? 104 : 212);
+      const scoreH = Math.round(scoreRect.height) || (collapsed ? 74 : 420);
+
+      if (wmState?.userMoved) {
+        const clamped = clampWindowRect(wmState.left, wmState.top, scoreW, scoreH, vw, vh, 4);
+        wmState.left = clamped.left;
+        wmState.top = clamped.top;
+        dock.style.left = `${clamped.left}px`;
+        dock.style.top = `${clamped.top}px`;
+        return;
+      }
 
       let left;
       let top;
@@ -2105,9 +2331,13 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
           left = Math.round(vw - scoreW - 8);
           top = 8;
         }
+      } else if (plan?.score && !ui.maximized) {
+        left = plan.score.left;
+        top = plan.score.top;
+      } else if (ui.maximized) {
+        left = 8;
+        top = Math.round(Math.max(8, vh - scoreH - 8));
       } else {
-        // Desktop: dock cleanly on the left of #game-window (leaving EASY on the right),
-        // or stack above EASY when viewport left margin is tighter than panel width.
         if (winRect.left >= scoreW + 14) {
           left = Math.round(winRect.left - scoreW - 14);
           top = Math.round(Math.max(8, Math.min(vh - scoreH - 8, winRect.top)));
@@ -2123,11 +2353,84 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
         }
       }
 
-      dock.style.left = `${Math.max(4, Math.min(vw - scoreW - 4, left))}px`;
-      dock.style.top = `${Math.max(4, Math.min(vh - scoreH - 4, top))}px`;
+      const clamped = clampWindowRect(left, top, scoreW, scoreH, vw, vh, 4);
+      dock.style.left = `${clamped.left}px`;
+      dock.style.top = `${clamped.top}px`;
     } finally {
       positioning = false;
     }
+  };
+
+  let scoreDrag = null;
+  if (wm) {
+    wm.registerWindow('score', {
+      el: dock,
+      zEl: root,
+      isCollapsed,
+      onLayout: layoutScoreDock,
+    });
+    scoreDrag = wm.setupWindowInteractions({
+      id: 'score',
+      el: dock,
+      handleEl: header,
+      ignoreSelector: 'button, .yaac-score-toggle',
+      onDoubleClick() {
+        userCollapsedOverride = null;
+        dock.style.width = '';
+        dock.style.height = '';
+        syncCollapseUi();
+      },
+    });
+    const onScoreResize = ({ width, height, axis }) => {
+      if (isCollapsed()) return;
+      if (axis !== 'y') {
+        dock.style.width = `${width}px`;
+        syncOrientationClasses(width);
+      }
+      if (axis !== 'x') {
+        dock.style.height = `${height}px`;
+      } else if (dock.style.height) {
+        dock.style.height = '';
+      }
+      const st = wm.getWindowState('score');
+      if (st) {
+        const r = dock.getBoundingClientRect();
+        st.userW = Math.round(r.width) || width;
+        st.userH = axis === 'x' ? 0 : (Math.round(r.height) || height);
+      }
+    };
+    wm.attachResizeHandle({
+      id: 'score',
+      el: dock,
+      gripEl,
+      axis: 'both',
+      minWidth: 184,
+      minHeight: 164,
+      onResize: onScoreResize,
+    });
+    wm.attachResizeHandle({
+      id: 'score',
+      el: dock,
+      gripEl: edgeR,
+      axis: 'x',
+      minWidth: 184,
+      minHeight: 164,
+      onResize: onScoreResize,
+    });
+    wm.attachResizeHandle({
+      id: 'score',
+      el: dock,
+      gripEl: edgeB,
+      axis: 'y',
+      minWidth: 184,
+      minHeight: 164,
+      onResize: onScoreResize,
+    });
+  }
+
+  const positionDock = () => {
+    if (wm) wm.relayout();
+    else layoutScoreDock(null, {});
   };
 
   const onToggleClick = (e) => {
@@ -2139,7 +2442,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     if (typeof toggleBtn.blur === 'function') toggleBtn.blur();
   };
   const onHeaderClick = (e) => {
+    if (scoreDrag?.isJustDragged?.()) return;
     if (e && e.target === toggleBtn) return;
+    if (!isCollapsed()) return;
     onToggleClick(e);
   };
   const onWaveGo = (e) => {
@@ -2147,7 +2452,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     const targetWave = intRange(waveInput.value, 1, MAX_START_WAVE, 1);
     waveInput.value = String(targetWave);
     ctrl.startAtWave(targetWave);
-    setSaveStatus(`Wave ${targetWave}`);
+    setSaveStatus(`Started W${formatCount(targetWave)}`);
     if (typeof waveInput.blur === 'function') waveInput.blur();
     if (typeof waveGoBtn.blur === 'function') waveGoBtn.blur();
   };
@@ -2249,22 +2554,6 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     importFileInput.addEventListener('change', onImportFileChange);
   }
 
-  if (typeof w.addEventListener === 'function') {
-    w.addEventListener('resize', positionDock);
-    w.addEventListener('orientationchange', positionDock);
-  }
-
-  let observer = null;
-  if (typeof w.MutationObserver === 'function' && ui.windowEl) {
-    observer = new w.MutationObserver(() => positionDock());
-    observer.observe(ui.windowEl, { attributes: true, attributeFilter: ['style'] });
-    observer.observe(d.body, { attributes: true, attributeFilter: ['class'] });
-    const easyEl = typeof d.getElementById === 'function' ? d.getElementById('yaac-easy-dock') : null;
-    if (easyEl) {
-      observer.observe(easyEl, { attributes: true, attributeFilter: ['style', 'class'] });
-    }
-  }
-
   positionDock();
 
   return {
@@ -2272,6 +2561,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     root,
     dock,
     header,
+    grip: gripEl,
+    edgeR,
+    edgeB,
     readout,
     toggleBtn,
     statsEl,
@@ -2284,8 +2576,11 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       positionDock();
     },
     destroy() {
+      if (saveStatusTimer) {
+        clearTimeout(saveStatusTimer);
+        saveStatusTimer = null;
+      }
       ctrl.destroy();
-      if (observer) observer.disconnect();
       if (typeof toggleBtn.removeEventListener === 'function') {
         toggleBtn.removeEventListener('click', onToggleClick);
       }
@@ -2316,9 +2611,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       if (typeof importFileInput.removeEventListener === 'function') {
         importFileInput.removeEventListener('change', onImportFileChange);
       }
-      if (typeof w.removeEventListener === 'function') {
-        w.removeEventListener('resize', positionDock);
-        w.removeEventListener('orientationchange', positionDock);
+      if (wm) {
+        wm.unregisterWindow('score');
+        wm.release();
       }
       root.remove();
       styleEl.remove();

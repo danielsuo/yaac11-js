@@ -19,6 +19,7 @@ import {
   SAVE_PAYLOAD_FORMAT,
   SAVE_PAYLOAD_VERSION,
   formatUnboundedScore,
+  formatCount,
   pickScoreFontSize,
   formatRunTime,
   computePacePtsPerMin,
@@ -30,6 +31,14 @@ import {
   createUnboundedScoreController,
   initUnboundedScoreMod,
 } from '../mods/unbounded-score.js';
+import {
+  WM_MIN_Z,
+  WM_MAX_Z,
+  clampWindowRect,
+  rectsOverlap,
+  computeDesktopLayout,
+  acquireWindowManager,
+} from '../mods/window-manager.js';
 import { GameState, BonusKind, AlienKind, wrapDir } from '../src/constants.js';
 import { loadGraphicsAssets } from '../src/assets.js';
 import { YaacEngine } from '../src/engine.js';
@@ -1213,4 +1222,214 @@ test('SCORE+ full-state save/load slots & JSON export/import preserve exact enti
   mod.destroy();
   ctrl.destroy();
   ctrl2.destroy();
+});
+
+test('window-manager computeDesktopLayout guarantees zero overlap across wide, compact, half-screen (853x964), and short viewports', () => {
+  const viewports = [
+    { vw: 1440, vh: 900, expectMode: 'wide', expectOrient: 'portrait', expectScale: 1 },
+    { vw: 1024, vh: 768, expectMode: 'wide', expectOrient: 'portrait', expectScale: 1 },
+    { vw: 853, vh: 964, expectMode: 'stacked', expectOrient: 'landscape', expectScale: 1 },
+    { vw: 768, vh: 1024, expectMode: 'stacked', expectOrient: 'landscape', expectScale: 1 },
+    { vw: 800, vh: 600, expectMode: 'wide-scaled', expectOrient: 'portrait' },
+    { vw: 920, vh: 500, expectMode: 'wide-scaled', expectOrient: 'portrait' },
+  ];
+
+  for (const vp of viewports) {
+    const plan = computeDesktopLayout({ vw: vp.vw, vh: vp.vh });
+    assert.equal(plan.mode, vp.expectMode, `mode for ${vp.vw}x${vp.vh}`);
+    assert.equal(plan.scoreOrientation, vp.expectOrient, `orient for ${vp.vw}x${vp.vh}`);
+    if (vp.expectScale !== undefined) {
+      assert.equal(plan.game.scale, vp.expectScale, `scale for ${vp.vw}x${vp.vh}`);
+    }
+    assert.equal(rectsOverlap(plan.game, plan.score), false, `game vs score overlap at ${vp.vw}x${vp.vh}`);
+    assert.equal(rectsOverlap(plan.game, plan.easy), false, `game vs easy overlap at ${vp.vw}x${vp.vh}`);
+    assert.equal(rectsOverlap(plan.score, plan.easy), false, `score vs easy overlap at ${vp.vw}x${vp.vh}`);
+    for (const r of [plan.game, plan.score, plan.easy]) {
+      assert.ok(r.left >= 4 && r.top >= 4, `non-negative top-left in ${vp.vw}x${vp.vh}`);
+      assert.ok(r.left + r.width <= vp.vw - 4, `fits width in ${vp.vw}x${vp.vh}`);
+      assert.ok(r.top + r.height <= vp.vh - 4, `fits height in ${vp.vw}x${vp.vh}`);
+    }
+  }
+});
+
+test('window-manager supports pointer drag, viewport clamping, z-index < 90, corner resize, dblclick re-dock, and clean restore', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const dom = makeFakeScoreDom({ winWidth: 853, winHeight: 964 });
+
+  const titleBarEl = dom.doc.createElement('div');
+  titleBarEl.id = 'title-bar';
+  dom.ui.windowEl.appendChild(titleBarEl);
+  const origGetById = dom.doc.getElementById;
+  dom.doc.getElementById = (id) => {
+    if (id === 'title-bar') return titleBarEl;
+    return origGetById(id);
+  };
+
+  let origFitCalls = 0;
+  dom.ui.fitToViewport = () => { origFitCalls++; };
+  dom.ui.syncMenuStates = () => {};
+  dom.ui.openModal = () => {};
+
+  const easyMod = initEasyButtonMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win });
+  const scoreMod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  // At 853x964 desktop, SCORE+ auto-docks in landscape below #game-window!
+  assert.equal(scoreMod.dock.classList.contains('landscape'), true);
+  assert.ok(Number.parseInt(scoreMod.dock.style.width, 10) >= 480);
+
+  // Pointer drag SCORE+ header moves dock, clamps within viewport, raises z-index (< 90), and suppresses accidental click collapse.
+  scoreMod.header.dispatch('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 150, clientY: 640 });
+  scoreMod.header.dispatch('pointermove', { pointerId: 1, clientX: 9999, clientY: -500 });
+  scoreMod.header.dispatch('pointerup', { pointerId: 1, clientX: 9999, clientY: -500 });
+  const clampedLeft = Number.parseInt(scoreMod.dock.style.left, 10);
+  const clampedTop = Number.parseInt(scoreMod.dock.style.top, 10);
+  assert.ok(clampedLeft <= 853 - 40 && clampedLeft >= 4);
+  assert.equal(clampedTop, 4);
+  const scoreZ = Number.parseInt(scoreMod.root.style.zIndex, 10);
+  assert.ok(scoreZ >= WM_MIN_Z && scoreZ <= WM_MAX_Z && scoreZ < 100);
+  scoreMod.header.dispatch('click');
+  assert.equal(scoreMod.isCollapsed(), false, 'drag release must not toggle collapse');
+
+  // Corner resize narrower (< 300px) switches SCORE+ back to portrait; wider (>= 300px) restores landscape.
+  scoreMod.grip.dispatch('pointerdown', { pointerId: 2, pointerType: 'mouse', button: 0, clientX: 600, clientY: 800 });
+  scoreMod.grip.dispatch('pointermove', { pointerId: 2, clientX: 300, clientY: 920 });
+  scoreMod.grip.dispatch('pointerup', { pointerId: 2, clientX: 300, clientY: 920 });
+  assert.equal(scoreMod.dock.classList.contains('landscape'), false);
+
+  // Corner resize on MOD / EASY scales the circular button well proportionally.
+  easyMod.grip.dispatch('pointerdown', { pointerId: 3, pointerType: 'mouse', button: 0, clientX: 730, clientY: 750 });
+  easyMod.grip.dispatch('pointermove', { pointerId: 3, clientX: 770, clientY: 790 });
+  easyMod.grip.dispatch('pointerup', { pointerId: 3, clientX: 770, clientY: 790 });
+  assert.ok(Number.parseInt(easyMod.dock.style.width, 10) > 104);
+
+  // Double-click titlebar snaps SCORE+ back to auto-docked landscape.
+  scoreMod.header.dispatch('dblclick');
+  assert.equal(scoreMod.dock.classList.contains('landscape'), true);
+
+  scoreMod.destroy();
+  easyMod.destroy();
+  assert.equal(dom.ui.windowEl.style.position, '');
+  assert.ok(origFitCalls >= 1);
+});
+
+test('SCORE+ formats Wave 2000+ large counts with commas (zero truncation class) and clears transient start status on wave advance', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const dom = makeFakeScoreDom({ winWidth: 1440, winHeight: 900 });
+  const mod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  const saveGroup = mod.statsEl.children[5];
+  const saveMsg = saveGroup.children[0].children[1];
+  const waveInput = saveGroup.children[1].children[1];
+  const waveGoBtn = saveGroup.children[1].children[2];
+
+  waveInput.value = '2000';
+  waveGoBtn.dispatch('click');
+  assert.equal(engine.wave, 2000);
+  assert.equal(saveMsg.textContent, 'Started W2,000');
+
+  const rocksGroup = mod.statsEl.children[1];
+  const rocksHdrTotal = rocksGroup.children[0].children[1];
+  const rock64Val = rocksGroup.children[1].children[0].children[1];
+  const w2k = computeWaveStartBaseline(2000);
+  assert.equal(rocksHdrTotal.textContent, formatCount(w2k.rocks.total));
+  assert.equal(rocksHdrTotal.textContent, '8,794,985');
+  assert.equal(rock64Val.textContent, formatCount(w2k.rocks[64]));
+  assert.equal(rock64Val.textContent, '754,000');
+
+  // Clear wave 2000 -> wave 2001 clears transient "Started W2,000" message and formats 2,001 / 2,000 cleanly!
+  engine.rocks.length = 0;
+  engine.aliens.length = 0;
+  engine.stepTick();
+  assert.equal(engine.wave, 2001);
+  assert.equal(saveMsg.textContent, '');
+  const runGroup = mod.statsEl.children[0];
+  const waveClrVal = runGroup.children[3].children[1];
+  assert.equal(waveClrVal.textContent, '2,001 / 2,000');
+
+  mod.destroy();
+});
+
+test('window-manager regression: expanded header click vs dblclick re-dock, short-viewport clamping, edgeR/EASY post-resize clamp, and maximized titlebar dblclick restore', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+
+  // 1) Short viewport height clamping in computeDesktopLayout (e.g. 920x500 with tall 540px SCORE+)
+  const shortPlan = computeDesktopLayout({ vw: 920, vh: 500, scorePortraitH: 540 });
+  assert.ok(shortPlan.score.height <= 484, `clamped score height ${shortPlan.score.height} <= 484`);
+  assert.ok(shortPlan.score.top + shortPlan.score.height <= 496);
+
+  const dom = makeFakeScoreDom({ winWidth: 853, winHeight: 964 });
+  const titleBarEl = dom.doc.createElement('div');
+  titleBarEl.id = 'title-bar';
+  dom.ui.windowEl.appendChild(titleBarEl);
+  const origGetById = dom.doc.getElementById;
+  dom.doc.getElementById = (id) => (id === 'title-bar' ? titleBarEl : origGetById(id));
+  dom.ui.syncMenuStates = () => {};
+  dom.ui.openModal = () => {};
+
+  let toggleMaxCalls = 0;
+  dom.ui.playfieldW = 800;
+  dom.ui.playfieldH = 600;
+  dom.ui.maximized = true;
+  dom.ui.toggleMaximize = () => {
+    toggleMaxCalls++;
+    dom.ui.maximized = false;
+    dom.ui.playfieldW = 500;
+    dom.ui.playfieldH = 400;
+  };
+
+  const easyMod = initEasyButtonMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win });
+  const scoreMod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  // 2) Expanded SCORE+ header single click focuses without collapsing; toggle button collapses; collapsed header click expands.
+  assert.equal(scoreMod.isCollapsed(), false);
+  scoreMod.header.dispatch('click');
+  assert.equal(scoreMod.isCollapsed(), false, 'plain click on expanded titlebar must not collapse');
+  scoreMod.toggleBtn.dispatch('click');
+  assert.equal(scoreMod.isCollapsed(), true);
+  scoreMod.header.dispatch('click');
+  assert.equal(scoreMod.isCollapsed(), false, 'click on collapsed titlebar expands');
+
+  // 3) edgeR horizontal resize from bottom landscape (top=640) -> tall portrait (540px) re-clamps dock top <= vh - 4.
+  scoreMod.dock.style.top = '640px';
+  scoreMod.dock.getBoundingClientRect = () => {
+    const wPx = Number.parseInt(scoreMod.dock.style.width, 10) || 508;
+    const hPx = wPx < 300 ? 540 : 240;
+    const left = Number.parseInt(scoreMod.dock.style.left, 10) || 115;
+    const top = Number.parseInt(scoreMod.dock.style.top, 10) || 640;
+    return { left, top, right: left + wPx, bottom: top + hPx, width: wPx, height: hPx };
+  };
+  scoreMod.edgeR.dispatch('pointerdown', { pointerId: 10, pointerType: 'mouse', button: 0, clientX: 620, clientY: 700 });
+  scoreMod.edgeR.dispatch('pointermove', { pointerId: 10, clientX: 330, clientY: 700 });
+  scoreMod.edgeR.dispatch('pointerup', { pointerId: 10, clientX: 330, clientY: 700 });
+  assert.equal(scoreMod.dock.classList.contains('landscape'), false);
+  const clampedScoreTop = Number.parseInt(scoreMod.dock.style.top, 10);
+  assert.ok(clampedScoreTop + 540 <= 960, `post-resize SCORE+ bottom (${clampedScoreTop + 540}) must fit <= 960`);
+
+  // MOD/EASY corner resize near bottom edge also re-clamps dock top inside viewport.
+  easyMod.dock.style.top = '830px';
+  easyMod.dock.getBoundingClientRect = () => {
+    const wPx = Number.parseInt(easyMod.dock.style.width, 10) || 104;
+    const hPx = Math.round(wPx * 1.25);
+    const left = Number.parseInt(easyMod.dock.style.left, 10) || 635;
+    const top = Number.parseInt(easyMod.dock.style.top, 10) || 830;
+    return { left, top, right: left + wPx, bottom: top + hPx, width: wPx, height: hPx };
+  };
+  easyMod.grip.dispatch('pointerdown', { pointerId: 11, pointerType: 'mouse', button: 0, clientX: 735, clientY: 955 });
+  easyMod.grip.dispatch('pointermove', { pointerId: 11, clientX: 795, clientY: 960 });
+  easyMod.grip.dispatch('pointerup', { pointerId: 11, clientX: 795, clientY: 960 });
+  const easyRectAfter = easyMod.dock.getBoundingClientRect();
+  assert.ok(easyRectAfter.top + easyRectAfter.height <= 960, `post-resize EASY bottom (${easyRectAfter.top + easyRectAfter.height}) <= 960`);
+
+  // 4) Double-clicking maximized #game-window #title-bar calls ui.toggleMaximize() and restores playfieldW/H.
+  titleBarEl.dispatch('dblclick');
+  assert.equal(toggleMaxCalls, 1);
+  assert.equal(dom.ui.maximized, false);
+  assert.equal(dom.ui.playfieldW, 500);
+  assert.equal(dom.ui.playfieldH, 400);
+
+  scoreMod.destroy();
+  easyMod.destroy();
 });
