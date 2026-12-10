@@ -15,11 +15,17 @@ import {
 import {
   STOCK_MAX_SCORE,
   BEST_SCORE_STORAGE_KEY,
+  SAVE_SLOTS_STORAGE_KEY,
+  SAVE_PAYLOAD_FORMAT,
+  SAVE_PAYLOAD_VERSION,
   formatUnboundedScore,
   pickScoreFontSize,
   formatRunTime,
   computePacePtsPerMin,
   computeMarksmanship,
+  computeWaveStartBaseline,
+  parseFullSavePayload,
+  restoreFullSaveState,
   getWaveModifiers,
   createUnboundedScoreController,
   initUnboundedScoreMod,
@@ -668,10 +674,12 @@ function makeFakeScoreDom({
       removeEventListener(type, fn) {
         listeners.get(type)?.delete(fn);
       },
-      dispatch(type) {
+      dispatch(type, extra = {}) {
+        const evt = { type, target: node, preventDefault() {}, stopPropagation() {}, ...extra };
         for (const fn of listeners.get(type) || []) {
-          fn({ type, target: node, preventDefault() {}, stopPropagation() {} });
+          fn(evt);
         }
+        return evt;
       },
       blur() { blurred++; },
       get blurCount() { return blurred; },
@@ -957,4 +965,252 @@ test('SCORE+ DOM dashboard toggles collapse via button or header, anchors portra
   fadeEngine.loadSavedGame(rawSave, 'slot1');
   assert.equal(fadeCtrl.getScore(), 0n);
   fadeCtrl.destroy();
+});
+
+test('SCORE+ Start at Wave N matches wave rock-split math & initializes exact wave state across instant and fade transitions', async () => {
+  const assets = await getAssets();
+
+  // Verify closed-form computeWaveStartBaseline against iterative wave-by-wave simulation for waves 1..15.
+  let simScore = 0n;
+  const simRocks = { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 };
+  for (let w = 1; w <= 15; w++) {
+    const base = computeWaveStartBaseline(w);
+    assert.equal(base.wave, w);
+    assert.equal(base.wavesCleared, w - 1);
+    assert.equal(base.score, simScore);
+    assert.deepEqual(base.rocks, simRocks);
+
+    const count = Math.trunc(w / 2) + 3;
+    if (w % 4 === 0) {
+      const baby = count * 5;
+      simRocks[24] += baby;
+      simRocks.total += baby;
+      simScore += BigInt(baby * 250);
+    } else {
+      simRocks[64] += count;
+      simRocks[48] += count;
+      simRocks[32] += 2 * count;
+      simRocks[24] += 6 * count;
+      simRocks.total += 10 * count;
+      simScore += BigInt(1900 * count);
+    }
+  }
+
+  // O(1) BigInt baseline remains exact at high waves (e.g., wave 5000).
+  const wave5k = computeWaveStartBaseline(5000);
+  assert.equal(wave5k.score > 10000000000n, true);
+  assert.equal(wave5k.wavesCleared, 4999);
+
+  // Instant-transition wave start (Wave 12 = BABY ROCKS + FAST ROCKS) must NOT inflate Best Score or Pace!
+  const backing = new Map([[BEST_SCORE_STORAGE_KEY, '2500']]);
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+  };
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  let hudSyncs = 0;
+  const ui = { syncHud() { hudSyncs++; } };
+  const ctrl = createUnboundedScoreController({ engine, ui, storage });
+  ctrl.startAtWave(12);
+  assert.equal(engine.wave, 12);
+  assert.equal(engine.fastRocks, true);
+  assert.equal(engine.babyRocks, true);
+  assert.equal(engine.rocks.length, (Math.trunc(12 / 2) + 3) * 5); // 45 baby rocks
+  const w12Base = computeWaveStartBaseline(12);
+  assert.equal(ctrl.getScore(), w12Base.score);
+  assert.equal(engine.score, Number(w12Base.score));
+  assert.equal(ctrl.getStats().wavesCleared, 11);
+  assert.equal(ctrl.getStats().peakRocks, 45);
+  assert.equal(ctrl.getStats().startBaselineScore, w12Base.score);
+  assert.equal(ctrl.getBestScore(), 2500n, 'unearned wave-start baseline must not overwrite Best Score');
+  assert.equal(backing.get(BEST_SCORE_STORAGE_KEY), '2500');
+  assert.equal(ctrl.getStats().pacePtsPerMin, 0n, 'unearned baseline must not spike Pace at t=0');
+
+  // Earning 3000 real points in Wave 12 advances Pace & updates Best Score from earned delta (3000 > 2500).
+  engine.stepTick();
+  engine.addScore(3000);
+  assert.equal(ctrl.getStats().pacePtsPerMin > 0n, true);
+  assert.equal(ctrl.getBestScore(), 3000n);
+  assert.ok(hudSyncs >= 1);
+
+  // Direct native engine.startNewGame() clears any pendingStartWave on fade-out.
+  const fadeEngine = new YaacEngine(assets, { instantTransitions: false });
+  const fadeCtrl = createUnboundedScoreController({ engine: fadeEngine, storage: null });
+  fadeEngine.fadeLevel = 16;
+  fadeCtrl.startAtWave(5);
+  assert.equal(fadeEngine.state, GameState.START_NEW_FADE_OUT);
+  fadeEngine.startNewGame(); // direct native reset cancels pending Wave 5!
+  for (let i = 0; i < 32 && fadeEngine.state !== GameState.PLAYING; i++) {
+    fadeEngine.stepTick();
+  }
+  assert.equal(fadeEngine.wave, 1);
+
+  // Non-instant transition wave start (Wave 5 = JUST MINERS) resolves cleanly after fade-out.
+  fadeEngine.fadeLevel = 16;
+  fadeCtrl.startAtWave(5);
+  assert.equal(fadeEngine.state, GameState.START_NEW_FADE_OUT);
+  for (let i = 0; i < 32 && fadeEngine.state !== GameState.PLAYING; i++) {
+    fadeEngine.stepTick();
+  }
+  assert.equal(fadeEngine.state, GameState.PLAYING);
+  assert.equal(fadeEngine.wave, 5);
+  assert.equal(fadeEngine.justMiners, true);
+  assert.equal(fadeEngine.rocks.length, Math.trunc(5 / 2) + 3);
+  assert.equal(fadeCtrl.getScore(), computeWaveStartBaseline(5).score);
+  assert.equal(fadeCtrl.getBestScore(), 0n);
+
+  ctrl.destroy();
+  fadeCtrl.destroy();
+});
+
+test('SCORE+ full-state save/load slots & JSON export/import preserve exact entities, >9.99M BigInt score, and telemetry', async () => {
+  const assets = await getAssets();
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+  };
+
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const ctrl = createUnboundedScoreController({ engine, storage });
+
+  // Saving on TITLE is cleanly refused.
+  assert.equal(ctrl.saveSlot(0).ok, false);
+  assert.equal(ctrl.loadSlot(0).ok, false);
+
+  engine.startNewGame();
+  engine.wave = 11;
+  engine.bonusORama = true;
+  engine.ships = 4;
+  engine.mainGuns = 3;
+  engine.sideGuns = true;
+  engine.tailGun = true;
+  engine.destructoShield = true;
+  engine.repulsorShield = true;
+  engine.turboOn = true;
+  engine.turboEndTick = engine.tick + 120;
+  engine.ship.x = 123.5;
+  engine.ship.y = 234.25;
+  engine.ship.vx = 2.75;
+  engine.ship.vy = -1.5;
+  engine.ship.dir = 9;
+  engine.ship.hp = 85;
+  engine.rocks = [
+    { kind: 'rock', size: 48, x: 410, y: 110, ix: 410, iy: 110, vx: -1.25, vy: 0.75, width: 48, height: 48, radius: 21, mass: 21, hasFriction: false, frame: 7, spin: -1, dead: false },
+  ];
+  engine.aliens = [
+    { kind: 'alien', alienKind: 2, x: 520, y: 310, ix: 520, iy: 310, vx: 1.5, vy: -0.5, width: 32, height: 32, radius: 14, mass: 14, hasFriction: false, frame: 3, hp: 3, fireCooldown: 11, dead: false },
+  ];
+  engine.bullets = [
+    { kind: 'player_bullet', spriteIdx: 1, x: 200, y: 210, ix: 200, iy: 210, vx: 8, vy: -2, width: 8, height: 8, radius: 3, mass: 3, hasFriction: false, life: 19, dead: false },
+  ];
+  engine.bonuses = [
+    { kind: 'bonus', bonusKind: 1, frame: 3, x: 300, y: 180, ix: 300, iy: 180, vx: 0.5, vy: 0.5, width: 16, height: 16, radius: 8, mass: 8, hasFriction: false, life: 99, dead: false },
+  ];
+  engine.addScore(15000420); // > 9,999,999 stock cap!
+  engine.stepTick();
+  const savedShipX = engine.ship.x;
+  const savedShipY = engine.ship.y;
+  const savedRockX = engine.rocks[0].x;
+  const savedAlienCount = engine.aliens.length;
+  const savedBulletCount = engine.bullets.length;
+  const savedBonusCount = engine.bonuses.length;
+
+  const savedRes = ctrl.saveSlot(1); // Slot 2
+  assert.equal(savedRes.ok, true);
+  assert.equal(backing.has(SAVE_SLOTS_STORAGE_KEY), true);
+
+  // Mutating live engine after save must not corrupt saved slot 2.
+  engine.ship.x = 500;
+  engine.rocks.length = 0;
+  engine.startNewGame();
+  assert.equal(ctrl.getScore(), 0n);
+
+  // Export JSON from Slot 2 and import into fresh engine + controller on Slot 1.
+  const exportedJson = ctrl.exportSaveJson(1);
+  assert.ok(exportedJson && exportedJson.includes('15000420'));
+
+  const engine2 = new YaacEngine(assets, { instantTransitions: true });
+  const ctrl2 = createUnboundedScoreController({ engine: engine2, storage });
+  assert.equal(ctrl2.getSaveSlots()[1]?.telemetry.score, '15000420');
+
+  // Corrupt or wrong-format JSON import must be rejected without touching state or slots.
+  assert.equal(ctrl2.importSaveJson('{bad json', 0).ok, false);
+  assert.equal(ctrl2.importSaveJson(JSON.stringify({ format: 'wrong', version: SAVE_PAYLOAD_VERSION, engineState: {}, telemetry: {} }), 0).ok, false);
+  assert.equal(ctrl2.importSaveJson(JSON.stringify({ version: SAVE_PAYLOAD_VERSION, engineState: {}, telemetry: {} }), 0).ok, false);
+  assert.equal(ctrl2.getSaveSlots()[0], null);
+
+  // Sanitization guards: negative star coords normalize to >= 0, and missing ship (!shipDead) synthesizes default ship.
+  const crafted = parseFullSavePayload({
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    engineState: {
+      wave: 2,
+      ship: null,
+      shipDead: false,
+      stars: [{ x: -12, y: -5, z: 0.5, color: 24 }],
+    },
+    telemetry: { score: '0' },
+  });
+  assert.ok(crafted);
+  assert.equal(crafted.engineState.stars[0].x >= 0, true);
+  assert.equal(crafted.engineState.stars[0].y >= 0, true);
+  const craftedEng = new YaacEngine(assets, { instantTransitions: true });
+  craftedEng.startNewGame();
+  restoreFullSaveState(craftedEng, crafted);
+  assert.ok(craftedEng.ship && craftedEng.ship.alive, 'missing ship while alive must synthesize default ship');
+
+  // Valid JSON import restores full >9.99M score, entities, weapons, and telemetry.
+  const imp = ctrl2.importSaveJson(exportedJson, 0);
+  assert.equal(imp.ok, true);
+  assert.equal(ctrl2.getScore(), 15000420n);
+  assert.equal(engine2.score, 9999999);
+  assert.equal(engine2.wave, 11);
+  assert.equal(engine2.bonusORama, true);
+  assert.equal(engine2.ships, 4);
+  assert.equal(engine2.sideGuns, true);
+  assert.equal(engine2.tailGun, true);
+  assert.equal(engine2.destructoShield, true);
+  assert.equal(engine2.repulsorShield, true);
+  assert.equal(engine2.turboOn, true);
+  assert.equal(engine2.ship.x, savedShipX);
+  assert.equal(engine2.ship.y, savedShipY);
+  assert.equal(engine2.ship.dir, 9);
+  assert.equal(engine2.rocks.length, 1);
+  assert.equal(engine2.rocks[0].size, 48);
+  assert.equal(engine2.rocks[0].x, savedRockX);
+  assert.equal(engine2.aliens.length, savedAlienCount);
+  assert.equal(engine2.aliens[0].alienKind, 2);
+  assert.equal(engine2.aliens[0].hp, 3);
+  assert.equal(engine2.bullets.length, savedBulletCount);
+  assert.equal(engine2.bonuses.length, savedBonusCount);
+  assert.equal(ctrl2.getStats().playTicks >= 1, true);
+
+  // Verify DOM Wave Select & Save/Load buttons work inside SCORE+ expanded panel.
+  const dom = makeFakeScoreDom({ winWidth: 1280, winHeight: 800 });
+  const mod = initUnboundedScoreMod({ engine: engine2, ui: dom.ui, doc: dom.doc, win: dom.win, storage });
+  const saveGroup = mod.statsEl.children[5];
+  const waveInput = saveGroup.children[1].children[1];
+  const waveGoBtn = saveGroup.children[1].children[2];
+  const slot1Meta = saveGroup.children[2].children[0].children[1];
+  assert.match(slot1Meta.textContent, /^W11·15\.0M$/);
+
+  let keyStopped = false;
+  waveInput.value = '8';
+  // Typing Enter in waveInput stops keydown propagation and launches wave 8 cleanly.
+  waveInput.dispatch('keydown', { key: 'Enter', stopPropagation() { keyStopped = true; } });
+  assert.equal(keyStopped, true);
+  assert.equal(engine2.wave, 8);
+  assert.equal(engine2.babyRocks, true);
+  assert.equal(mod.controller.getScore(), computeWaveStartBaseline(8).score);
+
+  // Clicking Start button with Wave 11 launches BONUS-O-RAMA cleanly.
+  waveInput.value = '11';
+  waveGoBtn.dispatch('click');
+  assert.equal(engine2.wave, 11);
+  assert.equal(engine2.bonusORama, true);
+
+  mod.destroy();
+  ctrl.destroy();
+  ctrl2.destroy();
 });

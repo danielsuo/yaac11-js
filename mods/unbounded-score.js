@@ -11,10 +11,27 @@
  *   ergonomically docked across Desktop, Mobile Portrait, and Mobile Landscape.
  */
 
-import { AlienKind, BonusKind, DEFAULTS, GameState, TICK_MS } from '../src/constants.js';
+import {
+  AlienKind,
+  BonusKind,
+  DEFAULTS,
+  DIR_COUNT,
+  GameState,
+  ROCK_TIERS,
+  ROCKSET_COUNT,
+  TICK_MS,
+  VIRTUAL_HEIGHT,
+  VIRTUAL_WIDTH,
+  wrapDir,
+} from '../src/constants.js';
 
 export const STOCK_MAX_SCORE = BigInt(DEFAULTS.maxScore);
 export const BEST_SCORE_STORAGE_KEY = 'yaac11.scorePlus.bestScore';
+export const SAVE_SLOTS_STORAGE_KEY = 'yaac11.scorePlus.saveSlots.v1';
+export const SAVE_SLOT_COUNT = 3;
+export const SAVE_PAYLOAD_VERSION = 1;
+export const SAVE_PAYLOAD_FORMAT = 'yaac11.scorePlus.save';
+export const MAX_START_WAVE = 9999;
 
 export function toNonNegativeBigInt(value) {
   if (typeof value === 'bigint') return value > 0n ? value : 0n;
@@ -74,6 +91,509 @@ export function getWaveModifiers(engine) {
   return mods;
 }
 
+export function formatCompactScore(value) {
+  const safe = toNonNegativeBigInt(value);
+  if (safe < 1000n) return safe.toString();
+  if (safe < 1000000n) return `${(Number(safe) / 1000).toFixed(safe < 10000n ? 1 : 0)}k`;
+  if (safe < 1000000000n) return `${(Number(safe / 1000n) / 1000).toFixed(1)}M`;
+  if (safe < 1000000000000n) return `${(Number(safe / 1000000n) / 1000).toFixed(1)}B`;
+  return `${(Number(safe / 1000000000n) / 1000).toFixed(1)}T`;
+}
+
+// Deterministic O(1) BigInt baseline across waves 1..(targetWave - 1) matching src/engine.js:
+// - Normal waves (w % 4 !== 0): floor(w/2)+3 size-64 rocks -> each splits into [1x64, 1x48, 2x32, 6x24] = 1,900 pts.
+// - Baby waves (w % 4 === 0): (floor(w/2)+3)*5 size-24 rocks -> 250 pts each.
+export function computeWaveStartBaseline(targetWave) {
+  const waveN = Math.max(1, Math.trunc(Number(targetWave) || 1));
+  const M = BigInt(waveN - 1);
+  if (M <= 0n) {
+    return {
+      wave: 1,
+      wavesCleared: 0,
+      score: 0n,
+      rocks: { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 },
+    };
+  }
+  const m = M / 2n;
+  const r = M % 2n;
+  const totalAll = m * (m + r) + 3n * M;
+  const q = M / 4n;
+  const babyBase = q * (q + 4n);
+  const normalRoots = totalAll - babyBase;
+  const babyRoots = 5n * babyBase;
+
+  const r64 = normalRoots;
+  const r48 = normalRoots;
+  const r32 = 2n * normalRoots;
+  const r24 = 6n * normalRoots + babyRoots;
+  const rTotal = 10n * normalRoots + babyRoots;
+  const score = 1900n * normalRoots + 250n * babyRoots;
+
+  const safeCount = (n) => (n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n);
+  return {
+    wave: waveN,
+    wavesCleared: waveN - 1,
+    score,
+    rocks: {
+      total: safeCount(rTotal),
+      64: safeCount(r64),
+      48: safeCount(r48),
+      32: safeCount(r32),
+      24: safeCount(r24),
+    },
+  };
+}
+
+function finiteNum(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function intRange(val, min, max, fallback) {
+  const n = Math.trunc(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function cloneShip(ship) {
+  if (!ship || typeof ship !== 'object') return null;
+  const x = finiteNum(ship.x, DEFAULTS.shipSpawnX - DEFAULTS.shipSize * 0.5);
+  const y = finiteNum(ship.y, DEFAULTS.shipSpawnY + DEFAULTS.shipSize * 0.5);
+  return {
+    kind: 'ship',
+    x,
+    y,
+    ix: Math.round(x),
+    iy: Math.round(y),
+    vx: finiteNum(ship.vx, 0),
+    vy: finiteNum(ship.vy, 0),
+    width: DEFAULTS.shipSize,
+    height: DEFAULTS.shipSize,
+    radius: DEFAULTS.shipRadius,
+    mass: DEFAULTS.shipRadius,
+    hasFriction: true,
+    dir: wrapDir(intRange(ship.dir, 1, DIR_COUNT, 1)),
+    hp: finiteNum(ship.hp, 100),
+    shieldOn: Boolean(ship.shieldOn),
+    alive: ship.alive !== false,
+  };
+}
+
+function cloneRocks(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue;
+    const size = intRange(r.size, 24, 64, 64);
+    const tier = ROCK_TIERS[size];
+    if (!tier) continue;
+    const x = finiteNum(r.x, 0);
+    const y = finiteNum(r.y, 0);
+    out.push({
+      kind: 'rock',
+      size,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: finiteNum(r.vx, 0),
+      vy: finiteNum(r.vy, 0),
+      width: size,
+      height: size,
+      radius: tier.radius,
+      mass: tier.mass,
+      hasFriction: false,
+      frame: wrapDir(intRange(r.frame, 1, DIR_COUNT, 1)),
+      spin: r.spin === -1 ? -1 : 1,
+      dead: Boolean(r.dead),
+    });
+  }
+  return out;
+}
+
+function cloneAliens(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    const alienKind = a.alienKind === AlienKind.HEFTY || a.alienKind === AlienKind.MINER
+      ? a.alienKind
+      : AlienKind.WIMPY;
+    const x = finiteNum(a.x, 0);
+    const y = finiteNum(a.y, 0);
+    out.push({
+      kind: 'alien',
+      alienKind,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: finiteNum(a.vx, 0),
+      vy: finiteNum(a.vy, 0),
+      width: DEFAULTS.alienSize,
+      height: DEFAULTS.alienSize,
+      radius: DEFAULTS.alienRadius,
+      mass: DEFAULTS.alienRadius,
+      hasFriction: true,
+      dir: wrapDir(intRange(a.dir, 1, DIR_COUNT, 1)),
+      hp: finiteNum(a.hp, DEFAULTS.alienHp),
+      thrustTicks: intRange(a.thrustTicks, 0, 1000, 0),
+      dead: Boolean(a.dead),
+    });
+  }
+  return out;
+}
+
+function cloneBullets(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const b of list) {
+    if (!b || typeof b !== 'object') continue;
+    const kind = b.kind === 'mine' || b.kind === 'enemy_bullet' ? b.kind : 'player_bullet';
+    const spriteIdx = kind === 'mine' ? 4 : (kind === 'enemy_bullet' ? 2 : 1);
+    const x = finiteNum(b.x, 0);
+    const y = finiteNum(b.y, 0);
+    out.push({
+      kind,
+      spriteIdx,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: finiteNum(b.vx, 0),
+      vy: finiteNum(b.vy, 0),
+      width: DEFAULTS.bulletSize,
+      height: DEFAULTS.bulletSize,
+      radius: DEFAULTS.bulletRadius,
+      hasFriction: false,
+      life: intRange(b.life, 0, 1000, 10),
+      dead: Boolean(b.dead),
+    });
+  }
+  return out;
+}
+
+function cloneBonuses(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const b of list) {
+    if (!b || typeof b !== 'object') continue;
+    const bonusKind = intRange(b.bonusKind, 0, 2, BonusKind.ENGINE);
+    const x = finiteNum(b.x, 0);
+    const y = finiteNum(b.y, 0);
+    out.push({
+      kind: 'bonus',
+      bonusKind,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: finiteNum(b.vx, 0),
+      vy: finiteNum(b.vy, 0),
+      width: DEFAULTS.bonusSize,
+      height: DEFAULTS.bonusSize,
+      radius: DEFAULTS.bonusRadius,
+      hasFriction: false,
+      anim: intRange(b.anim, 0, 3, 0),
+      life: intRange(b.life, 0, 1000, 20),
+      dead: Boolean(b.dead),
+    });
+  }
+  return out;
+}
+
+function cloneParticles(list, defaultKind, defaultSize, maxFrame) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object') continue;
+    const x = finiteNum(p.x, 0);
+    const y = finiteNum(p.y, 0);
+    out.push({
+      kind: defaultKind,
+      x,
+      y,
+      ix: Math.round(x),
+      iy: Math.round(y),
+      vx: finiteNum(p.vx, 0),
+      vy: finiteNum(p.vy, 0),
+      width: defaultSize,
+      height: defaultSize,
+      hasFriction: false,
+      frame: intRange(p.frame, 1, maxFrame, 1),
+      life: intRange(p.life, 0, 256, 1),
+      dead: Boolean(p.dead),
+    });
+  }
+  return out;
+}
+
+function cloneStars(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const st of list) {
+    if (!st || typeof st !== 'object') continue;
+    const rawX = finiteNum(st.x, 0);
+    const rawY = finiteNum(st.y, 0);
+    out.push({
+      x: ((rawX % VIRTUAL_WIDTH) + VIRTUAL_WIDTH) % VIRTUAL_WIDTH,
+      y: ((rawY % VIRTUAL_HEIGHT) + VIRTUAL_HEIGHT) % VIRTUAL_HEIGHT,
+      z: Math.max(0, Math.min(1, finiteNum(st.z, 0.5))),
+      color: intRange(st.color, 0, 255, 24),
+    });
+  }
+  return out;
+}
+
+export function parseFullSavePayload(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (obj.format !== SAVE_PAYLOAD_FORMAT || obj.version !== SAVE_PAYLOAD_VERSION) return null;
+  const eng = obj.engineState;
+  const tel = obj.telemetry;
+  if (!eng || typeof eng !== 'object' || !tel || typeof tel !== 'object') return null;
+
+  const wave = intRange(eng.wave, 1, 999999999, 1);
+  const score = toNonNegativeBigInt(tel.score ?? obj.baseSave?.score);
+  const cappedScore = score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(score);
+  const base = obj.baseSave && typeof obj.baseSave === 'object' ? obj.baseSave : {};
+
+  const engineState = {
+    wave,
+    ships: intRange(eng.ships, 0, 99, DEFAULTS.ships),
+    engMax: intRange(eng.engMax, 1, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    wpnMax: intRange(eng.wpnMax, 1, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    shlMax: intRange(eng.shlMax, 1, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    engCur: intRange(eng.engCur, 0, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    wpnCur: intRange(eng.wpnCur, 0, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    shlCur: intRange(eng.shlCur, 0, DEFAULTS.energyCap, DEFAULTS.energyMax),
+    engRate: intRange(eng.engRate, 1, 9, DEFAULTS.energyRate),
+    wpnRate: intRange(eng.wpnRate, 1, 9, DEFAULTS.energyRate),
+    shlRate: intRange(eng.shlRate, 1, 9, DEFAULTS.energyRate),
+    bultDist: intRange(eng.bultDist, 5, 50, DEFAULTS.bultDist),
+    bultSpeed: intRange(eng.bultSpeed, 4, 12, DEFAULTS.bultSpeed),
+    friction: Math.max(0, Math.min(0.5, finiteNum(eng.friction, DEFAULTS.friction))),
+    autoBrake: Boolean(eng.autoBrake),
+    mainGuns: intRange(eng.mainGuns, 1, 3, DEFAULTS.mainGuns),
+    sideGuns: Boolean(eng.sideGuns),
+    tailGun: Boolean(eng.tailGun),
+    recoilOn: eng.recoilOn !== false,
+    destructoShield: Boolean(eng.destructoShield),
+    repulsorShield: Boolean(eng.repulsorShield),
+    turboRemaining: intRange(eng.turboRemaining, 0, DEFAULTS.turboDuration, 0),
+    respawnRemaining: intRange(eng.respawnRemaining, 0, DEFAULTS.respawnBlinkTicks, 0),
+    fastRocks: Boolean(eng.fastRocks),
+    babyRocks: Boolean(eng.babyRocks),
+    justMiners: Boolean(eng.justMiners),
+    bonusORama: Boolean(eng.bonusORama),
+    rockSetIndex: intRange(eng.rockSetIndex, 0, ROCKSET_COUNT - 1, 0),
+    shotsFired: intRange(eng.shotsFired, 0, 1e9, 0),
+    shotsHit: intRange(eng.shotsHit, 0, 1e9, 0),
+    lastMarksmanship: intRange(eng.lastMarksmanship, 0, 100, 0),
+    alienPhaseActive: Boolean(eng.alienPhaseActive),
+    alienPhaseTicks: intRange(eng.alienPhaseTicks, 0, 1e9, 0),
+    shipDead: Boolean(eng.shipDead),
+    gameOverPending: Boolean(eng.gameOverPending),
+    statusMessage: typeof eng.statusMessage === 'string' ? eng.statusMessage.slice(0, 180) : '',
+    ship: cloneShip(eng.ship),
+    rocks: cloneRocks(eng.rocks),
+    aliens: cloneAliens(eng.aliens),
+    bullets: cloneBullets(eng.bullets),
+    bonuses: cloneBonuses(eng.bonuses),
+    fireballs: cloneParticles(eng.fireballs, 'fireball', DEFAULTS.fireballSize, DEFAULTS.fireballFrames),
+    shrapnel: cloneParticles(eng.shrapnel, 'shrapnel', DEFAULTS.particleSize, DEFAULTS.particleFrames),
+    thrustParticles: cloneParticles(eng.thrustParticles, 'thrust', DEFAULTS.particleSize, DEFAULTS.particleFrames),
+    stars: cloneStars(eng.stars),
+  };
+
+  engineState.engCur = Math.min(engineState.engMax, engineState.engCur);
+  engineState.wpnCur = Math.min(engineState.wpnMax, engineState.wpnCur);
+  engineState.shlCur = Math.min(engineState.shlMax, engineState.shlCur);
+
+  const telemetry = {
+    score: score.toString(),
+    playTicks: intRange(tel.playTicks, 0, 1e9, 0),
+    wavesCleared: intRange(tel.wavesCleared, 0, 1e9, 0),
+    peakRocks: intRange(tel.peakRocks, 0, 1e9, engineState.rocks.length),
+    shipsLost: intRange(tel.shipsLost, 0, 1e9, 0),
+    hyperspaceJumps: intRange(tel.hyperspaceJumps, 0, 1e9, 0),
+    startWaveOffset: intRange(tel.startWaveOffset, 1, MAX_START_WAVE, 1),
+    startBaselineScore: toNonNegativeBigInt(tel.startBaselineScore).toString(),
+    rocks: {
+      total: intRange(tel.rocks?.total, 0, 1e12, 0),
+      64: intRange(tel.rocks?.[64], 0, 1e12, 0),
+      48: intRange(tel.rocks?.[48], 0, 1e12, 0),
+      32: intRange(tel.rocks?.[32], 0, 1e12, 0),
+      24: intRange(tel.rocks?.[24], 0, 1e12, 0),
+    },
+    aliens: {
+      total: intRange(tel.aliens?.total, 0, 1e9, 0),
+      wimpy: intRange(tel.aliens?.wimpy, 0, 1e9, 0),
+      miner: intRange(tel.aliens?.miner, 0, 1e9, 0),
+      hefty: intRange(tel.aliens?.hefty, 0, 1e9, 0),
+    },
+    combat: {
+      bulletsFired: intRange(tel.combat?.bulletsFired, 0, 1e9, 0),
+      bulletsHit: intRange(tel.combat?.bulletsHit, 0, 1e9, 0),
+      bulletKills: intRange(tel.combat?.bulletKills, 0, 1e9, 0),
+      shieldRamKills: intRange(tel.combat?.shieldRamKills, 0, 1e9, 0),
+    },
+    bonuses: {
+      total: intRange(tel.bonuses?.total, 0, 1e9, 0),
+      engine: intRange(tel.bonuses?.engine, 0, 1e9, 0),
+      weapon: intRange(tel.bonuses?.weapon, 0, 1e9, 0),
+      shield: intRange(tel.bonuses?.shield, 0, 1e9, 0),
+      extraShip: intRange(tel.bonuses?.extraShip, 0, 1e9, 0),
+    },
+  };
+
+  const baseSave = {
+    ...base,
+    wave,
+    score: cappedScore,
+    ships: engineState.ships,
+    engMax: engineState.engMax,
+    wpnMax: engineState.wpnMax,
+    shlMax: engineState.shlMax,
+    engCur: engineState.engCur,
+    wpnCur: engineState.wpnCur,
+    shlCur: engineState.shlCur,
+    engRate: engineState.engRate,
+    wpnRate: engineState.wpnRate,
+    shlRate: engineState.shlRate,
+    bultDist: engineState.bultDist,
+    bultSpeed: engineState.bultSpeed,
+    friction: engineState.friction,
+    autoBrake: engineState.autoBrake,
+    mainGuns: engineState.mainGuns,
+    recoilOn: engineState.recoilOn,
+    destructoShield: engineState.destructoShield,
+    turboRemaining: engineState.turboRemaining,
+    sideGuns: engineState.sideGuns,
+    tailGun: engineState.tailGun,
+    repulsorShield: engineState.repulsorShield,
+  };
+
+  return {
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : new Date().toISOString(),
+    slotName: typeof obj.slotName === 'string' ? obj.slotName.slice(0, 32) : '',
+    baseSave,
+    engineState,
+    telemetry,
+  };
+}
+
+export function captureFullSaveState(engine, stats) {
+  if (!engine) return null;
+  // Calling engine.exportSaveData() automatically reads pre-EASY upgrades if EASY is latched ON.
+  const baseSave = typeof engine.exportSaveData === 'function' ? engine.exportSaveData() : {};
+  const snapStats = stats || {};
+  const score = toNonNegativeBigInt(snapStats.score ?? engine.score);
+  const tick = Math.max(0, Math.trunc(Number(engine.tick) || 0));
+  const respawnRem = engine.respawnEndTick > tick ? Math.min(DEFAULTS.respawnBlinkTicks, engine.respawnEndTick - tick) : 0;
+
+  return parseFullSavePayload({
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    savedAt: new Date().toISOString(),
+    slotName: engine.currentSaveName || '',
+    baseSave,
+    engineState: {
+      wave: Math.max(1, Math.trunc(Number(engine.wave) || 1)),
+      ships: Math.max(0, Math.trunc(Number(engine.ships) || 0)),
+      engMax: baseSave.engMax ?? engine.engMax,
+      wpnMax: baseSave.wpnMax ?? engine.wpnMax,
+      shlMax: baseSave.shlMax ?? engine.shlMax,
+      engCur: baseSave.engCur ?? engine.engCur,
+      wpnCur: baseSave.wpnCur ?? engine.wpnCur,
+      shlCur: baseSave.shlCur ?? engine.shlCur,
+      engRate: baseSave.engRate ?? engine.engRate,
+      wpnRate: baseSave.wpnRate ?? engine.wpnRate,
+      shlRate: baseSave.shlRate ?? engine.shlRate,
+      bultDist: baseSave.bultDist ?? engine.bultDist,
+      bultSpeed: baseSave.bultSpeed ?? engine.bultSpeed,
+      friction: baseSave.friction ?? engine.friction,
+      autoBrake: baseSave.autoBrake ?? engine.autoBrake,
+      mainGuns: baseSave.mainGuns ?? engine.mainGuns,
+      sideGuns: baseSave.sideGuns ?? engine.sideGuns,
+      tailGun: baseSave.tailGun ?? engine.tailGun,
+      recoilOn: baseSave.recoilOn ?? engine.recoilOn,
+      destructoShield: baseSave.destructoShield ?? engine.destructoShield,
+      repulsorShield: baseSave.repulsorShield ?? engine.repulsorShield,
+      turboRemaining: baseSave.turboRemaining ?? 0,
+      respawnRemaining: respawnRem,
+      fastRocks: Boolean(engine.fastRocks),
+      babyRocks: Boolean(engine.babyRocks),
+      justMiners: Boolean(engine.justMiners),
+      bonusORama: Boolean(engine.bonusORama),
+      rockSetIndex: engine.rockSetIndex || 0,
+      shotsFired: engine.shotsFired || 0,
+      shotsHit: engine.shotsHit || 0,
+      lastMarksmanship: engine.lastMarksmanship || 0,
+      alienPhaseActive: Boolean(engine.alienPhaseActive),
+      alienPhaseTicks: engine.alienPhaseTicks || 0,
+      shipDead: Boolean(engine.shipDead),
+      gameOverPending: Boolean(engine.gameOverPending),
+      statusMessage: engine.statusMessage || '',
+      ship: engine.ship,
+      rocks: engine.rocks,
+      aliens: engine.aliens,
+      bullets: engine.bullets,
+      bonuses: engine.bonuses,
+      fireballs: engine.fireballs,
+      shrapnel: engine.shrapnel,
+      thrustParticles: engine.thrustParticles,
+      stars: engine.stars,
+    },
+    telemetry: {
+      score: score.toString(),
+      playTicks: snapStats.playTicks || 0,
+      wavesCleared: snapStats.wavesCleared || 0,
+      peakRocks: snapStats.peakRocks || 0,
+      shipsLost: snapStats.shipsLost || 0,
+      hyperspaceJumps: snapStats.hyperspaceJumps || 0,
+      startWaveOffset: snapStats.startWaveOffset || 1,
+      startBaselineScore: toNonNegativeBigInt(snapStats.startBaselineScore).toString(),
+      rocks: snapStats.rocks || { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 },
+      aliens: snapStats.aliens || { total: 0, wimpy: 0, miner: 0, hefty: 0 },
+      combat: snapStats.combat || { bulletsFired: 0, bulletsHit: 0, bulletKills: 0, shieldRamKills: 0 },
+      bonuses: snapStats.bonuses || { total: 0, engine: 0, weapon: 0, shield: 0, extraShip: 0 },
+    },
+  });
+}
+
+function readSaveSlots(storage) {
+  const empty = new Array(SAVE_SLOT_COUNT).fill(null);
+  if (!storage || typeof storage.getItem !== 'function') return empty;
+  try {
+    const raw = storage.getItem(SAVE_SLOTS_STORAGE_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return empty;
+    return empty.map((_, idx) => parseFullSavePayload(parsed[idx]));
+  } catch (_) {
+    return empty;
+  }
+}
+
+function writeSaveSlots(storage, slots) {
+  if (!storage || typeof storage.setItem !== 'function') return;
+  try {
+    storage.setItem(SAVE_SLOTS_STORAGE_KEY, JSON.stringify(slots));
+  } catch (_) {
+    // Ignore storage quota/sandbox restrictions cleanly.
+  }
+}
+
 function getDefaultStorage(win) {
   try {
     if (win && win.localStorage) return win.localStorage;
@@ -106,6 +626,78 @@ function writePersistedBestScore(storage, value) {
   }
 }
 
+export function restoreFullSaveState(engine, payload) {
+  const parsed = parseFullSavePayload(payload);
+  if (!engine || !parsed) return null;
+  const s = parsed.engineState;
+  const t = parsed.telemetry;
+  const tick = Math.max(0, Math.trunc(Number(engine.tick) || 0));
+
+  engine.wave = s.wave;
+  engine.ships = s.ships;
+  engine.engMax = s.engMax;
+  engine.wpnMax = s.wpnMax;
+  engine.shlMax = s.shlMax;
+  engine.engCur = Math.min(s.engMax, s.engCur);
+  engine.wpnCur = Math.min(s.wpnMax, s.wpnCur);
+  engine.shlCur = Math.min(s.shlMax, s.shlCur);
+  engine.engRate = s.engRate;
+  engine.wpnRate = s.wpnRate;
+  engine.shlRate = s.shlRate;
+  engine.bultDist = s.bultDist;
+  engine.bultSpeed = s.bultSpeed;
+  engine.friction = s.friction;
+  engine.autoBrake = s.autoBrake;
+  engine.mainGuns = s.mainGuns;
+  engine.sideGuns = s.sideGuns;
+  engine.tailGun = s.tailGun;
+  engine.recoilOn = s.recoilOn;
+  engine.destructoShield = s.destructoShield;
+  engine.repulsorShield = s.repulsorShield;
+  engine.turboOn = s.turboRemaining > 0;
+  engine.turboEndTick = s.turboRemaining > 0 ? tick + s.turboRemaining : 0;
+  engine.respawnEndTick = s.respawnRemaining > 0 ? tick + s.respawnRemaining : 0;
+  engine.fastRocks = s.fastRocks;
+  engine.babyRocks = s.babyRocks;
+  engine.justMiners = s.justMiners;
+  engine.bonusORama = s.bonusORama;
+  engine.rockSetIndex = s.rockSetIndex;
+  engine.shotsFired = s.shotsFired;
+  engine.shotsHit = s.shotsHit;
+  engine.lastMarksmanship = s.lastMarksmanship;
+  engine.alienPhaseActive = s.alienPhaseActive;
+  engine.alienPhaseTicks = s.alienPhaseTicks;
+  engine.shipDead = s.shipDead;
+  engine.gameOverPending = s.gameOverPending;
+
+  engine.ship = s.ship ? cloneShip(s.ship) : (s.shipDead ? null : cloneShip({}));
+  engine.rocks = cloneRocks(s.rocks);
+  engine.aliens = cloneAliens(s.aliens);
+  engine.bullets = cloneBullets(s.bullets);
+  engine.bonuses = cloneBonuses(s.bonuses);
+  engine.fireballs = cloneParticles(s.fireballs, 'fireball', DEFAULTS.fireballSize, DEFAULTS.fireballFrames);
+  engine.shrapnel = cloneParticles(s.shrapnel, 'shrapnel', DEFAULTS.particleSize, DEFAULTS.particleFrames);
+  engine.thrustParticles = cloneParticles(s.thrustParticles, 'thrust', DEFAULTS.particleSize, DEFAULTS.particleFrames);
+  if (s.stars.length > 0) {
+    engine.stars = cloneStars(s.stars);
+  }
+
+  if (typeof engine.setScore === 'function') {
+    engine.setScore(parsed.baseSave.score);
+  } else {
+    engine.score = parsed.baseSave.score;
+  }
+  const bigScore = toNonNegativeBigInt(t.score);
+  engine.scoreDirty = bigScore > 0n;
+  if (s.statusMessage && typeof engine.setStatus === 'function') {
+    engine.setStatus(s.statusMessage, true);
+  }
+  if (typeof engine.renderPlayfield === 'function') {
+    engine.renderPlayfield();
+  }
+  return parsed;
+}
+
 function createEmptyRunCounters() {
   return {
     playTicks: 0,
@@ -113,6 +705,8 @@ function createEmptyRunCounters() {
     peakRocks: 0,
     shipsLost: 0,
     hyperspaceJumps: 0,
+    startWaveOffset: 1,
+    startBaselineScore: 0n,
     rocks: {
       total: 0,
       64: 0,
@@ -142,7 +736,7 @@ function createEmptyRunCounters() {
   };
 }
 
-export function createUnboundedScoreController({ engine, storage, win, onChange } = {}) {
+export function createUnboundedScoreController({ engine, ui, storage, win, onChange } = {}) {
   const store = storage === null ? null : (storage || getDefaultStorage(win));
   let score = toNonNegativeBigInt(engine?.score);
   let bestScore = readPersistedBestScore(store);
@@ -150,10 +744,15 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
     bestScore = score;
     writePersistedBestScore(store, bestScore);
   }
+  let saveSlots = readSaveSlots(store);
   let counters = createEmptyRunCounters();
   counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
 
   let stepDepth = 0;
+  let pendingStartWave = null;
+  let pendingFullRestore = null;
+  let insideModStart = false;
+  let insideModLoad = false;
   const ramKilledAliens = new WeakSet();
 
   const origAddScore = typeof engine?.addScore === 'function' ? engine.addScore.bind(engine) : null;
@@ -177,15 +776,22 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
     ? engine.applyBonusPickup.bind(engine)
     : null;
 
+  const getEarnedScore = () => {
+    const base = toNonNegativeBigInt(counters.startBaselineScore);
+    return score > base ? score - base : 0n;
+  };
+
   const updateBestIfNeeded = () => {
-    if (score > bestScore) {
-      bestScore = score;
+    const earned = getEarnedScore();
+    if (earned > bestScore) {
+      bestScore = earned;
       writePersistedBestScore(store, bestScore);
     }
   };
 
   const getStats = () => {
-    const pacePtsPerMin = computePacePtsPerMin(score, counters.playTicks);
+    const earned = getEarnedScore();
+    const pacePtsPerMin = computePacePtsPerMin(earned, counters.playTicks);
     const marksmanship = computeMarksmanship(counters.combat.bulletsFired, counters.combat.bulletsHit);
     return {
       score,
@@ -200,6 +806,17 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
       peakRocks: counters.peakRocks,
       shipsLost: counters.shipsLost,
       hyperspaceJumps: counters.hyperspaceJumps,
+      startWaveOffset: counters.startWaveOffset || 1,
+      startBaselineScore: toNonNegativeBigInt(counters.startBaselineScore),
+      canSave: typeof engine?.canSaveOrQuit === 'function'
+        ? engine.canSaveOrQuit()
+        : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED),
+      saveSlots: saveSlots.map((slot) => (slot ? {
+        savedAt: slot.savedAt,
+        wave: slot.engineState.wave,
+        score: toNonNegativeBigInt(slot.telemetry.score),
+        slotName: slot.slotName,
+      } : null)),
       rocks: { ...counters.rocks },
       aliens: { ...counters.aliens },
       combat: {
@@ -217,13 +834,34 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
     }
   };
 
-  const resetRun = (initialScore = 0n, { includePeakRocks = false } = {}) => {
-    score = toNonNegativeBigInt(initialScore);
-    updateBestIfNeeded();
+  const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, skipBestUpdate = false } = {}) => {
     counters = createEmptyRunCounters();
+    counters.startBaselineScore = toNonNegativeBigInt(baselineScore);
     if (includePeakRocks) {
       counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
     }
+    score = toNonNegativeBigInt(initialScore);
+    if (!skipBestUpdate) {
+      updateBestIfNeeded();
+    }
+  };
+
+  const applySavedTelemetry = (t) => {
+    counters = {
+      playTicks: t.playTicks,
+      wavesCleared: t.wavesCleared,
+      peakRocks: Math.max(t.peakRocks, engine?.rocks?.length || 0),
+      shipsLost: t.shipsLost,
+      hyperspaceJumps: t.hyperspaceJumps,
+      startWaveOffset: t.startWaveOffset || 1,
+      startBaselineScore: toNonNegativeBigInt(t.startBaselineScore),
+      rocks: { ...t.rocks },
+      aliens: { ...t.aliens },
+      combat: { ...t.combat },
+      bonuses: { ...t.bonuses },
+    };
+    score = toNonNegativeBigInt(t.score);
+    updateBestIfNeeded();
   };
 
   if (origAddScore) {
@@ -252,6 +890,10 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
 
   if (origStartNewGame) {
     engine.startNewGame = function wrappedStartNewGame(...args) {
+      if (!insideModStart) {
+        pendingStartWave = null;
+        pendingFullRestore = null;
+      }
       resetRun(0n, { includePeakRocks: false });
       const res = origStartNewGame(...args);
       if (engine?.state === GameState.PLAYING) {
@@ -264,9 +906,35 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
 
   if (origSetupNewGame) {
     engine._setupNewGame = function wrappedSetupNewGame(...args) {
+      pendingFullRestore = null;
       resetRun(0n, { includePeakRocks: false });
       const res = origSetupNewGame(...args);
+      if (pendingStartWave !== null && pendingStartWave >= 1) {
+        const waveN = pendingStartWave;
+        pendingStartWave = null;
+        const baseline = computeWaveStartBaseline(waveN);
+        score = baseline.score;
+        if (origSetScore) {
+          origSetScore(baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score));
+        } else {
+          engine.score = baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score);
+        }
+        engine.scoreDirty = baseline.score > 0n;
+        engine.wave = waveN;
+        if (origInitWave) {
+          origInitWave(waveN);
+        }
+        if (typeof engine.renderPlayfield === 'function') {
+          engine.renderPlayfield();
+        }
+        counters = createEmptyRunCounters();
+        counters.wavesCleared = baseline.wavesCleared;
+        counters.startWaveOffset = waveN;
+        counters.startBaselineScore = baseline.score;
+        counters.rocks = { ...baseline.rocks };
+      }
       counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
+      if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
       emit();
       return res;
     };
@@ -274,12 +942,25 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
 
   if (origLoadSavedGame) {
     engine.loadSavedGame = function wrappedLoadSavedGame(saveData, ...rest) {
+      if (!insideModLoad) {
+        pendingStartWave = null;
+        pendingFullRestore = null;
+      }
       const res = origLoadSavedGame(saveData, ...rest);
       const isPlaying = engine?.state === GameState.PLAYING;
-      const effectiveScore = isPlaying
-        ? engine?.score
-        : (engine?.pendingLoadData?.score ?? engine?.score);
-      resetRun(toNonNegativeBigInt(effectiveScore), { includePeakRocks: isPlaying });
+      if (!isPlaying) {
+        const effectiveScore = pendingFullRestore
+          ? pendingFullRestore.telemetry.score
+          : (engine?.pendingLoadData?.score ?? engine?.score);
+        const baselineScore = pendingFullRestore
+          ? pendingFullRestore.telemetry.startBaselineScore
+          : 0n;
+        resetRun(toNonNegativeBigInt(effectiveScore), {
+          includePeakRocks: false,
+          baselineScore,
+          skipBestUpdate: Boolean(pendingFullRestore),
+        });
+      }
       emit();
       return res;
     };
@@ -287,8 +968,20 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
 
   if (origApplyPendingLoad) {
     engine._applyPendingLoad = function wrappedApplyPendingLoad(...args) {
+      pendingStartWave = null;
       const res = origApplyPendingLoad(...args);
-      resetRun(toNonNegativeBigInt(engine?.score), { includePeakRocks: true });
+      if (pendingFullRestore) {
+        const full = pendingFullRestore;
+        pendingFullRestore = null;
+        restoreFullSaveState(engine, full);
+        if (origSetScore) {
+          origSetScore(full.baseSave.score);
+        }
+        applySavedTelemetry(full.telemetry);
+      } else {
+        resetRun(toNonNegativeBigInt(engine?.score), { includePeakRocks: true });
+      }
+      if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
       emit();
       return res;
     };
@@ -466,6 +1159,88 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
     if (origApplyBonusPickup) engine.applyBonusPickup = origApplyBonusPickup;
   };
 
+  const startAtWave = (waveNum) => {
+    const waveN = intRange(waveNum, 1, MAX_START_WAVE, 1);
+    pendingFullRestore = null;
+    pendingStartWave = waveN === 1 ? null : waveN;
+    if (typeof engine?.startNewGame === 'function') {
+      insideModStart = true;
+      try {
+        engine.startNewGame();
+      } finally {
+        insideModStart = false;
+      }
+    }
+    return waveN;
+  };
+
+  const saveSlot = (slotIdx) => {
+    const idx = intRange(slotIdx, 0, SAVE_SLOT_COUNT - 1, 0);
+    const canSave = typeof engine?.canSaveOrQuit === 'function'
+      ? engine.canSaveOrQuit()
+      : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED);
+    if (!canSave) {
+      return { ok: false, error: 'Start a game to save' };
+    }
+    const payload = captureFullSaveState(engine, getStats());
+    if (!payload) return { ok: false, error: 'Capture failed' };
+    payload.slotName = `Slot ${idx + 1}`;
+    saveSlots = saveSlots.slice();
+    saveSlots[idx] = payload;
+    writeSaveSlots(store, saveSlots);
+    emit(true);
+    return { ok: true, slotIndex: idx, payload };
+  };
+
+  const loadSlot = (slotIdx) => {
+    const idx = intRange(slotIdx, 0, SAVE_SLOT_COUNT - 1, 0);
+    const payload = parseFullSavePayload(saveSlots[idx]);
+    if (!payload) return { ok: false, error: 'Slot is empty' };
+    pendingStartWave = null;
+    pendingFullRestore = payload;
+    if (typeof engine?.loadSavedGame === 'function') {
+      insideModLoad = true;
+      try {
+        engine.loadSavedGame(payload.baseSave, payload.slotName || `Slot ${idx + 1}`);
+      } finally {
+        insideModLoad = false;
+      }
+    }
+    return { ok: true, slotIndex: idx, payload };
+  };
+
+  const exportSaveJson = (slotIdx = null) => {
+    let payload = null;
+    if (slotIdx !== null && slotIdx >= 0 && slotIdx < SAVE_SLOT_COUNT) {
+      payload = parseFullSavePayload(saveSlots[slotIdx]);
+    }
+    if (!payload) {
+      const canSave = typeof engine?.canSaveOrQuit === 'function'
+        ? engine.canSaveOrQuit()
+        : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED);
+      if (canSave) {
+        payload = captureFullSaveState(engine, getStats());
+      } else {
+        payload = saveSlots.find(Boolean) || null;
+      }
+    }
+    return payload ? JSON.stringify(payload, null, 2) : null;
+  };
+
+  const importSaveJson = (rawText, slotIdx = 0) => {
+    const idx = intRange(slotIdx, 0, SAVE_SLOT_COUNT - 1, 0);
+    const payload = parseFullSavePayload(rawText);
+    if (!payload) {
+      return { ok: false, error: 'Invalid save JSON' };
+    }
+    payload.slotName = payload.slotName || `Slot ${idx + 1}`;
+    saveSlots = saveSlots.slice();
+    saveSlots[idx] = payload;
+    writeSaveSlots(store, saveSlots);
+    loadSlot(idx);
+    return { ok: true, slotIndex: idx, payload };
+  };
+
   return {
     getScore: () => score,
     getBestScore: () => bestScore,
@@ -473,6 +1248,12 @@ export function createUnboundedScoreController({ engine, storage, win, onChange 
     getFormattedScore: () => formatUnboundedScore(score),
     getFormattedBestScore: () => formatUnboundedScore(bestScore),
     getStats,
+    getSaveSlots: () => saveSlots.slice(),
+    startAtWave,
+    saveSlot,
+    loadSlot,
+    exportSaveJson,
+    importSaveJson,
     syncFromEngine: () => {
       score = toNonNegativeBigInt(engine?.score);
       updateBestIfNeeded();
@@ -496,7 +1277,7 @@ const SCORE_CSS = `
 }
 .yaac-score-dock {
   position: fixed;
-  width: 184px;
+  width: 192px;
   padding: 4px 5px 5px;
   background: #c0c0c0;
   border-top: 2px solid #ffffff;
@@ -635,9 +1416,122 @@ const SCORE_CSS = `
   display: flex;
   flex-direction: column;
   gap: 3px;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 .yaac-score-dock.collapsed .yaac-score-stats {
   display: none;
+}
+.yaac-score-wave-row,
+.yaac-score-io-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.yaac-score-wave-row {
+  justify-content: space-between;
+}
+.yaac-score-io-row > .yaac-score-btn {
+  flex: 1;
+}
+.yaac-score-input {
+  width: 50px;
+  height: 18px;
+  padding: 0 3px;
+  background: #ffffff;
+  color: #000000;
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #808080;
+  font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.yaac-score-btn {
+  height: 18px;
+  padding: 0 5px;
+  background: #c0c0c0;
+  color: #000000;
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #404040;
+  border-bottom: 1px solid #404040;
+  box-shadow: inset -1px -1px 0 #808080;
+  font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.yaac-score-btn:active:not(:disabled) {
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #808080;
+}
+.yaac-score-btn:disabled {
+  color: #7a7a7a;
+  text-shadow: 1px 1px 0 #ffffff;
+  cursor: default;
+}
+.yaac-score-slot {
+  background: #d6d6d6;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  padding: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.yaac-score-slot-hdr {
+  font-size: 8px;
+  font-weight: 700;
+  color: #000080;
+  text-align: center;
+  line-height: 1;
+}
+.yaac-score-slot-meta {
+  font-size: 8px;
+  font-weight: 700;
+  color: #202020;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.1;
+}
+.yaac-score-slot-btns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+}
+.yaac-score-slot-btns > .yaac-score-btn {
+  padding: 0 2px;
+  height: 16px;
+  line-height: 14px;
+  font-size: 8px;
+}
+.yaac-score-save-msg {
+  font-size: 8px;
+  font-weight: 700;
+  color: #303030;
+  max-width: 96px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.yaac-score-save-msg.err {
+  color: #a00000;
 }
 .yaac-score-group {
   background: #c0c0c0;
@@ -734,6 +1628,10 @@ const SCORE_CSS = `
   background: #808080;
   color: #efefef;
 }
+.yaac-score-mod-badge.start {
+  background: #304860;
+  color: #ffffff;
+}
 body.yaac-touch-portrait .yaac-score-toggle,
 body.yaac-touch-landscape .yaac-score-toggle {
   min-width: 22px;
@@ -760,11 +1658,49 @@ body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-stats {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
-  gap: 4px;
+  gap: 2px;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group {
+  padding: 2px 3px;
+  gap: 1px;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-row,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-row {
+  line-height: 1.05;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-cell,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-cell {
+  padding: 0 2px;
+  line-height: 1.05;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-slot,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-slot {
+  padding: 1px 2px;
+  gap: 1px;
 }
 body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-run,
 body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-run {
   grid-row: span 2;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 4px;
+  align-items: center;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-group-hdr,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-group-hdr,
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-3grid {
+  grid-column: 1 / -1;
+}
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-group-saves .yaac-score-wave-row {
+  justify-content: flex-start;
+  gap: 4px;
 }
 `;
 
@@ -908,7 +1844,58 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   bonusGrid.append(bEng.cell, bWpn.cell, bShl.cell, bShip.cell);
   bonusGroup.append(bonusHdr, bonusGrid);
 
-  statsEl.append(runGroup, rocksGroup, aliensGroup, combatGroup, bonusGroup);
+  // Group 6: Wave Select & Full-State Save/Load
+  const saveGroup = makeEl('div', 'yaac-score-group yaac-score-group-saves');
+  const saveHdr = makeEl('div', 'yaac-score-group-hdr');
+  const saveTitle = makeEl('span', '', 'WAVE & SAVES');
+  const saveMsg = makeEl('span', 'yaac-score-save-msg', '');
+  saveHdr.append(saveTitle, saveMsg);
+
+  const waveStartRow = makeEl('div', 'yaac-score-wave-row');
+  const waveLabel = makeEl('span', 'yaac-score-row-k', 'Start Wave');
+  const waveInput = makeEl('input', 'yaac-score-input');
+  waveInput.type = 'number';
+  waveInput.min = '1';
+  waveInput.max = String(MAX_START_WAVE);
+  waveInput.step = '1';
+  waveInput.value = '1';
+  waveInput.setAttribute('aria-label', 'Start at Wave');
+  const waveGoBtn = makeEl('button', 'yaac-score-btn yaac-score-go-btn', 'Start');
+  waveGoBtn.type = 'button';
+  waveStartRow.append(waveLabel, waveInput, waveGoBtn);
+
+  const slotsGrid = makeEl('div', 'yaac-score-3grid');
+  const slotViews = [];
+  for (let i = 0; i < SAVE_SLOT_COUNT; i++) {
+    const slotEl = makeEl('div', 'yaac-score-slot');
+    const slotHdr = makeEl('div', 'yaac-score-slot-hdr', `SLOT ${i + 1}`);
+    const slotMeta = makeEl('div', 'yaac-score-slot-meta', 'Empty');
+    const slotBtns = makeEl('div', 'yaac-score-slot-btns');
+    const saveBtn = makeEl('button', 'yaac-score-btn yaac-score-slot-save', 'Save');
+    saveBtn.type = 'button';
+    const loadBtn = makeEl('button', 'yaac-score-btn yaac-score-slot-load', 'Load');
+    loadBtn.type = 'button';
+    loadBtn.disabled = true;
+    slotBtns.append(saveBtn, loadBtn);
+    slotEl.append(slotHdr, slotMeta, slotBtns);
+    slotsGrid.appendChild(slotEl);
+    slotViews.push({ slotEl, slotMeta, saveBtn, loadBtn });
+  }
+
+  const ioRow = makeEl('div', 'yaac-score-io-row');
+  const exportBtn = makeEl('button', 'yaac-score-btn yaac-score-export-btn', 'Export');
+  exportBtn.type = 'button';
+  const importBtn = makeEl('button', 'yaac-score-btn yaac-score-import-btn', 'Import');
+  importBtn.type = 'button';
+  const importFileInput = makeEl('input');
+  importFileInput.type = 'file';
+  importFileInput.accept = '.json,application/json';
+  importFileInput.style.display = 'none';
+  ioRow.append(exportBtn, importBtn, importFileInput);
+
+  saveGroup.append(saveHdr, waveStartRow, slotsGrid, ioRow);
+
+  statsEl.append(runGroup, rocksGroup, aliensGroup, combatGroup, bonusGroup, saveGroup);
   // Keep children[0..2] strictly [header, readout, caption] for compatibility.
   dock.append(header, readout, caption, miniBar, statsEl);
   root.appendChild(dock);
@@ -937,6 +1924,12 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     if (el.textContent !== str) el.textContent = str;
   };
   let lastModsKey = null;
+  let lastSlotsKey = null;
+
+  const setSaveStatus = (msg, isError = false) => {
+    setText(saveMsg, msg || '');
+    saveMsg.classList.toggle('err', Boolean(isError));
+  };
 
   const renderStats = (scoreVal, overCap, stats) => {
     const formatted = formatUnboundedScore(scoreVal);
@@ -958,17 +1951,45 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     setText(shipHyperRow.val, `${stats.shipsLost} / ${stats.hyperspaceJumps}`);
     setText(peakRocksRow.val, stats.peakRocks);
 
-    const modsKey = stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD';
+    const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
+    const modsKey = `${startOffset}|${stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD'}`;
     if (modsKey !== lastModsKey) {
       lastModsKey = modsKey;
       modsWrap.textContent = '';
-      if (stats.modifiers.length === 0) {
+      if (stats.modifiers.length === 0 && startOffset <= 1) {
         modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge none', 'STANDARD'));
       } else {
         for (const m of stats.modifiers) {
           modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge', m));
         }
+        if (startOffset > 1) {
+          modsWrap.appendChild(makeEl('span', 'yaac-score-mod-badge start', `STARTED W${startOffset}`));
+        }
       }
+    }
+
+    const slotsList = Array.isArray(stats.saveSlots) ? stats.saveSlots : [];
+    const slotsKey = `${stats.canSave ? 1 : 0}|${slotsList.map((s) => (s ? `${s.wave}:${s.score}:${s.savedAt || ''}` : '_')).join(',')}`;
+    if (slotsKey !== lastSlotsKey) {
+      lastSlotsKey = slotsKey;
+      let anySlot = false;
+      for (let i = 0; i < slotViews.length; i++) {
+        const view = slotViews[i];
+        const s = slotsList[i] || null;
+        view.saveBtn.disabled = !stats.canSave;
+        view.loadBtn.disabled = !s;
+        if (s) {
+          anySlot = true;
+          const metaText = `W${s.wave}·${formatCompactScore(s.score)}`;
+          setText(view.slotMeta, metaText);
+          const tsLabel = s.savedAt ? ` (${s.savedAt})` : '';
+          view.slotEl.title = `Slot ${i + 1}: Wave ${s.wave}, Score ${formatUnboundedScore(s.score)}${tsLabel}`;
+        } else {
+          setText(view.slotMeta, 'Empty');
+          view.slotEl.title = `Slot ${i + 1}: Empty`;
+        }
+      }
+      exportBtn.disabled = !stats.canSave && !anySlot;
     }
 
     setText(rocksTotalVal, stats.rocks.total);
@@ -995,6 +2016,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
 
   const ctrl = createUnboundedScoreController({
     engine,
+    ui,
     storage,
     win: w,
     onChange: renderStats,
@@ -1014,14 +2036,30 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       const isLandscapeTouch = d.body.classList.contains('yaac-touch-landscape');
       const collapsed = isCollapsed();
 
-      const scoreRect = dock.getBoundingClientRect();
-      const scoreW = Math.round(scoreRect.width) || (collapsed ? 104 : 184);
-      const scoreH = Math.round(scoreRect.height) || (collapsed ? 74 : 330);
       const winRect = ui.windowEl.getBoundingClientRect();
       const easyEl = typeof d.getElementById === 'function' ? d.getElementById('yaac-easy-dock') : null;
       const easyRect = easyEl ? easyEl.getBoundingClientRect() : null;
       const touchBarEl = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-bar') : null;
       const touchBarRect = touchBarEl ? touchBarEl.getBoundingClientRect() : null;
+
+      if (!collapsed && isPortraitTouch) {
+        const minTop = Math.round(winRect.bottom + 6);
+        const maxBottom = touchBarRect ? Math.round(touchBarRect.top - 6) : vh - 8;
+        const avail = Math.max(180, maxBottom - minTop);
+        const hdrH = header.getBoundingClientRect().height || 18;
+        const rdtH = readout.getBoundingClientRect().height || 23;
+        const capH = caption.getBoundingClientRect().height || 10;
+        const chromeH = Math.ceil(hdrH + rdtH + capH + 26);
+        statsEl.style.maxHeight = `${Math.max(96, avail - chromeH)}px`;
+      } else if (!collapsed && isLandscapeTouch) {
+        statsEl.style.maxHeight = `${Math.max(96, vh - 86)}px`;
+      } else {
+        statsEl.style.maxHeight = '';
+      }
+
+      const scoreRect = dock.getBoundingClientRect();
+      const scoreW = Math.round(scoreRect.width) || (collapsed ? 104 : 192);
+      const scoreH = Math.round(scoreRect.height) || (collapsed ? 74 : 410);
 
       let left;
       let top;
@@ -1104,11 +2142,111 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     if (e && e.target === toggleBtn) return;
     onToggleClick(e);
   };
+  const onWaveGo = (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    const targetWave = intRange(waveInput.value, 1, MAX_START_WAVE, 1);
+    waveInput.value = String(targetWave);
+    ctrl.startAtWave(targetWave);
+    setSaveStatus(`Wave ${targetWave}`);
+    if (typeof waveInput.blur === 'function') waveInput.blur();
+    if (typeof waveGoBtn.blur === 'function') waveGoBtn.blur();
+  };
+  const onWaveInputKey = (e) => {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    if (e && e.key === 'Enter') {
+      onWaveGo(e);
+    }
+  };
+  const onDockKeyStop = (e) => {
+    if (e && e.target === waveInput && typeof e.stopPropagation === 'function') {
+      e.stopPropagation();
+    }
+  };
+  const onSlotSaveHandlers = slotViews.map((v, idx) => () => {
+    const res = ctrl.saveSlot(idx);
+    setSaveStatus(res.ok ? `Saved S${idx + 1}` : res.error, !res.ok);
+    if (typeof v.saveBtn.blur === 'function') v.saveBtn.blur();
+  });
+  const onSlotLoadHandlers = slotViews.map((v, idx) => () => {
+    const res = ctrl.loadSlot(idx);
+    setSaveStatus(res.ok ? `Loaded S${idx + 1}` : res.error, !res.ok);
+    if (typeof v.loadBtn.blur === 'function') v.loadBtn.blur();
+  });
+  const onExportClick = () => {
+    const json = ctrl.exportSaveJson();
+    if (!json) {
+      setSaveStatus('Nothing to export', true);
+      return;
+    }
+    let exportedWave = ctrl.getStats().wave || 1;
+    try {
+      const parsed = JSON.parse(json);
+      if (parsed?.engineState?.wave) exportedWave = parsed.engineState.wave;
+    } catch (_) {
+      // Fallback to live wave.
+    }
+    if (typeof w.Blob === 'function' && w.URL && typeof w.URL.createObjectURL === 'function') {
+      const blob = new w.Blob([json], { type: 'application/json' });
+      const url = w.URL.createObjectURL(blob);
+      const a = makeEl('a');
+      a.href = url;
+      a.download = `yaac-save-w${exportedWave}.json`;
+      d.body.appendChild(a);
+      if (typeof a.click === 'function') a.click();
+      a.remove();
+      setTimeout(() => w.URL.revokeObjectURL(url), 1000);
+    }
+    setSaveStatus('Exported JSON');
+    if (typeof exportBtn.blur === 'function') exportBtn.blur();
+  };
+  const onImportClick = () => {
+    importFileInput.value = '';
+    if (typeof importFileInput.click === 'function') importFileInput.click();
+    if (typeof importBtn.blur === 'function') importBtn.blur();
+  };
+  const onImportFileChange = async () => {
+    const file = importFileInput.files && importFileInput.files[0];
+    if (!file) return;
+    try {
+      const text = typeof file.text === 'function' ? await file.text() : '';
+      const res = ctrl.importSaveJson(text, 0);
+      setSaveStatus(res.ok ? `Imported -> S1` : res.error, !res.ok);
+    } catch {
+      setSaveStatus('Invalid save JSON', true);
+    } finally {
+      importFileInput.value = '';
+    }
+  };
+
   if (typeof toggleBtn.addEventListener === 'function') {
     toggleBtn.addEventListener('click', onToggleClick);
   }
   if (typeof header.addEventListener === 'function') {
     header.addEventListener('click', onHeaderClick);
+  }
+  if (typeof waveGoBtn.addEventListener === 'function') {
+    waveGoBtn.addEventListener('click', onWaveGo);
+  }
+  if (typeof waveInput.addEventListener === 'function') {
+    waveInput.addEventListener('keydown', onWaveInputKey);
+    waveInput.addEventListener('keyup', onDockKeyStop);
+  }
+  for (let i = 0; i < slotViews.length; i++) {
+    if (typeof slotViews[i].saveBtn.addEventListener === 'function') {
+      slotViews[i].saveBtn.addEventListener('click', onSlotSaveHandlers[i]);
+    }
+    if (typeof slotViews[i].loadBtn.addEventListener === 'function') {
+      slotViews[i].loadBtn.addEventListener('click', onSlotLoadHandlers[i]);
+    }
+  }
+  if (typeof exportBtn.addEventListener === 'function') {
+    exportBtn.addEventListener('click', onExportClick);
+  }
+  if (typeof importBtn.addEventListener === 'function') {
+    importBtn.addEventListener('click', onImportClick);
+  }
+  if (typeof importFileInput.addEventListener === 'function') {
+    importFileInput.addEventListener('change', onImportFileChange);
   }
 
   if (typeof w.addEventListener === 'function') {
@@ -1153,6 +2291,30 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
       }
       if (typeof header.removeEventListener === 'function') {
         header.removeEventListener('click', onHeaderClick);
+      }
+      if (typeof waveGoBtn.removeEventListener === 'function') {
+        waveGoBtn.removeEventListener('click', onWaveGo);
+      }
+      if (typeof waveInput.removeEventListener === 'function') {
+        waveInput.removeEventListener('keydown', onWaveInputKey);
+        waveInput.removeEventListener('keyup', onDockKeyStop);
+      }
+      for (let i = 0; i < slotViews.length; i++) {
+        if (typeof slotViews[i].saveBtn.removeEventListener === 'function') {
+          slotViews[i].saveBtn.removeEventListener('click', onSlotSaveHandlers[i]);
+        }
+        if (typeof slotViews[i].loadBtn.removeEventListener === 'function') {
+          slotViews[i].loadBtn.removeEventListener('click', onSlotLoadHandlers[i]);
+        }
+      }
+      if (typeof exportBtn.removeEventListener === 'function') {
+        exportBtn.removeEventListener('click', onExportClick);
+      }
+      if (typeof importBtn.removeEventListener === 'function') {
+        importBtn.removeEventListener('click', onImportClick);
+      }
+      if (typeof importFileInput.removeEventListener === 'function') {
+        importFileInput.removeEventListener('change', onImportFileChange);
       }
       if (typeof w.removeEventListener === 'function') {
         w.removeEventListener('resize', positionDock);
