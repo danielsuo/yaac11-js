@@ -157,6 +157,10 @@ test('easy-button controller snapshots, maxes all good stats (preserving frictio
   const ctrl = createEasyController({
     engine,
     ui,
+    settings: {
+      mods: { ...EASY_DEFAULT_SETTINGS.mods, repulsorShield: true },
+      hold: { ...EASY_DEFAULT_SETTINGS.hold, hyper: false },
+    },
     onChange: (engaged) => changeEvents.push(engaged),
   });
 
@@ -280,7 +284,13 @@ test('easy-button auto-shield bounces & destroys collisions, resists downgrade b
   // Move past respawn invulnerability window so shield collisions are active.
   engine.tick = engine.respawnEndTick + 20;
 
-  const ctrl = createEasyController({ engine });
+  const ctrl = createEasyController({
+    engine,
+    settings: {
+      mods: { ...EASY_DEFAULT_SETTINGS.mods, repulsorShield: true },
+      hold: { ...EASY_DEFAULT_SETTINGS.hold, hyper: false },
+    },
+  });
 
   // Place a 64-rock and an alien directly overlapping Sparky (250, 200).
   engine.rocks.push({
@@ -500,6 +510,7 @@ test('easy-button DOM mod toggles on click/tap, blurs focus, ignores release/blu
   assert.equal(engine.input.shield.held, true);
   assert.equal(engine.input.fire.held, true);
   assert.equal(engine.input.spinCW.held, true);
+  assert.equal(engine.input.hyper.held, true);
   assert.equal(mod.button.getAttribute('aria-pressed'), 'true');
   assert.equal(mod.button.classList.contains('active'), true);
   assert.equal(mod.dock.classList.contains('active'), true);
@@ -524,6 +535,7 @@ test('easy-button DOM mod toggles on click/tap, blurs focus, ignores release/blu
   assert.equal(engine.input.shield.held, false);
   assert.equal(engine.input.fire.held, false);
   assert.equal(engine.input.spinCW.held, false);
+  assert.equal(engine.input.hyper.held, false);
   assert.equal(mod.button.getAttribute('aria-pressed'), 'false');
   assert.equal(mod.button.classList.contains('active'), false);
   assert.equal(mod.dock.classList.contains('active'), false);
@@ -1592,17 +1604,39 @@ test('configurable EASY settings: selective upgrades, invulnerable without shiel
   engine.bullets.length = 0;
   engine.tick = engine.respawnEndTick + 20;
 
-  // 1) Sanitization normalizes corrupt/partial inputs cleanly at boundary.
+  // 1) Sanitization & default preset match screenshot bf5ff6b7 + v2 storage key.
+  assert.equal(EASY_SETTINGS_STORAGE_KEY, 'yaac_easy_settings_v2');
+  assert.deepEqual(EASY_DEFAULT_SETTINGS, {
+    mods: {
+      maxEngine: true,
+      maxWeapon: true,
+      maxShield: true,
+      autoBrake: true,
+      destructoShield: true,
+      repulsorShield: false,
+      invulnerable: true,
+    },
+    hold: {
+      fire: true,
+      spinCCW: false,
+      spinCW: true,
+      thrust: false,
+      shield: true,
+      hyper: true,
+    },
+    configOpen: false,
+  });
   const clean = sanitizeEasySettings({
-    mods: { maxEngine: false, invulnerable: 'truthy', unknownKey: true },
-    hold: { hyper: true, spinCW: false, fire: false, shield: false },
+    mods: { maxEngine: false, repulsorShield: 'truthy', unknownKey: true },
+    hold: { hyper: false, spinCW: false, fire: false, shield: false },
     configOpen: true,
   });
   assert.equal(clean.mods.maxEngine, false);
   assert.equal(clean.mods.maxWeapon, true);
+  assert.equal(clean.mods.repulsorShield, true);
   assert.equal(clean.mods.invulnerable, true);
   assert.equal('unknownKey' in clean.mods, false);
-  assert.equal(clean.hold.hyper, true);
+  assert.equal(clean.hold.hyper, false);
   assert.equal(clean.hold.spinCW, false);
   assert.equal(clean.configOpen, true);
   assert.deepEqual(ALL_HOLD_ACTIONS, ['fire', 'spinCCW', 'spinCW', 'thrust', 'shield', 'hyper']);
@@ -1723,10 +1757,12 @@ test('configurable EASY settings: selective upgrades, invulnerable without shiel
   engine.setAction('spinCCW', false);
   assert.equal(engine.input.spinCCW.held, false);
 
-  // applyEasySettings helper with default preset matches EASY_MAX_SETTINGS.
+  // applyEasySettings helper with default preset applies all enabled defaults and leaves repulsorShield false.
+  engine.repulsorShield = false;
   applyEasySettings(engine, EASY_DEFAULT_SETTINGS);
   for (const [key, val] of Object.entries(EASY_MAX_SETTINGS)) {
-    assert.equal(engine[key], val);
+    const expected = key === 'repulsorShield' ? false : val;
+    assert.equal(engine[key], expected);
   }
 
   ctrl.destroy();
@@ -1866,13 +1902,18 @@ test('easy-button collapsible Win95 Config drawer persists settings, blurs all c
   const easyRect = mod.dock.getBoundingClientRect();
   assert.equal(rectsOverlap(gameRect, easyRect), false, 'expanded MOD dock must not overlap #game-window');
 
-  // Toggle "H (Hyper)" checkbox ON, "Spin CW" OFF, and "Max Engine" OFF -> persists & blurs checkbox!
+  // Toggle "H (Hyper)" checkbox OFF, "Spin CW" OFF, and "Max Engine" OFF -> persists & blurs checkbox!
   const hyperCb = mod.holdCheckboxes.hyper;
   const spinCwCb = mod.holdCheckboxes.spinCW;
   const maxEngCb = mod.modCheckboxes.maxEngine;
-  assert.ok(hyperCb && spinCwCb && maxEngCb);
+  const repulsorCb = mod.modCheckboxes.repulsorShield;
+  const invulnCb = mod.modCheckboxes.invulnerable;
+  assert.ok(hyperCb && spinCwCb && maxEngCb && repulsorCb && invulnCb);
+  assert.equal(hyperCb.checked, true, 'H: Hyper starts checked by default');
+  assert.equal(repulsorCb.checked, false, 'Repulsor starts unchecked by default');
+  assert.equal(invulnCb.checked, true, 'Invuln starts checked by default');
 
-  hyperCb.checked = true;
+  hyperCb.checked = false;
   hyperCb.dispatch('change');
   assert.equal(hyperCb.blurCount, 1, 'checkbox change must blur for Spacebar safety');
 
@@ -1883,7 +1924,7 @@ test('easy-button collapsible Win95 Config drawer persists settings, blurs all c
   maxEngCb.dispatch('change');
 
   mod.button.dispatch('click');
-  assert.equal(engine.input.hyper.held, true);
+  assert.equal(engine.input.hyper.held, false);
   assert.equal(engine.input.spinCW.held, false);
   assert.equal(engine.engMax, 50);
 
@@ -1892,16 +1933,18 @@ test('easy-button collapsible Win95 Config drawer persists settings, blurs all c
   engine.clearInput();
   const mod2 = initEasyButtonMod({ engine, ui, doc, win });
   assert.equal(mod2.dock.classList.contains('expanded'), true);
-  assert.equal(mod2.holdCheckboxes.hyper.checked, true);
+  assert.equal(mod2.holdCheckboxes.hyper.checked, false);
   assert.equal(mod2.holdCheckboxes.spinCW.checked, false);
   assert.equal(mod2.modCheckboxes.maxEngine.checked, false);
 
-  // Reset button restores EASY_DEFAULT_SETTINGS and blurs.
+  // Reset button restores EASY_DEFAULT_SETTINGS (bf5ff6b7 preset) and blurs.
   mod2.resetButton.dispatch('click');
   assert.equal(mod2.resetButton.blurCount, 1);
-  assert.equal(mod2.holdCheckboxes.hyper.checked, false);
+  assert.equal(mod2.holdCheckboxes.hyper.checked, true);
   assert.equal(mod2.holdCheckboxes.spinCW.checked, true);
   assert.equal(mod2.modCheckboxes.maxEngine.checked, true);
+  assert.equal(mod2.modCheckboxes.repulsorShield.checked, false);
+  assert.equal(mod2.modCheckboxes.invulnerable.checked, true);
 
   // Regression (task-5035 review):
   // 1) Toggling Config or Hold Keys while EASY is active with maxEngine=false must NOT clobber

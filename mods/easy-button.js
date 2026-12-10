@@ -18,7 +18,7 @@
 import { GameState } from '../src/constants.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 
-export const EASY_SETTINGS_STORAGE_KEY = 'yaac_easy_settings_v1';
+export const EASY_SETTINGS_STORAGE_KEY = 'yaac_easy_settings_v2';
 
 export const EASY_MAX_SETTINGS = Object.freeze({
   engMax: 100,
@@ -116,8 +116,8 @@ export const EASY_DEFAULT_SETTINGS = Object.freeze({
     maxShield: true,
     autoBrake: true,
     destructoShield: true,
-    repulsorShield: true,
-    invulnerable: false,
+    repulsorShield: false,
+    invulnerable: true,
   }),
   hold: Object.freeze({
     fire: true,
@@ -125,7 +125,7 @@ export const EASY_DEFAULT_SETTINGS = Object.freeze({
     spinCW: true,
     thrust: false,
     shield: true,
-    hyper: false,
+    hyper: true,
   }),
   configOpen: false,
 });
