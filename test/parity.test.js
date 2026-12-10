@@ -802,3 +802,76 @@ test('Options -> Cheats... (Ctrl+C) stays locked until registered with a valid M
   assert.equal(openedCheats, 2);
 });
 
+test('regression: O(1) modular _stepMotion wrap and shield-ram velocity clamp prevent dense-cluster off-screen livelock', async () => {
+  const assets = await getAssets();
+  const { engine } = makeEngine(assets);
+  engine.startNewGame();
+  engine.stepTicks(2);
+  engine.respawnEndTick = 0;
+  engine.repulsorShield = true;
+  engine.destructoShield = true;
+  engine.shlMax = 100;
+  engine.shlCur = 100;
+  engine.shlRate = 9;
+
+  // 1) Runaway coordinates/velocities matching yaac-save-w4001.json snap back into [0,500)x[0,400) on tick 1.
+  engine.rocks.length = 0;
+  const runaway = engine.spawnRock(24, 5054415.75, -197500.42, -2222.5, 2388.05);
+  engine._stepMotion(runaway);
+  assert.ok(runaway.ix >= 0 && runaway.ix < VIRTUAL_WIDTH, `runaway ix=${runaway.ix} must wrap into [0, 500)`);
+  const rTop = runaway.iy - runaway.height;
+  assert.ok(rTop >= 0 && rTop < VIRTUAL_HEIGHT, `runaway top=${rTop} must wrap into [0, 400)`);
+  assert.ok(Math.abs(runaway.vx) <= 24 && Math.abs(runaway.vy) <= 24, `runaway speed (${runaway.vx}, ${runaway.vy}) must clamp <= 24`);
+
+  // 2) _scrollStars handles extreme and non-finite velocities in O(1) without hanging.
+  engine._scrollStars(1e9, -1e9);
+  engine._scrollStars(Infinity, NaN);
+  for (const st of engine.stars) {
+    assert.ok(st.x >= 0 && st.x < VIRTUAL_WIDTH && st.y >= 0 && st.y < VIRTUAL_HEIGHT);
+  }
+
+  // 3) Turbo thrust reaches ~36 px/tick unclipped (MAX_SHIP_SPEED = 64).
+  engine.rocks.length = 0;
+  engine.spawnRock(24, 250, 50, 0, 0); // Keep wave active away from ship's horizontal flight path.
+  engine.aliens.length = 0;
+  engine.ship.vx = 0;
+  engine.ship.vy = 0;
+  engine.ship.dir = 1;
+  engine.turboOn = true;
+  engine.turboEndTick = engine.tick + 200;
+  engine.engCur = engine.engMax;
+  for (let i = 0; i < 60; i++) {
+    engine.engCur = engine.engMax;
+    engine.setAction('thrust', true);
+    engine.stepTick();
+  }
+  engine.setAction('thrust', false);
+  assert.ok(engine.ship.vx > 28 && engine.ship.vx <= 64, `Turbo ship vx=${engine.ship.vx} should reach >28 unclipped`);
+  engine.turboOn = false;
+
+  // 4) Dense overlapping rock cluster + Repulsor/Destructo shield + Hyperspace stays bounded & on-screen.
+  engine.rocks.length = 0;
+  for (let i = 0; i < 120; i++) {
+    engine.spawnRock(64, engine.ship.x - 12 + (i % 7), engine.ship.y + 12 - (i % 5), 2.5, -2.5);
+  }
+  for (let t = 0; t < 25; t++) {
+    engine.shlCur = engine.shlMax;
+    engine.setAction('shield', true);
+    if (t % 3 === 0) engine.setAction('hyper', true);
+    engine.stepTick();
+    assert.ok(Math.abs(engine.ship.vx) <= 64 && Math.abs(engine.ship.vy) <= 64, `tick ${t}: ship velocity (${engine.ship.vx}, ${engine.ship.vy}) must stay <= 64`);
+    for (const r of engine.rocks) {
+      assert.ok(Math.abs(r.vx) <= 24 && Math.abs(r.vy) <= 24, `tick ${t}: rock velocity (${r.vx}, ${r.vy}) must stay <= 24`);
+      assert.ok(r.ix >= -64 && r.ix < VIRTUAL_WIDTH + 64, `tick ${t}: rock ix=${r.ix} escaped playfield`);
+      const top = r.iy - r.height;
+      assert.ok(top >= -64 && top < VIRTUAL_HEIGHT + 64, `tick ${t}: rock top=${top} escaped playfield`);
+    }
+  }
+  engine._updateRocks();
+  for (const r of engine.rocks) {
+    assert.ok(r.ix >= 0 && r.ix < VIRTUAL_WIDTH, `wrapped rock ix=${r.ix} must lie in [0, 500)`);
+    const top = r.iy - r.height;
+    assert.ok(top >= 0 && top < VIRTUAL_HEIGHT, `wrapped rock top=${top} must lie in [0, 400)`);
+  }
+});
+

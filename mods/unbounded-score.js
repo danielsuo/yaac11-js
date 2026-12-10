@@ -24,6 +24,7 @@ import {
   VIRTUAL_WIDTH,
   wrapDir,
 } from '../src/constants.js';
+import { sanitizeEntityMotion } from '../src/engine.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 
 export const STOCK_MAX_SCORE = BigInt(DEFAULTS.maxScore);
@@ -189,7 +190,7 @@ function cloneShip(ship) {
   if (!ship || typeof ship !== 'object') return null;
   const x = finiteNum(ship.x, DEFAULTS.shipSpawnX - DEFAULTS.shipSize * 0.5);
   const y = finiteNum(ship.y, DEFAULTS.shipSpawnY + DEFAULTS.shipSize * 0.5);
-  return {
+  return sanitizeEntityMotion({
     kind: 'ship',
     x,
     y,
@@ -206,7 +207,7 @@ function cloneShip(ship) {
     hp: finiteNum(ship.hp, 100),
     shieldOn: Boolean(ship.shieldOn),
     alive: ship.alive !== false,
-  };
+  });
 }
 
 function cloneRocks(list) {
@@ -219,7 +220,7 @@ function cloneRocks(list) {
     if (!tier) continue;
     const x = finiteNum(r.x, 0);
     const y = finiteNum(r.y, 0);
-    out.push({
+    out.push(sanitizeEntityMotion({
       kind: 'rock',
       size,
       x,
@@ -236,7 +237,7 @@ function cloneRocks(list) {
       frame: wrapDir(intRange(r.frame, 1, DIR_COUNT, 1)),
       spin: r.spin === -1 ? -1 : 1,
       dead: Boolean(r.dead),
-    });
+    }));
   }
   return out;
 }
@@ -251,7 +252,7 @@ function cloneAliens(list) {
       : AlienKind.WIMPY;
     const x = finiteNum(a.x, 0);
     const y = finiteNum(a.y, 0);
-    out.push({
+    out.push(sanitizeEntityMotion({
       kind: 'alien',
       alienKind,
       x,
@@ -269,7 +270,7 @@ function cloneAliens(list) {
       hp: finiteNum(a.hp, DEFAULTS.alienHp),
       thrustTicks: intRange(a.thrustTicks, 0, 1000, 0),
       dead: Boolean(a.dead),
-    });
+    }));
   }
   return out;
 }

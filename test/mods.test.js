@@ -1502,3 +1502,76 @@ test('SCORE+ Rocks Left tracks live on-screen rocks and exact total wave kills r
 
   mod.destroy();
 });
+
+test('regression: Wave 4001 + EASY + hyper keeps all rocks on-screen, and runaway w4001 save snaps on-screen & clears 4001 -> 4002', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const scoreCtrl = createUnboundedScoreController({ engine, storage: null });
+  const easyCtrl = createEasyController({ engine });
+
+  // (a) Start at Wave 4001 + EASY + repeated Hyperspace -> 0 off-screen rocks, bounded velocities.
+  scoreCtrl.startAtWave(4001);
+  assert.equal(engine.wave, 4001);
+  easyCtrl.toggle();
+  for (let t = 0; t < 30; t++) {
+    if (t % 4 === 0) engine.setAction('hyper', true);
+    engine.stepTick();
+    for (const r of engine.rocks) {
+      assert.ok(Math.abs(r.vx) <= 24 && Math.abs(r.vy) <= 24, `tick ${t}: runaway rock v=(${r.vx}, ${r.vy})`);
+      // Newly split edge children (x+40 / y-32) can start up to 64px past edge before wrapping on the next tick.
+      assert.ok(r.ix >= -64 && r.ix < 564, `tick ${t}: rock ix=${r.ix} escaped playfield`);
+      const top = r.iy - r.height;
+      assert.ok(top >= -64 && top < 464, `tick ${t}: rock top=${top} escaped playfield`);
+    }
+  }
+  easyCtrl.destroy();
+
+  // (b) Load runaway-rock save matching yaac-save-w4001.json -> snaps all rocks into [0,500)x[0,400) on tick 1 and clears 4001 -> 4002.
+  const runawaySave = JSON.stringify({
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    savedAt: '2026-12-10T22:45:39.625Z',
+    baseSave: { wave: 4001, score: 9999999, ships: 3, engMax: 50, wpnMax: 50, shlMax: 50, engCur: 50, wpnCur: 50, shlCur: 50, engRate: 1, wpnRate: 1, shlRate: 1, bultDist: 20, bultSpeed: 8, friction: 0.05, autoBrake: false, mainGuns: 1, recoilOn: true, destructoShield: false, turboRemaining: 0, sideGuns: false, tailGun: false, repulsorShield: false },
+    engineState: {
+      wave: 4001, ships: 3, engMax: 50, wpnMax: 50, shlMax: 50, engCur: 50, wpnCur: 50, shlCur: 50,
+      engRate: 1, wpnRate: 1, shlRate: 1, bultDist: 20, bultSpeed: 8, friction: 0.05, autoBrake: false,
+      mainGuns: 1, sideGuns: false, tailGun: false, recoilOn: true, destructoShield: false, repulsorShield: false,
+      turboRemaining: 0, respawnRemaining: 0, fastRocks: false, babyRocks: false, justMiners: false, bonusORama: false,
+      rockSetIndex: 4, shotsFired: 18624, shotsHit: 3708, lastMarksmanship: 94, alienPhaseActive: false, alienPhaseTicks: 0,
+      shipDead: false, gameOverPending: false, statusMessage: '',
+      ship: { kind: 'ship', x: 73.5, y: 102.4, vx: 0, vy: 0, dir: 9, hp: 100, shieldOn: true, alive: true },
+      rocks: [
+        { kind: 'rock', size: 24, x: 5054415.75, y: 5697900.48, vx: -2222.5, vy: 2388.05, frame: 1, spin: 1, dead: false },
+        { kind: 'rock', size: 32, x: -197500.42, y: -202690.4, vx: 466.44, vy: -467.94, frame: 2, spin: -1, dead: false },
+      ],
+      aliens: [], bullets: [], bonuses: [], fireballs: [], shrapnel: [], thrustParticles: [], stars: [],
+    },
+    telemetry: { score: '6973215225', playTicks: 3947, wavesCleared: 4000, peakRocks: 10015, shipsLost: 0, hyperspaceJumps: 562, startWaveOffset: 4000, startBaselineScore: '6967696250' },
+  });
+  const imp = scoreCtrl.importSaveJson(runawaySave, 0);
+  assert.equal(imp.ok, true);
+  assert.equal(engine.wave, 4001);
+  // Immediately at Tick 0 (even before stepTick), cloned runaway rocks are wrapped & velocity-clamped!
+  assert.equal(engine.rocks.length, 2);
+  for (const r of engine.rocks) {
+    assert.ok(r.ix >= 0 && r.ix < 500, `Tick-0 loaded runaway rock ix=${r.ix} must be in [0, 500)`);
+    const top = r.iy - r.height;
+    assert.ok(top >= 0 && top < 400, `Tick-0 loaded runaway rock top=${top} must be in [0, 400)`);
+    assert.ok(Math.abs(r.vx) <= 24 && Math.abs(r.vy) <= 24);
+  }
+  engine.stepTick();
+  assert.equal(engine.rocks.length, 2);
+  for (const r of engine.rocks) {
+    assert.ok(r.ix >= 0 && r.ix < 500, `Tick-1 loaded runaway rock ix=${r.ix} must stay in [0, 500)`);
+    const top = r.iy - r.height;
+    assert.ok(top >= 0 && top < 400, `Tick-1 loaded runaway rock top=${top} must stay in [0, 400)`);
+    assert.ok(Math.abs(r.vx) <= 24 && Math.abs(r.vy) <= 24);
+  }
+  engine.rocks.length = 0;
+  engine.fireballs.length = 0;
+  engine.stepTick();
+  assert.equal(engine.state, GameState.NEXT_WAVE);
+  assert.equal(engine.wave, 4002);
+
+  scoreCtrl.destroy();
+});

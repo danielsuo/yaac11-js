@@ -64,6 +64,66 @@ function isWithinRange(a, b, range) {
   return dx * dx + dy * dy < range * range;
 }
 
+export const MAX_SHIELD_IMPULSE_VEL = 16;
+export const MAX_ENTITY_SPEED = 24;
+export const MAX_SHIP_SPEED = 64;
+
+export function clampSpeed(v, maxSpeed) {
+  if (!Number.isFinite(v)) return 0;
+  if (v > maxSpeed) return maxSpeed;
+  if (v < -maxSpeed) return -maxSpeed;
+  return v;
+}
+
+export function wrapEntityToroidally(obj) {
+  if (!Number.isFinite(obj.x)) obj.x = 0;
+  if (!Number.isFinite(obj.y)) obj.y = obj.height || 0;
+
+  obj.ix = Math.round(obj.x);
+  if (obj.ix < 0 || obj.ix >= VIRTUAL_WIDTH) {
+    obj.x -= Math.floor(obj.ix / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+    obj.ix = Math.round(obj.x);
+    if (obj.ix < 0) {
+      obj.x += VIRTUAL_WIDTH;
+      obj.ix = Math.round(obj.x);
+    } else if (obj.ix >= VIRTUAL_WIDTH) {
+      obj.x -= VIRTUAL_WIDTH;
+      obj.ix = Math.round(obj.x);
+    }
+  }
+
+  obj.iy = Math.round(obj.y);
+  const top = obj.iy - (obj.height || 0);
+  if (top < 0 || top >= VIRTUAL_HEIGHT) {
+    obj.y -= Math.floor(top / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
+    obj.iy = Math.round(obj.y);
+    const wrappedTop = obj.iy - (obj.height || 0);
+    if (wrappedTop < 0) {
+      obj.y += VIRTUAL_HEIGHT;
+      obj.iy = Math.round(obj.y);
+    } else if (wrappedTop >= VIRTUAL_HEIGHT) {
+      obj.y -= VIRTUAL_HEIGHT;
+      obj.iy = Math.round(obj.y);
+    }
+  }
+}
+
+export function sanitizeEntityMotion(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (obj.kind === 'ship') {
+    obj.vx = clampSpeed(obj.vx, MAX_SHIP_SPEED);
+    obj.vy = clampSpeed(obj.vy, MAX_SHIP_SPEED);
+  } else if (obj.kind === 'rock' || obj.kind === 'alien') {
+    obj.vx = clampSpeed(obj.vx, MAX_ENTITY_SPEED);
+    obj.vy = clampSpeed(obj.vy, MAX_ENTITY_SPEED);
+  } else {
+    if (!Number.isFinite(obj.vx)) obj.vx = 0;
+    if (!Number.isFinite(obj.vy)) obj.vy = 0;
+  }
+  wrapEntityToroidally(obj);
+  return obj;
+}
+
 // Euclidean distance between two entities (seg3:2e86).
 function entityDistance(a, b) {
   const dx = a.x - b.x;
@@ -819,17 +879,15 @@ export class YaacEngine {
 
   // Scroll starfield opposite Sparky's velocity scaled by depth z (seg2:39ab).
   _scrollStars(vx, vy) {
-    if (vx === 0 && vy === 0) return;
+    if (!Number.isFinite(vx) || !Number.isFinite(vy) || (vx === 0 && vy === 0)) return;
+    const svx = clampSpeed(vx, MAX_SHIP_SPEED);
+    const svy = clampSpeed(vy, MAX_SHIP_SPEED);
     for (let i = 0; i < this.stars.length; i++) {
       const st = this.stars[i];
-      let nx = st.x - vx * st.z;
-      let ny = st.y + vy * st.z;
-      while (nx < 0) nx += VIRTUAL_WIDTH;
-      while (nx >= VIRTUAL_WIDTH) nx -= VIRTUAL_WIDTH;
-      while (ny < 0) ny += VIRTUAL_HEIGHT;
-      while (ny >= VIRTUAL_HEIGHT) ny -= VIRTUAL_HEIGHT;
-      st.x = nx;
-      st.y = ny;
+      const nx = st.x - svx * st.z;
+      const ny = st.y + svy * st.z;
+      st.x = ((nx % VIRTUAL_WIDTH) + VIRTUAL_WIDTH) % VIRTUAL_WIDTH;
+      st.y = ((ny % VIRTUAL_HEIGHT) + VIRTUAL_HEIGHT) % VIRTUAL_HEIGHT;
     }
   }
 
@@ -1146,18 +1204,22 @@ export class YaacEngine {
 
   // Base TGameObj.Update (seg3:0006..0330): integrate velocity, wrap toroidally, apply friction.
   _stepMotion(obj) {
-    obj.x += obj.vx;
-    obj.ix = Math.round(obj.x);
-    if (obj.ix < 0) obj.x += VIRTUAL_WIDTH;
-    else if (obj.ix >= VIRTUAL_WIDTH) obj.x -= VIRTUAL_WIDTH;
-    obj.ix = Math.round(obj.x);
+    if (obj.kind === 'ship') {
+      obj.vx = clampSpeed(obj.vx, MAX_SHIP_SPEED);
+      obj.vy = clampSpeed(obj.vy, MAX_SHIP_SPEED);
+    } else if (obj.kind === 'rock' || obj.kind === 'alien') {
+      obj.vx = clampSpeed(obj.vx, MAX_ENTITY_SPEED);
+      obj.vy = clampSpeed(obj.vy, MAX_ENTITY_SPEED);
+    } else {
+      if (!Number.isFinite(obj.vx)) obj.vx = 0;
+      if (!Number.isFinite(obj.vy)) obj.vy = 0;
+    }
+    if (!Number.isFinite(obj.x)) obj.x = 0;
+    if (!Number.isFinite(obj.y)) obj.y = obj.height || 0;
 
+    obj.x += obj.vx;
     obj.y -= obj.vy;
-    obj.iy = Math.round(obj.y);
-    const top = obj.iy - obj.height;
-    if (top < 0) obj.y += VIRTUAL_HEIGHT;
-    else if (top >= VIRTUAL_HEIGHT) obj.y -= VIRTUAL_HEIGHT;
-    obj.iy = Math.round(obj.y);
+    wrapEntityToroidally(obj);
 
     if (obj.hasFriction) {
       const damp = 1 - this.friction;
@@ -1605,11 +1667,11 @@ export class YaacEngine {
         const r = this.rocks[i];
         if (r.dead || !circlesOverlap(s, r)) continue;
         if (shieldActive) {
-          s.vx += r.vx;
-          s.vy += r.vy;
+          s.vx = clampSpeed(s.vx + r.vx, MAX_SHIP_SPEED);
+          s.vy = clampSpeed(s.vy + r.vy, MAX_SHIP_SPEED);
           if (this.repulsorShield) {
-            r.vx -= s.vx;
-            r.vy -= s.vy;
+            r.vx = clampSpeed(r.vx - s.vx, MAX_SHIELD_IMPULSE_VEL);
+            r.vy = clampSpeed(r.vy - s.vy, MAX_SHIELD_IMPULSE_VEL);
           }
           if (this.destructoShield) {
             this._destroyRock(r, true, null);
@@ -1633,11 +1695,11 @@ export class YaacEngine {
         const a = this.aliens[i];
         if (a.dead || a.hp <= 0 || !circlesOverlap(s, a)) continue;
         if (shieldActive) {
-          s.vx += a.vx;
-          s.vy += a.vy;
+          s.vx = clampSpeed(s.vx + a.vx, MAX_SHIP_SPEED);
+          s.vy = clampSpeed(s.vy + a.vy, MAX_SHIP_SPEED);
           if (this.repulsorShield) {
-            a.vx -= s.vx;
-            a.vy -= s.vy;
+            a.vx = clampSpeed(a.vx - s.vx, MAX_SHIELD_IMPULSE_VEL);
+            a.vy = clampSpeed(a.vy - s.vy, MAX_SHIELD_IMPULSE_VEL);
           }
           if (this.destructoShield) {
             a.hp = 0;
