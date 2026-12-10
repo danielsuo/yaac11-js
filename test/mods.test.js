@@ -14,8 +14,13 @@ import {
 } from '../mods/easy-button.js';
 import {
   STOCK_MAX_SCORE,
+  BEST_SCORE_STORAGE_KEY,
   formatUnboundedScore,
   pickScoreFontSize,
+  formatRunTime,
+  computePacePtsPerMin,
+  computeMarksmanship,
+  getWaveModifiers,
   createUnboundedScoreController,
   initUnboundedScoreMod,
 } from '../mods/unbounded-score.js';
@@ -625,14 +630,18 @@ test('unbounded-score controller tracks exact BigInt score past 9,999,999 withou
   assert.equal(engine.score, 500);
 });
 
-test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9,999,999, and honors ?nomods', async () => {
-  const assets = await getAssets();
-  const engine = new YaacEngine(assets, { instantTransitions: true });
-  engine.startNewGame();
-
+function makeFakeScoreDom({
+  winWidth = 1024,
+  winHeight = 768,
+  windowRect = { left: 200, top: 145, right: 824, bottom: 623, width: 624, height: 478 },
+  dockRect = { width: 104, height: 64 },
+  touchBarRect = null,
+} = {}) {
   const makeEl = (tag) => {
     const classes = new Set();
     const attrs = new Map();
+    const listeners = new Map();
+    let blurred = 0;
     const node = {
       tagName: tag.toUpperCase(),
       id: '',
@@ -652,12 +661,26 @@ test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9
         },
         contains: (cls) => classes.has(cls),
       },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatch(type) {
+        for (const fn of listeners.get(type) || []) {
+          fn({ type, target: node, preventDefault() {}, stopPropagation() {} });
+        }
+      },
+      blur() { blurred++; },
+      get blurCount() { return blurred; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k); },
       append(...items) { node.children.push(...items); },
       appendChild(item) { node.children.push(item); return item; },
       remove() {},
-      getBoundingClientRect: () => ({ left: 200, top: 145, right: 824, bottom: 623, width: 104, height: 64 }),
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: dockRect.width, bottom: dockRect.height, ...dockRect }),
     };
     Object.defineProperty(node, 'className', {
       get: () => [...classes].join(' '),
@@ -669,19 +692,31 @@ test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9
     return node;
   };
 
+  const windowEl = makeEl('div');
+  windowEl.getBoundingClientRect = () => windowRect;
+
   const doc = {
     head: makeEl('head'),
     body: makeEl('body'),
     createElement: makeEl,
     getElementById: () => null,
+    querySelector: (sel) => (sel === '.yaac-touch-bar' && touchBarRect ? { getBoundingClientRect: () => touchBarRect } : null),
   };
   const win = {
-    innerWidth: 1024,
-    innerHeight: 768,
+    innerWidth: winWidth,
+    innerHeight: winHeight,
     addEventListener() {},
     removeEventListener() {},
   };
-  const ui = { windowEl: makeEl('div') };
+  return { doc, win, ui: { windowEl } };
+}
+
+test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9,999,999, and honors ?nomods', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+
+  const { doc, win, ui } = makeFakeScoreDom();
 
   assert.deepEqual(initMods({ engine, ui, search: '?nomods', doc, win }, [initUnboundedScoreMod]), []);
 
@@ -703,4 +738,223 @@ test('unbounded-score DOM mod renders outside #yaac-window, updates on score > 9
   assert.equal(mod.dock.classList.contains('uncapped'), false);
 
   mod.destroy();
+});
+
+test('SCORE+ live stats dashboard tracks rocks, aliens, marksmanship, shield rams, bonuses, waves, hyperspace, ship loss, and Best Score persistence', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const backingStore = new Map();
+  const fakeStorage = {
+    getItem: (k) => (backingStore.has(k) ? backingStore.get(k) : null),
+    setItem: (k, v) => { backingStore.set(k, String(v)); },
+  };
+
+  assert.equal(formatRunTime(0), '00:00');
+  assert.equal(formatRunTime(1100), '01:00'); // 1100 * 55ms = 60,500ms -> 01:00
+  assert.equal(computePacePtsPerMin(1000n, 1000), 1090n); // 1000 * 60000 / 55000 = 1090
+  assert.equal(computeMarksmanship(0, 0), 0);
+  assert.equal(computeMarksmanship(7, 3), 42);
+
+  engine.startNewGame();
+  const ctrl = createUnboundedScoreController({ engine, storage: fakeStorage });
+
+  // 1. Enemy bullet rock split (awardScore=false) MUST NOT count as player rock kill.
+  const enemyRock = engine.rocks[0];
+  engine._destroyRock(enemyRock, false, null);
+  assert.equal(ctrl.getStats().rocks.total, 0);
+
+  // 2. Player bullet kills across all 4 rock sizes (64 -> 48 -> 32 -> 24) + Destructo Shield ram kill.
+  engine.rocks = [];
+  const r64 = engine.spawnRock(64, 100, 100, 0, 0);
+  const fakeBullet = { alive: true };
+  engine._destroyRock(r64, true, fakeBullet); // +1 64x64 (bullet)
+  assert.equal(ctrl.getStats().rocks[64], 1);
+  assert.equal(ctrl.getStats().combat.bulletKills, 1);
+
+  const r48 = engine.rocks.find((r) => r.size === 48);
+  engine._destroyRock(r48, true, null); // +1 48x48 (Destructo Shield ram)
+  assert.equal(ctrl.getStats().rocks[48], 1);
+  assert.equal(ctrl.getStats().combat.shieldRamKills, 1);
+
+  const r32 = engine.rocks.find((r) => r.size === 32);
+  engine._destroyRock(r32, true, fakeBullet); // +1 32x32 (bullet)
+  const r24 = engine.rocks.find((r) => r.size === 24);
+  engine._destroyRock(r24, true, fakeBullet); // +1 24x24 (bullet)
+
+  let st = ctrl.getStats();
+  assert.equal(st.rocks.total, 4);
+  assert.equal(st.rocks[64], 1);
+  assert.equal(st.rocks[48], 1);
+  assert.equal(st.rocks[32], 1);
+  assert.equal(st.rocks[24], 1);
+  assert.equal(st.combat.bulletKills, 3);
+  assert.equal(st.combat.shieldRamKills, 1);
+
+  // 3. Player bullets fired, hits, marksmanship %, and alien kills (Wimpy bullet, Miner ram, Hefty bullet).
+  engine.startNewGame();
+  engine.rocks = [];
+  engine.fireballs = [];
+  engine.aliens = [];
+  engine.tick = engine.respawnEndTick + 10;
+
+  // Wimpy at (200, 200) -> sprite center is (216, 184).
+  const aWimpy = engine.spawnAlien(AlienKind.WIMPY, 200, 200, 0, 0);
+  aWimpy.hp = 1;
+  engine._spawnPlayerBullet(216, 184, 0, 0); // 1 fired (hit)
+  engine._spawnPlayerBullet(50, 50, 0, 0);   // 2 fired (miss)
+  engine._updateBullets();
+  engine._updateAliens();
+
+  // Miner killed by Destructo Shield ram (same center as ship):
+  const aMiner = engine.spawnAlien(AlienKind.MINER, engine.ship.x, engine.ship.y, 0, 0);
+  aMiner.hp = 1;
+  engine.shlCur = 100;
+  engine.destructoShield = true;
+  engine.input.shield.held = true;
+  engine._updateShip();
+  engine._updateAliens();
+  engine.input.shield.held = false;
+
+  // Hefty killed by bullet at (420, 260) -> center (436, 244):
+  const aHefty = engine.spawnAlien(AlienKind.HEFTY, 420, 260, 0, 0);
+  aHefty.hp = 1;
+  engine._spawnPlayerBullet(436, 244, 0, 0); // 3 fired (hit)
+  engine._updateBullets();
+  engine._updateAliens();
+
+  st = ctrl.getStats();
+  assert.equal(st.aliens.total, 3);
+  assert.equal(st.aliens.wimpy, 1);
+  assert.equal(st.aliens.miner, 1);
+  assert.equal(st.aliens.hefty, 1);
+  assert.equal(st.combat.bulletsFired, 3);
+  assert.equal(st.combat.bulletsHit, 2);
+  assert.equal(st.combat.marksmanship, 66); // trunc(200/3)
+  assert.equal(st.combat.bulletKills, 2);
+  assert.equal(st.combat.shieldRamKills, 1);
+
+  // 4. Bonuses (Engine, Weapon, Shield, Extra Ship), Hyperspace, Ship loss, Wave clear & Modifiers.
+  engine.applyBonusPickup(BonusKind.ENGINE, { extraShip: false, choice: 1 }); // Engine
+  engine.applyBonusPickup(BonusKind.WEAPON, { extraShip: false, choice: 1 }); // Weapon
+  engine.applyBonusPickup(BonusKind.SHIELD, { extraShip: false, choice: 1 }); // Shield
+  engine.applyBonusPickup(BonusKind.SHIELD, { extraShip: true });             // Extra Ship!
+  st = ctrl.getStats();
+  assert.equal(st.bonuses.total, 4);
+  assert.equal(st.bonuses.engine, 1);
+  assert.equal(st.bonuses.weapon, 1);
+  assert.equal(st.bonuses.shield, 2);
+  assert.equal(st.bonuses.extraShip, 1);
+
+  // Hyperspace jump:
+  engine.engCur = 100;
+  engine.input.hyper.edge = true;
+  engine.stepTick();
+  assert.equal(ctrl.getStats().hyperspaceJumps, 1);
+
+  // Ship loss:
+  engine.ship.hp = 0;
+  engine._updateShip();
+  assert.equal(ctrl.getStats().shipsLost, 1);
+
+  // Clear wave -> wave increments 1 -> 2, wavesCleared = 1; check wave 3 modifier FAST ROCKS.
+  engine.shipDead = false;
+  engine.gameOverPending = false;
+  engine.rocks = [];
+  engine.fireballs = [];
+  engine.wave = 2; // next clear sets wave = 3 (FAST ROCKS)
+  engine.stepTick(); // enters NEXT_WAVE -> wavesCleared = 1
+  assert.equal(ctrl.getStats().wavesCleared, 1);
+  engine.stepTick(); // initializes wave 3
+  assert.equal(ctrl.getStats().wave, 3);
+  assert.deepEqual(getWaveModifiers(engine), ['FAST ROCKS']);
+  assert.ok(ctrl.getStats().peakRocks >= engine.rocks.length);
+  assert.ok(ctrl.getStats().playTicks >= 2);
+
+  // 5. Best Score persists in localStorage across startNewGame while run stats reset to zero.
+  engine.addScore(12000000);
+  assert.equal(ctrl.getBestScore() >= 12000000n, true);
+  assert.equal(backingStore.get(BEST_SCORE_STORAGE_KEY), ctrl.getBestScore().toString());
+
+  engine.startNewGame();
+  const afterReset = ctrl.getStats();
+  assert.equal(afterReset.score, 0n);
+  assert.equal(afterReset.bestScore >= 12000000n, true);
+  assert.equal(afterReset.rocks.total, 0);
+  assert.equal(afterReset.aliens.total, 0);
+  assert.equal(afterReset.combat.bulletsFired, 0);
+  assert.equal(afterReset.bonuses.total, 0);
+  assert.equal(afterReset.wavesCleared, 0);
+  assert.equal(afterReset.shipsLost, 0);
+  assert.equal(afterReset.hyperspaceJumps, 0);
+
+  // Fresh controller on same localStorage remembers persisted Best Score.
+  ctrl.destroy();
+  const ctrl2 = createUnboundedScoreController({ engine, storage: fakeStorage });
+  assert.equal(ctrl2.getBestScore() >= 12000000n, true);
+  ctrl2.destroy();
+});
+
+test('SCORE+ DOM dashboard toggles collapse via button or header, anchors portrait expanded below #game-window, and isolates fade-out peakRocks + sanitized load', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+
+  const { doc, win, ui } = makeFakeScoreDom({
+    winWidth: 1280,
+    winHeight: 800,
+    windowRect: { left: 260, top: 145, right: 900, bottom: 623, width: 640, height: 478 },
+    dockRect: { width: 184, height: 320 },
+  });
+
+  const mod = initUnboundedScoreMod({ engine, ui, doc, win, storage: null });
+  // Desktop starts expanded.
+  assert.equal(mod.isCollapsed(), false);
+  assert.equal(mod.toggleBtn.textContent, '−');
+
+  // Toggle collapses via button and blurs focus (Spacebar safety).
+  mod.toggleBtn.dispatch('click');
+  assert.equal(mod.isCollapsed(), true);
+  assert.equal(mod.toggleBtn.textContent, '+');
+  assert.equal(mod.toggleBtn.blurCount, 1);
+
+  // Clicking the header also expands/collapses cleanly.
+  mod.header.dispatch('click');
+  assert.equal(mod.isCollapsed(), false);
+  assert.equal(mod.toggleBtn.textContent, '−');
+
+  mod.destroy();
+
+  // Touch portrait defaults collapsed and anchors expanded below #game-window when space allows.
+  const port = makeFakeScoreDom({
+    winWidth: 390,
+    winHeight: 844,
+    windowRect: { left: 5, top: 48, right: 385, bottom: 339, width: 380, height: 291 },
+    dockRect: { width: 336, height: 215 },
+    touchBarRect: { left: 105, top: 656, right: 285, bottom: 690, width: 180, height: 34 },
+  });
+  port.doc.body.classList.toggle('yaac-touch-portrait', true);
+  const touchMod = initUnboundedScoreMod({ engine, ui: port.ui, doc: port.doc, win: port.win, storage: null });
+  assert.equal(touchMod.isCollapsed(), true);
+  assert.equal(touchMod.toggleBtn.textContent, '+');
+  touchMod.header.dispatch('click');
+  assert.equal(touchMod.isCollapsed(), false);
+  assert.equal(touchMod.dock.style.top, '345px');
+  touchMod.destroy();
+
+  // Non-instant fade-out must not leak old rocks into peakRocks, and loadSavedGame uses sanitized score.
+  const fadeEngine = new YaacEngine(assets, { instantTransitions: false });
+  const fadeCtrl = createUnboundedScoreController({ engine: fadeEngine, storage: null });
+  fadeEngine.fadeLevel = 64;
+  fadeEngine.rocks = Array.from({ length: 12 }, () => ({ dead: false }));
+  fadeEngine.state = GameState.PLAYING;
+  fadeEngine.startNewGame();
+  assert.equal(fadeEngine.state, GameState.START_NEW_FADE_OUT);
+  fadeEngine.stepTick();
+  assert.equal(fadeEngine.state, GameState.START_NEW_FADE_OUT);
+  assert.equal(fadeCtrl.getStats().peakRocks, 0);
+
+  const rawSave = { ...fadeEngine.exportSaveData(), score: -500 };
+  fadeEngine.loadSavedGame(rawSave, 'slot1');
+  assert.equal(fadeCtrl.getScore(), 0n);
+  fadeCtrl.destroy();
 });
