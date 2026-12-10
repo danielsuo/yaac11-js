@@ -96,6 +96,31 @@ export function getWaveModifiers(engine) {
   return mods;
 }
 
+// Exact total kills remaining for each rock tier (src/engine.js:927-937):
+// 24 -> 0 children (1); 32 -> 2x24 (3); 48 -> 32+24 (5); 64 -> 48+32+24 (10).
+export const ROCK_REMAINING_KILLS = Object.freeze({
+  64: 10,
+  48: 5,
+  32: 3,
+  24: 1,
+});
+
+export function computeRocksLeft(engine) {
+  const list = Array.isArray(engine?.rocks) ? engine.rocks : null;
+  if (!list || list.length === 0) {
+    return { live: 0, total: 0 };
+  }
+  let live = 0;
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r || r.dead) continue;
+    live++;
+    total += ROCK_REMAINING_KILLS[r.size] || 1;
+  }
+  return { live, total };
+}
+
 export function formatCompactScore(value) {
   const safe = toNonNegativeBigInt(value);
   if (safe < 1000n) return safe.toString();
@@ -809,6 +834,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       playTicks: counters.playTicks,
       runTime: formatRunTime(counters.playTicks),
       peakRocks: counters.peakRocks,
+      rocksLeft: computeRocksLeft(engine),
       shipsLost: counters.shipsLost,
       hyperspaceJumps: counters.hyperspaceJumps,
       startWaveOffset: counters.startWaveOffset || 1,
@@ -899,10 +925,16 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
         pendingStartWave = null;
         pendingFullRestore = null;
       }
-      resetRun(0n, { includePeakRocks: false });
-      const res = origStartNewGame(...args);
-      if (engine?.state === GameState.PLAYING) {
-        counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+      stepDepth++;
+      let res;
+      try {
+        resetRun(0n, { includePeakRocks: false });
+        res = origStartNewGame(...args);
+        if (engine?.state === GameState.PLAYING) {
+          counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+        }
+      } finally {
+        stepDepth--;
       }
       emit();
       return res;
@@ -912,34 +944,40 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   if (origSetupNewGame) {
     engine._setupNewGame = function wrappedSetupNewGame(...args) {
       pendingFullRestore = null;
-      resetRun(0n, { includePeakRocks: false });
-      const res = origSetupNewGame(...args);
-      if (pendingStartWave !== null && pendingStartWave >= 1) {
-        const waveN = pendingStartWave;
-        pendingStartWave = null;
-        const baseline = computeWaveStartBaseline(waveN);
-        score = baseline.score;
-        if (origSetScore) {
-          origSetScore(baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score));
-        } else {
-          engine.score = baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score);
+      stepDepth++;
+      let res;
+      try {
+        resetRun(0n, { includePeakRocks: false });
+        res = origSetupNewGame(...args);
+        if (pendingStartWave !== null && pendingStartWave >= 1) {
+          const waveN = pendingStartWave;
+          pendingStartWave = null;
+          const baseline = computeWaveStartBaseline(waveN);
+          score = baseline.score;
+          if (origSetScore) {
+            origSetScore(baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score));
+          } else {
+            engine.score = baseline.score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(baseline.score);
+          }
+          engine.scoreDirty = baseline.score > 0n;
+          engine.wave = waveN;
+          if (origInitWave) {
+            origInitWave(waveN);
+          }
+          if (typeof engine.renderPlayfield === 'function') {
+            engine.renderPlayfield();
+          }
+          counters = createEmptyRunCounters();
+          counters.wavesCleared = baseline.wavesCleared;
+          counters.startWaveOffset = waveN;
+          counters.startBaselineScore = baseline.score;
+          counters.rocks = { ...baseline.rocks };
         }
-        engine.scoreDirty = baseline.score > 0n;
-        engine.wave = waveN;
-        if (origInitWave) {
-          origInitWave(waveN);
-        }
-        if (typeof engine.renderPlayfield === 'function') {
-          engine.renderPlayfield();
-        }
-        counters = createEmptyRunCounters();
-        counters.wavesCleared = baseline.wavesCleared;
-        counters.startWaveOffset = waveN;
-        counters.startBaselineScore = baseline.score;
-        counters.rocks = { ...baseline.rocks };
+        counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
+        if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
+      } finally {
+        stepDepth--;
       }
-      counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
-      if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
       emit();
       return res;
     };
@@ -1029,8 +1067,14 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
 
   if (origInitWave) {
     engine._initWave = function wrappedInitWave(...args) {
-      const res = origInitWave(...args);
-      counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+      stepDepth++;
+      let res;
+      try {
+        res = origInitWave(...args);
+        counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+      } finally {
+        stepDepth--;
+      }
       emit();
       return res;
     };
@@ -1040,13 +1084,15 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     engine.spawnRock = function wrappedSpawnRock(...args) {
       const rock = origSpawnRock(...args);
       counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+      emit();
       return rock;
     };
   }
 
   if (origDestroyRock) {
     engine._destroyRock = function wrappedDestroyRock(rock, awardScore, impactSource = null) {
-      const eligible = Boolean(rock && !rock.dead && awardScore);
+      const wasAlive = Boolean(rock && !rock.dead);
+      const eligible = Boolean(wasAlive && awardScore);
       const size = rock?.size;
       const res = origDestroyRock(rock, awardScore, impactSource);
       if (eligible && rock?.dead) {
@@ -1059,6 +1105,8 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
         } else {
           counters.combat.shieldRamKills++;
         }
+        emit();
+      } else if (wasAlive && rock?.dead) {
         emit();
       }
       return res;
@@ -1911,8 +1959,19 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   const waveRow = makeRow('Wave / Clr', '0 / 0');
   const shipHyperRow = makeRow('Lost / Hyp', '0 / 0');
   const peakRocksRow = makeRow('Peak Rocks', '0');
+  const rocksLeftRow = makeRow('Rocks Left', '0 / 0');
+  rocksLeftRow.row.title = 'On-screen rocks / total rock kills remaining in wave (64=10, 48=5, 32=3, 24=1)';
   const modsWrap = makeEl('div', 'yaac-score-mods');
-  runGroup.append(runHdr, bestRow.row, paceRow.row, waveRow.row, shipHyperRow.row, peakRocksRow.row, modsWrap);
+  runGroup.append(
+    runHdr,
+    bestRow.row,
+    paceRow.row,
+    waveRow.row,
+    shipHyperRow.row,
+    peakRocksRow.row,
+    rocksLeftRow.row,
+    modsWrap,
+  );
 
   // Group 2: Rocks Destroyed (64 / 48 / 32 / 24)
   const rocksGroup = makeEl('div', 'yaac-score-group yaac-score-group-rocks');
@@ -2128,6 +2187,8 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     setText(waveRow.val, `${formatCount(stats.wave)} / ${formatCount(stats.wavesCleared)}`);
     setText(shipHyperRow.val, `${formatCount(stats.shipsLost)} / ${formatCount(stats.hyperspaceJumps)}`);
     setText(peakRocksRow.val, formatCount(stats.peakRocks));
+    const rl = stats.rocksLeft || { live: 0, total: 0 };
+    setText(rocksLeftRow.val, `${formatCount(rl.live)} / ${formatCount(rl.total)}`);
 
     const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
     const modsKey = `${startOffset}|${stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD'}`;

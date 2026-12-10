@@ -25,6 +25,8 @@ import {
   computePacePtsPerMin,
   computeMarksmanship,
   computeWaveStartBaseline,
+  ROCK_REMAINING_KILLS,
+  computeRocksLeft,
   parseFullSavePayload,
   restoreFullSaveState,
   getWaveModifiers,
@@ -1432,4 +1434,71 @@ test('window-manager regression: expanded header click vs dblclick re-dock, shor
 
   scoreMod.destroy();
   easyMod.destroy();
+});
+
+test('SCORE+ Rocks Left tracks live on-screen rocks and exact total wave kills remaining across normal, Wave 2015, BABY ROCKS, and clear', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const dom = makeFakeScoreDom({ winWidth: 853, winHeight: 964 });
+  const mod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  assert.deepEqual(ROCK_REMAINING_KILLS, { 64: 10, 48: 5, 32: 3, 24: 1 });
+  const runGroup = mod.statsEl.children[0];
+  const rocksLeftRow = runGroup.children[6];
+  assert.equal(rocksLeftRow.children[0].textContent, 'Rocks Left');
+
+  // 1) Title screen -> 0 / 0.
+  assert.deepEqual(computeRocksLeft(engine), { live: 0, total: 0 });
+  assert.equal(rocksLeftRow.children[1].textContent, '0 / 0');
+
+  // 2) Single size-64 rock -> 1 / 10; split 64 -> [48, 32, 24] = 3 / 9; split 48 -> 4 / 8; clear -> 0 / 0.
+  engine.startNewGame();
+  engine.rocks = [];
+  const r64 = engine.spawnRock(64, 100, 100, 1, 0);
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1, total: 10 });
+  assert.equal(rocksLeftRow.children[1].textContent, '1 / 10');
+
+  engine._destroyRock(r64, true);
+  engine._compact(engine.rocks);
+  mod.controller.syncFromEngine();
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 3, total: 9 });
+  assert.equal(rocksLeftRow.children[1].textContent, '3 / 9');
+
+  const r48 = engine.rocks.find((r) => r.size === 48);
+  engine._destroyRock(r48, true);
+  engine._compact(engine.rocks);
+  mod.controller.syncFromEngine();
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 4, total: 8 });
+  assert.equal(rocksLeftRow.children[1].textContent, '4 / 8');
+
+  // 3) Wave 2015 -> 1,010 size-64 rocks => 1,010 / 10,100 (comma-formatted, zero ellipsis).
+  mod.controller.startAtWave(2015);
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1010, total: 10100 });
+  assert.equal(rocksLeftRow.children[1].textContent, '1,010 / 10,100');
+
+  // 4) Wave 2000 (BABY ROCKS) -> 5,015 size-24 rocks => 5,015 / 5,015, batched in O(N) with a single emit.
+  let batchEmits = 0;
+  const batchEngine = new YaacEngine(assets, { instantTransitions: true });
+  const batchCtrl = createUnboundedScoreController({
+    engine: batchEngine,
+    storage: null,
+    onChange: () => { batchEmits++; },
+  });
+  batchCtrl.startAtWave(2000);
+  assert.equal(batchEmits, 1, `startAtWave(2000) must batch 5,015 spawnRock calls into 1 emit (got ${batchEmits})`);
+  batchCtrl.destroy();
+
+  mod.controller.startAtWave(2000);
+  assert.equal(engine.babyRocks, true);
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 5015, total: 5015 });
+  assert.equal(rocksLeftRow.children[1].textContent, '5,015 / 5,015');
+
+  // 5) Wave clear -> 0 / 0.
+  engine.rocks.length = 0;
+  engine.fireballs.length = 0;
+  engine.stepTick();
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 0, total: 0 });
+  assert.equal(rocksLeftRow.children[1].textContent, '0 / 0');
+
+  mod.destroy();
 });
