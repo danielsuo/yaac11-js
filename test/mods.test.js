@@ -30,6 +30,8 @@ import {
   pickScoreFontSize,
   formatRunTime,
   computePacePtsPerMin,
+  computeRocksPerSec,
+  formatRatePerSec,
   computeMarksmanship,
   computeWaveStartBaseline,
   ROCK_REMAINING_KILLS,
@@ -790,6 +792,12 @@ test('SCORE+ live stats dashboard tracks rocks, aliens, marksmanship, shield ram
   assert.equal(formatRunTime(0), '00:00');
   assert.equal(formatRunTime(1100), '01:00'); // 1100 * 55ms = 60,500ms -> 01:00
   assert.equal(computePacePtsPerMin(1000n, 1000), 1090n); // 1000 * 60000 / 55000 = 1090
+  assert.equal(computeRocksPerSec(0, 0), 0);
+  assert.equal(computeRocksPerSec(0, 100), 0);
+  assert.ok(Math.abs(computeRocksPerSec(110, 1000) - 2) < 1e-9); // 110 / 55s = 2.0/s
+  assert.equal(formatRatePerSec(0), '0.0');
+  assert.equal(formatRatePerSec(103.74), '103.7');
+  assert.equal(formatRatePerSec(1234.56), '1,234.6');
   assert.equal(computeMarksmanship(0, 0), 0);
   assert.equal(computeMarksmanship(7, 3), 42);
 
@@ -1052,15 +1060,20 @@ test('SCORE+ Start at Wave N matches wave rock-split math & initializes exact wa
   assert.equal(ctrl.getStats().wavesCleared, 11);
   assert.equal(ctrl.getStats().peakRocks, 45);
   assert.equal(ctrl.getStats().startBaselineScore, w12Base.score);
+  assert.equal(ctrl.getStats().startBaselineRocks, w12Base.rocks.total);
   assert.equal(ctrl.getBestScore(), 2500n, 'unearned wave-start baseline must not overwrite Best Score');
   assert.equal(backing.get(BEST_SCORE_STORAGE_KEY), '2500');
   assert.equal(ctrl.getStats().pacePtsPerMin, 0n, 'unearned baseline must not spike Pace at t=0');
+  assert.equal(ctrl.getStats().rocksPerSec, 0, 'unearned baseline must not spike Rocks/s at t=0');
 
-  // Earning 3000 real points in Wave 12 advances Pace & updates Best Score from earned delta (3000 > 2500).
+  // Earning 3000 real points and 1 real rock kill (+250 BABY ROCKS) in Wave 12 advances Pts/m & Rocks/s from earned deltas only!
   engine.stepTick();
   engine.addScore(3000);
+  engine._destroyRock(engine.rocks[0], true, { alive: true });
   assert.equal(ctrl.getStats().pacePtsPerMin > 0n, true);
-  assert.equal(ctrl.getBestScore(), 3000n);
+  assert.equal(ctrl.getStats().earnedRocks, 1);
+  assert.ok(Math.abs(ctrl.getStats().rocksPerSec - (1000 / 55)) < 1e-6);
+  assert.equal(ctrl.getBestScore(), 3250n);
   assert.ok(hudSyncs >= 1);
 
   // Direct native engine.startNewGame() clears any pendingStartWave on fade-out.
@@ -1232,7 +1245,23 @@ test('SCORE+ full-state save/load slots & JSON export/import preserve exact enti
   assert.equal(keyStopped, true);
   assert.equal(engine2.wave, 8);
   assert.equal(engine2.babyRocks, true);
-  assert.equal(mod.controller.getScore(), computeWaveStartBaseline(8).score);
+
+  // Verify startBaselineRocks + earnedRocks + rocksPerSec survive Save/Load across slots.
+  const w8Base = computeWaveStartBaseline(8);
+  engine2.stepTick();
+  engine2._destroyRock(engine2.rocks[0], true, { alive: true });
+  assert.equal(mod.controller.getStats().startBaselineRocks, w8Base.rocks.total);
+  assert.equal(mod.controller.getStats().earnedRocks, 1);
+  const saveW8 = mod.controller.saveSlot(2);
+  assert.equal(saveW8.ok, true);
+  assert.equal(saveW8.payload.telemetry.startBaselineRocks, w8Base.rocks.total);
+  engine2.startNewGame();
+  assert.equal(mod.controller.getStats().startBaselineRocks, 0);
+  assert.equal(mod.controller.loadSlot(2).ok, true);
+  assert.equal(mod.controller.getStats().startBaselineRocks, w8Base.rocks.total);
+  assert.equal(mod.controller.getStats().earnedRocks, 1);
+  assert.ok(mod.controller.getStats().rocksPerSec > 0);
+  assert.equal(mod.controller.getScore(), w8Base.score + 250n);
 
   // Clicking Start button with Wave 11 launches BONUS-O-RAMA cleanly.
   waveInput.value = '11';
@@ -1353,21 +1382,30 @@ test('SCORE+ formats Wave 2000+ large counts with commas (zero truncation class)
   const rocksGroup = mod.statsEl.children[1];
   const rocksHdrTotal = rocksGroup.children[0].children[1];
   const rock64Val = rocksGroup.children[1].children[0].children[1];
+  const rock64Left = rocksGroup.children[1].children[0].children[2];
+  const rock24Left = rocksGroup.children[1].children[3].children[2];
   const w2k = computeWaveStartBaseline(2000);
   assert.equal(rocksHdrTotal.textContent, formatCount(w2k.rocks.total));
   assert.equal(rocksHdrTotal.textContent, '8,794,985');
   assert.equal(rock64Val.textContent, formatCount(w2k.rocks[64]));
   assert.equal(rock64Val.textContent, '754,000');
+  assert.equal(rock64Left.textContent, 'Left: 0');
+  assert.equal(rock24Left.textContent, 'Left: 5,015');
 
-  // Clear wave 2000 -> wave 2001 clears transient "Started W2,000" message and formats 2,001 / 2,000 cleanly!
+  // Clear wave 2000 -> wave 2001 clears transient "Started W2,000" message, spawns 1,003 size-64 rocks, and formats 2,001 / 2,000 cleanly!
   engine.rocks.length = 0;
   engine.aliens.length = 0;
-  engine.stepTick();
+  engine.stepTick(); // NEXT_WAVE (wave = 2001)
+  engine.stepTick(); // initializes wave 2001 (1,003 size-64 rocks)
   assert.equal(engine.wave, 2001);
   assert.equal(saveMsg.textContent, '');
   const runGroup = mod.statsEl.children[0];
-  const waveClrVal = runGroup.children[3].children[1];
-  assert.equal(waveClrVal.textContent, '2,001 / 2,000');
+  const findRunVal = (label) => runGroup.children.find((el) => el.children?.[0]?.textContent === label)?.children?.[1];
+  assert.equal(findRunVal('Pts/m').textContent, '0/m');
+  assert.equal(findRunVal('Rocks/s').textContent, '0.0/s');
+  assert.equal(findRunVal('Wave / Clr').textContent, '2,001 / 2,000');
+  assert.equal(rock64Left.textContent, 'Left: 1,003');
+  assert.equal(rock24Left.textContent, 'Left: 0');
 
   mod.destroy();
 });
@@ -1463,37 +1501,70 @@ test('SCORE+ Rocks Left tracks live on-screen rocks and exact total wave kills r
 
   assert.deepEqual(ROCK_REMAINING_KILLS, { 64: 10, 48: 5, 32: 3, 24: 1 });
   const runGroup = mod.statsEl.children[0];
-  const rocksLeftRow = runGroup.children[6];
-  assert.equal(rocksLeftRow.children[0].textContent, 'Rocks Left');
+  const findRunRow = (label) => runGroup.children.find((el) => el.children?.[0]?.textContent === label);
+  const ptsRateRow = findRunRow('Pts/m');
+  const rocksRateRow = findRunRow('Rocks/s');
+  const rocksLeftRow = findRunRow('Rocks Left');
+  const rocksGrid = mod.statsEl.children[1].children[1];
+  const leftSub = (idx) => rocksGrid.children[idx].children[2];
+  assert.ok(ptsRateRow);
+  assert.ok(rocksRateRow);
+  assert.ok(rocksLeftRow);
 
-  // 1) Title screen -> 0 / 0.
-  assert.deepEqual(computeRocksLeft(engine), { live: 0, total: 0 });
+  // 1) Title screen -> 0 / 0 and per-size bySize all 0.
+  assert.deepEqual(computeRocksLeft(engine), { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } });
   assert.equal(rocksLeftRow.children[1].textContent, '0 / 0');
+  assert.equal(ptsRateRow.children[1].textContent, '0/m');
+  assert.equal(rocksRateRow.children[1].textContent, '0.0/s');
+  assert.equal(leftSub(0).textContent, 'Left: 0');
+  assert.equal(leftSub(1).textContent, 'Left: 0');
+  assert.equal(leftSub(2).textContent, 'Left: 0');
+  assert.equal(leftSub(3).textContent, 'Left: 0');
 
   // 2) Single size-64 rock -> 1 / 10; split 64 -> [48, 32, 24] = 3 / 9; split 48 -> 4 / 8; clear -> 0 / 0.
   engine.startNewGame();
   engine.rocks = [];
   const r64 = engine.spawnRock(64, 100, 100, 1, 0);
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1, total: 10 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1, total: 10, bySize: { 64: 1, 48: 0, 32: 0, 24: 0 } });
   assert.equal(rocksLeftRow.children[1].textContent, '1 / 10');
+  assert.equal(leftSub(0).textContent, 'Left: 1');
 
   engine._destroyRock(r64, true);
   engine._compact(engine.rocks);
   mod.controller.syncFromEngine();
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 3, total: 9 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 3, total: 9, bySize: { 64: 0, 48: 1, 32: 1, 24: 1 } });
   assert.equal(rocksLeftRow.children[1].textContent, '3 / 9');
+  assert.equal(leftSub(0).textContent, 'Left: 0');
+  assert.equal(leftSub(1).textContent, 'Left: 1');
+  assert.equal(leftSub(2).textContent, 'Left: 1');
+  assert.equal(leftSub(3).textContent, 'Left: 1');
 
   const r48 = engine.rocks.find((r) => r.size === 48);
   engine._destroyRock(r48, true);
   engine._compact(engine.rocks);
   mod.controller.syncFromEngine();
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 4, total: 8 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 4, total: 8, bySize: { 64: 0, 48: 0, 32: 2, 24: 2 } });
   assert.equal(rocksLeftRow.children[1].textContent, '4 / 8');
+  assert.equal(leftSub(1).textContent, 'Left: 0');
+  assert.equal(leftSub(2).textContent, 'Left: 2');
+  assert.equal(leftSub(3).textContent, 'Left: 2');
 
-  // 3) Wave 2015 -> 1,010 size-64 rocks => 1,010 / 10,100 (comma-formatted, zero ellipsis).
+  // 3) Wave 2015 -> 1,010 size-64 rocks => 1,010 / 10,100 (comma-formatted, zero ellipsis) + earned-only rates.
   mod.controller.startAtWave(2015);
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1010, total: 10100 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 1010, total: 10100, bySize: { 64: 1010, 48: 0, 32: 0, 24: 0 } });
   assert.equal(rocksLeftRow.children[1].textContent, '1,010 / 10,100');
+  assert.equal(leftSub(0).textContent, 'Left: 1,010');
+  assert.equal(rocksRateRow.children[1].textContent, '0.0/s', 'baseline wave rocks must not inflate Rocks/s');
+  assert.equal(ptsRateRow.children[1].textContent, '0/m', 'baseline wave score must not inflate Pts/m');
+
+  // Step 20 ticks (1.1s) and kill 1 size-64 rock -> 1 earned kill => 0.9/s, 25 earned pts => 1,363/m.
+  for (let i = 0; i < 19; i++) engine.stepTick();
+  const w2015Rock = engine.rocks.find((r) => r.size === 64 && !r.dead);
+  engine._destroyRock(w2015Rock, true, { alive: true });
+  engine.stepTick();
+  assert.equal(mod.controller.getStats().earnedRocks, 1);
+  assert.equal(rocksRateRow.children[1].textContent, '0.9/s');
+  assert.equal(ptsRateRow.children[1].textContent, '1,363/m');
 
   // 4) Wave 2000 (BABY ROCKS) -> 5,015 size-24 rocks => 5,015 / 5,015, batched in O(N) with a single emit.
   let batchEmits = 0;
@@ -1509,15 +1580,18 @@ test('SCORE+ Rocks Left tracks live on-screen rocks and exact total wave kills r
 
   mod.controller.startAtWave(2000);
   assert.equal(engine.babyRocks, true);
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 5015, total: 5015 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 5015, total: 5015, bySize: { 64: 0, 48: 0, 32: 0, 24: 5015 } });
   assert.equal(rocksLeftRow.children[1].textContent, '5,015 / 5,015');
+  assert.equal(leftSub(0).textContent, 'Left: 0');
+  assert.equal(leftSub(3).textContent, 'Left: 5,015');
 
   // 5) Wave clear -> 0 / 0.
   engine.rocks.length = 0;
   engine.fireballs.length = 0;
   engine.stepTick();
-  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 0, total: 0 });
+  assert.deepEqual(mod.controller.getStats().rocksLeft, { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } });
   assert.equal(rocksLeftRow.children[1].textContent, '0 / 0');
+  assert.equal(leftSub(3).textContent, 'Left: 0');
 
   mod.destroy();
 });

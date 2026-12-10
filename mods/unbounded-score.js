@@ -81,6 +81,20 @@ export function computePacePtsPerMin(score, playTicks) {
   return (safeScore * 60000n) / elapsedMs;
 }
 
+export function computeRocksPerSec(earnedRocks, playTicks) {
+  const safeRocks = Math.max(0, Math.trunc(Number(earnedRocks) || 0));
+  const safeTicks = Math.max(0, Math.trunc(Number(playTicks) || 0));
+  if (safeRocks <= 0 || safeTicks <= 0) return 0;
+  return (safeRocks * 1000) / (safeTicks * TICK_MS);
+}
+
+export function formatRatePerSec(rate) {
+  const safe = Number(rate);
+  const clamped = Number.isFinite(safe) && safe > 0 ? safe : 0;
+  const [intPart, decPart] = clamped.toFixed(1).split('.');
+  return `${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${decPart}`;
+}
+
 export function computeMarksmanship(bulletsFired, bulletsHit) {
   const fired = Math.max(0, Math.trunc(Number(bulletsFired) || 0));
   const hits = Math.max(0, Math.trunc(Number(bulletsHit) || 0));
@@ -107,9 +121,10 @@ export const ROCK_REMAINING_KILLS = Object.freeze({
 });
 
 export function computeRocksLeft(engine) {
+  const bySize = { 64: 0, 48: 0, 32: 0, 24: 0 };
   const list = Array.isArray(engine?.rocks) ? engine.rocks : null;
   if (!list || list.length === 0) {
-    return { live: 0, total: 0 };
+    return { live: 0, total: 0, bySize };
   }
   let live = 0;
   let total = 0;
@@ -117,9 +132,13 @@ export function computeRocksLeft(engine) {
     const r = list[i];
     if (!r || r.dead) continue;
     live++;
-    total += ROCK_REMAINING_KILLS[r.size] || 1;
+    const sz = r.size;
+    if (sz === 64 || sz === 48 || sz === 32 || sz === 24) {
+      bySize[sz]++;
+    }
+    total += ROCK_REMAINING_KILLS[sz] || 1;
   }
-  return { live, total };
+  return { live, total, bySize };
 }
 
 export function formatCompactScore(value) {
@@ -448,6 +467,12 @@ export function parseFullSavePayload(raw) {
   engineState.wpnCur = Math.min(engineState.wpnMax, engineState.wpnCur);
   engineState.shlCur = Math.min(engineState.shlMax, engineState.shlCur);
 
+  const startWaveOffset = intRange(tel.startWaveOffset, 1, MAX_START_WAVE, 1);
+  const rocksTotal = intRange(tel.rocks?.total, 0, 1e12, 0);
+  const startBaselineRocks = tel.startBaselineRocks !== undefined && tel.startBaselineRocks !== null
+    ? intRange(tel.startBaselineRocks, 0, 1e12, 0)
+    : (startWaveOffset > 1 ? Math.min(rocksTotal, computeWaveStartBaseline(startWaveOffset).rocks.total) : 0);
+
   const telemetry = {
     score: score.toString(),
     playTicks: intRange(tel.playTicks, 0, 1e9, 0),
@@ -455,10 +480,11 @@ export function parseFullSavePayload(raw) {
     peakRocks: intRange(tel.peakRocks, 0, 1e9, engineState.rocks.length),
     shipsLost: intRange(tel.shipsLost, 0, 1e9, 0),
     hyperspaceJumps: intRange(tel.hyperspaceJumps, 0, 1e9, 0),
-    startWaveOffset: intRange(tel.startWaveOffset, 1, MAX_START_WAVE, 1),
+    startWaveOffset,
     startBaselineScore: toNonNegativeBigInt(tel.startBaselineScore).toString(),
+    startBaselineRocks,
     rocks: {
-      total: intRange(tel.rocks?.total, 0, 1e12, 0),
+      total: rocksTotal,
       64: intRange(tel.rocks?.[64], 0, 1e12, 0),
       48: intRange(tel.rocks?.[48], 0, 1e12, 0),
       32: intRange(tel.rocks?.[32], 0, 1e12, 0),
@@ -594,6 +620,7 @@ export function captureFullSaveState(engine, stats) {
       hyperspaceJumps: snapStats.hyperspaceJumps || 0,
       startWaveOffset: snapStats.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(snapStats.startBaselineScore).toString(),
+      startBaselineRocks: Math.max(0, Math.trunc(Number(snapStats.startBaselineRocks) || 0)),
       rocks: snapStats.rocks || { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 },
       aliens: snapStats.aliens || { total: 0, wimpy: 0, miner: 0, hefty: 0 },
       combat: snapStats.combat || { bulletsFired: 0, bulletsHit: 0, bulletKills: 0, shieldRamKills: 0 },
@@ -738,6 +765,7 @@ function createEmptyRunCounters() {
     hyperspaceJumps: 0,
     startWaveOffset: 1,
     startBaselineScore: 0n,
+    startBaselineRocks: 0,
     rocks: {
       total: 0,
       64: 0,
@@ -812,6 +840,12 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     return score > base ? score - base : 0n;
   };
 
+  const getEarnedRocks = () => {
+    const total = Math.max(0, Math.trunc(Number(counters.rocks?.total) || 0));
+    const base = Math.max(0, Math.trunc(Number(counters.startBaselineRocks) || 0));
+    return total > base ? total - base : 0;
+  };
+
   const updateBestIfNeeded = () => {
     const earned = getEarnedScore();
     if (earned > bestScore) {
@@ -822,13 +856,17 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
 
   const getStats = () => {
     const earned = getEarnedScore();
+    const earnedRocks = getEarnedRocks();
     const pacePtsPerMin = computePacePtsPerMin(earned, counters.playTicks);
+    const rocksPerSec = computeRocksPerSec(earnedRocks, counters.playTicks);
     const marksmanship = computeMarksmanship(counters.combat.bulletsFired, counters.combat.bulletsHit);
     return {
       score,
       bestScore,
       overCap: score > STOCK_MAX_SCORE,
       pacePtsPerMin,
+      rocksPerSec,
+      earnedRocks,
       wave: Math.max(0, Math.trunc(Number(engine?.wave) || 0)),
       modifiers: getWaveModifiers(engine),
       wavesCleared: counters.wavesCleared,
@@ -840,6 +878,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       hyperspaceJumps: counters.hyperspaceJumps,
       startWaveOffset: counters.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(counters.startBaselineScore),
+      startBaselineRocks: Math.max(0, Math.trunc(Number(counters.startBaselineRocks) || 0)),
       canSave: typeof engine?.canSaveOrQuit === 'function'
         ? engine.canSaveOrQuit()
         : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED),
@@ -866,9 +905,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     }
   };
 
-  const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, skipBestUpdate = false } = {}) => {
+  const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, baselineRocks = 0, skipBestUpdate = false } = {}) => {
     counters = createEmptyRunCounters();
     counters.startBaselineScore = toNonNegativeBigInt(baselineScore);
+    counters.startBaselineRocks = Math.max(0, Math.trunc(Number(baselineRocks) || 0));
     if (includePeakRocks) {
       counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
     }
@@ -887,6 +927,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       hyperspaceJumps: t.hyperspaceJumps,
       startWaveOffset: t.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(t.startBaselineScore),
+      startBaselineRocks: Math.max(0, Math.trunc(Number(t.startBaselineRocks) || 0)),
       rocks: { ...t.rocks },
       aliens: { ...t.aliens },
       combat: { ...t.combat },
@@ -972,6 +1013,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
           counters.wavesCleared = baseline.wavesCleared;
           counters.startWaveOffset = waveN;
           counters.startBaselineScore = baseline.score;
+          counters.startBaselineRocks = baseline.rocks.total;
           counters.rocks = { ...baseline.rocks };
         }
         counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
@@ -999,9 +1041,13 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
         const baselineScore = pendingFullRestore
           ? pendingFullRestore.telemetry.startBaselineScore
           : 0n;
+        const baselineRocks = pendingFullRestore
+          ? pendingFullRestore.telemetry.startBaselineRocks
+          : 0;
         resetRun(toNonNegativeBigInt(effectiveScore), {
           includePeakRocks: false,
           baselineScore,
+          baselineRocks,
           skipBestUpdate: Boolean(pendingFullRestore),
         });
       }
@@ -1667,6 +1713,14 @@ const SCORE_CSS = `
   font-size: 8.5px;
   letter-spacing: -0.2px;
 }
+.yaac-score-cell-sub {
+  font-size: 8px;
+  font-weight: 700;
+  color: #303030;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  line-height: 1.05;
+}
 .yaac-score-dock.landscape:not(.collapsed) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1843,6 +1897,11 @@ body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-cell {
   padding: 0 2px;
   line-height: 1.05;
 }
+body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-cell-sub,
+body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-cell-sub {
+  font-size: 7.5px;
+  line-height: 1;
+}
 body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-slot,
 body.yaac-touch-landscape .yaac-score-dock:not(.collapsed) .yaac-score-slot {
   padding: 1px 2px;
@@ -1933,11 +1992,16 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     return el;
   };
 
-  const makeCell = (keyLabel) => {
+  const makeCell = (keyLabel, subText = '') => {
     const cell = makeEl('div', 'yaac-score-cell');
     const k = makeEl('span', 'yaac-score-cell-k', keyLabel);
     const v = makeEl('span', 'yaac-score-cell-v', '0');
     cell.append(k, v);
+    if (subText) {
+      const sub = makeEl('span', 'yaac-score-cell-sub', subText);
+      cell.append(sub);
+      return { cell, val: v, sub };
+    }
     return { cell, val: v };
   };
 
@@ -1949,14 +2013,15 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     return { row, val: v };
   };
 
-  // Group 1: Best Score, Pace, Wave & Run Telemetry
+  // Group 1: Best Score, Earned Rates (Pts/m & Rocks/s), Wave & Run Telemetry
   const runGroup = makeEl('div', 'yaac-score-group yaac-score-group-run');
   const runHdr = makeEl('div', 'yaac-score-group-hdr');
   const runTitle = makeEl('span', '', 'RUN TELEMETRY');
   const runTimeVal = makeEl('span', '', '00:00');
   runHdr.append(runTitle, runTimeVal);
   const bestRow = makeRow('Best', '0');
-  const paceRow = makeRow('Pace', '0/m');
+  const paceRow = makeRow('Pts/m', '0/m');
+  const rocksRateRow = makeRow('Rocks/s', '0.0/s');
   const waveRow = makeRow('Wave / Clr', '0 / 0');
   const shipHyperRow = makeRow('Lost / Hyp', '0 / 0');
   const peakRocksRow = makeRow('Peak Rocks', '0');
@@ -1967,6 +2032,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     runHdr,
     bestRow.row,
     paceRow.row,
+    rocksRateRow.row,
     waveRow.row,
     shipHyperRow.row,
     peakRocksRow.row,
@@ -1974,17 +2040,17 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     modsWrap,
   );
 
-  // Group 2: Rocks Destroyed (64 / 48 / 32 / 24)
+  // Group 2: Rocks Destroyed + Live Rocks Left by Size (64 / 48 / 32 / 24)
   const rocksGroup = makeEl('div', 'yaac-score-group yaac-score-group-rocks');
   const rocksHdr = makeEl('div', 'yaac-score-group-hdr');
   const rocksTitle = makeEl('span', '', 'ROCKS');
   const rocksTotalVal = makeEl('span', '', '0');
   rocksHdr.append(rocksTitle, rocksTotalVal);
   const rocksGrid = makeEl('div', 'yaac-score-rocks-grid');
-  const r64 = makeCell('64');
-  const r48 = makeCell('48');
-  const r32 = makeCell('32');
-  const r24 = makeCell('24');
+  const r64 = makeCell('64', 'Left: 0');
+  const r48 = makeCell('48', 'Left: 0');
+  const r32 = makeCell('32', 'Left: 0');
+  const r24 = makeCell('24', 'Left: 0');
   rocksGrid.append(r64.cell, r48.cell, r32.cell, r24.cell);
   rocksGroup.append(rocksHdr, rocksGrid);
 
@@ -2185,10 +2251,12 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     setText(runTimeVal, stats.runTime);
     setText(bestRow.val, formatUnboundedScore(stats.bestScore));
     setText(paceRow.val, `${formatUnboundedScore(stats.pacePtsPerMin)}/m`);
+    setText(rocksRateRow.val, `${formatRatePerSec(stats.rocksPerSec)}/s`);
     setText(waveRow.val, `${formatCount(stats.wave)} / ${formatCount(stats.wavesCleared)}`);
     setText(shipHyperRow.val, `${formatCount(stats.shipsLost)} / ${formatCount(stats.hyperspaceJumps)}`);
     setText(peakRocksRow.val, formatCount(stats.peakRocks));
-    const rl = stats.rocksLeft || { live: 0, total: 0 };
+    const rl = stats.rocksLeft || { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
+    const bySz = rl.bySize || { 64: 0, 48: 0, 32: 0, 24: 0 };
     setText(rocksLeftRow.val, `${formatCount(rl.live)} / ${formatCount(rl.total)}`);
 
     const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
@@ -2237,6 +2305,10 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     setCellCount(r48, stats.rocks[48]);
     setCellCount(r32, stats.rocks[32]);
     setCellCount(r24, stats.rocks[24]);
+    setText(r64.sub, `Left: ${formatCount(bySz[64])}`);
+    setText(r48.sub, `Left: ${formatCount(bySz[48])}`);
+    setText(r32.sub, `Left: ${formatCount(bySz[32])}`);
+    setText(r24.sub, `Left: ${formatCount(bySz[24])}`);
 
     setText(aliensTotalVal, formatCount(stats.aliens.total));
     const maxAlienLen = Math.max(
