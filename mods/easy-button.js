@@ -3,18 +3,22 @@
  *
  * - Enabled by default; cleanly skipped when ?nomods or ?mods=0 is set.
  * - Renders a tactile Win95-framed big red EASY button in the most ergonomic,
- *   non-overlapping position in Desktop, Mobile Portrait, and Mobile Landscape.
+ *   non-overlapping position in Desktop, Mobile Portrait, and Mobile Landscape,
+ *   with a collapsible Win95 Config drawer for ship powers & auto-hold keys.
  * - Click/tap once to engage & latch ON: snapshots current ship/cheat settings,
- *   maxes all good stats and checks all 6 good toggles (leaving friction untouched),
- *   and continuously engages maxed bounce+destroy shields, maxed firing, and
- *   clockwise (CW) spin every frame while latched.
+ *   applies all enabled EASY capabilities (defaulting to full-max upgrades,
+ *   auto-brake, destructo & repulsor shields, leaving friction untouched),
+ *   and continuously holds all selected virtual inputs (Space/Fire, Left/CCW,
+ *   Right/CW, Up/Thrust, Shift/Shield, H/Hyperspace) while latched.
  * - Click/tap again to disengage & latch OFF: cleanly disengages EASY's virtual
  *   inputs and restores the exact saved snapshot.
- * - Multi-touch and keyboard-composition safe alongside manual controls.
+ * - Multi-touch, keyboard-composition, and Spacebar safe (.blur() on all controls).
  */
 
 import { GameState } from '../src/constants.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
+
+export const EASY_SETTINGS_STORAGE_KEY = 'yaac_easy_settings_v1';
 
 export const EASY_MAX_SETTINGS = Object.freeze({
   engMax: 100,
@@ -37,8 +41,94 @@ export const EASY_MAX_SETTINGS = Object.freeze({
   repulsorShield: true,
 });
 
+export const EASY_MOD_DEFS = Object.freeze([
+  Object.freeze({
+    key: 'maxEngine',
+    label: 'Max Eng',
+    title: 'Max Engine capacity (100) & 9/tick recharge',
+    patch: Object.freeze({ engMax: 100, engCur: 100, engRate: 9 }),
+  }),
+  Object.freeze({
+    key: 'maxWeapon',
+    label: 'Max Wpn',
+    title: 'Max Weapon capacity, 9/tick recharge, Triple+Side+Tail guns, max range/speed, zero recoil',
+    patch: Object.freeze({
+      wpnMax: 100,
+      wpnCur: 100,
+      wpnRate: 9,
+      mainGuns: 3,
+      bultDist: 50,
+      bultSpeed: 12,
+      recoilOn: false,
+      sideGuns: true,
+      tailGun: true,
+    }),
+  }),
+  Object.freeze({
+    key: 'maxShield',
+    label: 'Max Shl',
+    title: 'Max Shield capacity (100) & 9/tick recharge',
+    patch: Object.freeze({ shlMax: 100, shlCur: 100, shlRate: 9 }),
+  }),
+  Object.freeze({
+    key: 'autoBrake',
+    label: 'Auto-Brake',
+    title: 'Stop ship drift automatically when not thrusting',
+    patch: Object.freeze({ autoBrake: true }),
+  }),
+  Object.freeze({
+    key: 'destructoShield',
+    label: 'Destructo',
+    title: 'Destructo Shield destroys rocks & aliens on shield impact',
+    patch: Object.freeze({ destructoShield: true }),
+  }),
+  Object.freeze({
+    key: 'repulsorShield',
+    label: 'Repulsor',
+    title: 'Repulsor Shield bounces rocks & aliens on shield impact',
+    patch: Object.freeze({ repulsorShield: true }),
+  }),
+  Object.freeze({
+    key: 'invulnerable',
+    label: 'Invuln',
+    title: 'Keep Sparky invulnerable to damage even with Shield unheld',
+    patch: null,
+  }),
+]);
+
+export const EASY_HOLD_DEFS = Object.freeze([
+  Object.freeze({ action: 'fire', label: 'Space: Fire', title: 'Auto-hold Space (Fire) while EASY is engaged' }),
+  Object.freeze({ action: 'spinCCW', label: 'Left: CCW', title: 'Auto-hold Left (Spin CCW) while EASY is engaged' }),
+  Object.freeze({ action: 'spinCW', label: 'Right: CW', title: 'Auto-hold Right (Spin CW) while EASY is engaged' }),
+  Object.freeze({ action: 'thrust', label: 'Up: Thrust', title: 'Auto-hold Up (Thrust) while EASY is engaged' }),
+  Object.freeze({ action: 'shield', label: 'Shift: Shl', title: 'Auto-hold Shift (Shield) while EASY is engaged' }),
+  Object.freeze({ action: 'hyper', label: 'H: Hyper', title: 'Auto-hold H (Hyperspace jump every tick) while EASY is engaged' }),
+]);
+
+export const ALL_HOLD_ACTIONS = Object.freeze(EASY_HOLD_DEFS.map((d) => d.action));
 export const EASY_ACTIONS = Object.freeze(['spinCW', 'fire', 'shield']);
-const EASY_ACTION_SET = new Set(EASY_ACTIONS);
+const ALL_HOLD_SET = new Set(ALL_HOLD_ACTIONS);
+
+export const EASY_DEFAULT_SETTINGS = Object.freeze({
+  mods: Object.freeze({
+    maxEngine: true,
+    maxWeapon: true,
+    maxShield: true,
+    autoBrake: true,
+    destructoShield: true,
+    repulsorShield: true,
+    invulnerable: false,
+  }),
+  hold: Object.freeze({
+    fire: true,
+    spinCCW: false,
+    spinCW: true,
+    thrust: false,
+    shield: true,
+    hyper: false,
+  }),
+  configOpen: false,
+});
 
 const SNAPSHOT_KEYS = Object.keys(EASY_MAX_SETTINGS);
 
@@ -52,6 +142,59 @@ const RESET_STATES = new Set([
   GameState.TITLE_FADE_IN,
 ]);
 
+export function sanitizeEasySettings(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rawMods = src.mods && typeof src.mods === 'object' && !Array.isArray(src.mods) ? src.mods : {};
+  const rawHold = src.hold && typeof src.hold === 'object' && !Array.isArray(src.hold) ? src.hold : {};
+
+  const mods = {};
+  for (const def of EASY_MOD_DEFS) {
+    mods[def.key] = def.key in rawMods ? Boolean(rawMods[def.key]) : EASY_DEFAULT_SETTINGS.mods[def.key];
+  }
+
+  const hold = {};
+  for (const def of EASY_HOLD_DEFS) {
+    hold[def.action] = def.action in rawHold ? Boolean(rawHold[def.action]) : EASY_DEFAULT_SETTINGS.hold[def.action];
+  }
+
+  return {
+    mods,
+    hold,
+    configOpen: 'configOpen' in src ? Boolean(src.configOpen) : EASY_DEFAULT_SETTINGS.configOpen,
+  };
+}
+
+function getDefaultStorage(win) {
+  try {
+    if (win && win.localStorage) return win.localStorage;
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function readPersistedEasySettings(storage) {
+  if (!storage || typeof storage.getItem !== 'function') {
+    return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
+  }
+  try {
+    const raw = storage.getItem(EASY_SETTINGS_STORAGE_KEY);
+    if (!raw) return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
+    return sanitizeEasySettings(JSON.parse(raw));
+  } catch (_) {
+    return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
+  }
+}
+
+function writePersistedEasySettings(storage, settings) {
+  if (!storage || typeof storage.setItem !== 'function') return;
+  try {
+    storage.setItem(EASY_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch (_) {
+    // Ignore storage quota/sandbox restrictions cleanly.
+  }
+}
+
 export function captureEasySnapshot(engine) {
   const snap = {};
   for (const key of SNAPSHOT_KEYS) {
@@ -60,63 +203,109 @@ export function captureEasySnapshot(engine) {
   return snap;
 }
 
-export function applyEasyMax(engine) {
-  for (const key of SNAPSHOT_KEYS) {
-    engine[key] = EASY_MAX_SETTINGS[key];
+export function applyEasySettings(engine, settings = EASY_DEFAULT_SETTINGS) {
+  const mods = settings?.mods || EASY_DEFAULT_SETTINGS.mods;
+  for (const def of EASY_MOD_DEFS) {
+    if (!def.patch || !mods[def.key]) continue;
+    for (const [prop, val] of Object.entries(def.patch)) {
+      engine[prop] = val;
+    }
   }
 }
 
-export function restoreEasySnapshot(engine, snapshot) {
-  if (!snapshot) return false;
-  engine.engMax = snapshot.engMax;
-  engine.wpnMax = snapshot.wpnMax;
-  engine.shlMax = snapshot.shlMax;
-  engine.engCur = Math.min(engine.engMax, snapshot.engCur);
-  engine.wpnCur = Math.min(engine.wpnMax, snapshot.wpnCur);
-  engine.shlCur = Math.min(engine.shlMax, snapshot.shlCur);
-  engine.engRate = snapshot.engRate;
-  engine.wpnRate = snapshot.wpnRate;
-  engine.shlRate = snapshot.shlRate;
-  engine.mainGuns = snapshot.mainGuns;
-  engine.bultDist = snapshot.bultDist;
-  engine.bultSpeed = snapshot.bultSpeed;
-  engine.autoBrake = Boolean(snapshot.autoBrake);
-  engine.recoilOn = Boolean(snapshot.recoilOn);
-  engine.sideGuns = Boolean(snapshot.sideGuns);
-  engine.tailGun = Boolean(snapshot.tailGun);
-  engine.destructoShield = Boolean(snapshot.destructoShield);
-  engine.repulsorShield = Boolean(snapshot.repulsorShield);
+export function applyEasyMax(engine) {
+  applyEasySettings(engine, EASY_DEFAULT_SETTINGS);
+}
+
+const BOOLEAN_SNAPSHOT_PROPS = new Set([
+  'autoBrake',
+  'recoilOn',
+  'sideGuns',
+  'tailGun',
+  'destructoShield',
+  'repulsorShield',
+]);
+
+function getScopedSnapshotPatch(snapshot, mods = null) {
+  if (!snapshot) return null;
+  if (!mods) {
+    const all = {};
+    for (const key of SNAPSHOT_KEYS) {
+      all[key] = BOOLEAN_SNAPSHOT_PROPS.has(key) ? Boolean(snapshot[key]) : snapshot[key];
+    }
+    return all;
+  }
+  const patch = {};
+  for (const def of EASY_MOD_DEFS) {
+    if (!def.patch || !mods[def.key]) continue;
+    for (const prop of Object.keys(def.patch)) {
+      patch[prop] = BOOLEAN_SNAPSHOT_PROPS.has(prop) ? Boolean(snapshot[prop]) : snapshot[prop];
+    }
+  }
+  return patch;
+}
+
+export function restoreEasySnapshot(engine, snapshot, mods = null) {
+  const patch = getScopedSnapshotPatch(snapshot, mods);
+  if (!patch) return false;
+  for (const [prop, val] of Object.entries(patch)) {
+    if (prop === 'engCur' || prop === 'wpnCur' || prop === 'shlCur') continue;
+    engine[prop] = val;
+  }
+  if ('engCur' in patch) engine.engCur = Math.min(engine.engMax, patch.engCur);
+  if ('wpnCur' in patch) engine.wpnCur = Math.min(engine.wpnMax, patch.wpnCur);
+  if ('shlCur' in patch) engine.shlCur = Math.min(engine.shlMax, patch.shlCur);
   return true;
 }
 
-export function createEasyController({ engine, ui, onChange, onHoldChange } = {}) {
+export function createEasyController({
+  engine,
+  ui,
+  storage = null,
+  settings,
+  onChange,
+  onHoldChange,
+  onSettingsChange,
+} = {}) {
   let active = false;
   let snapshot = null;
   let lastState = engine?.state;
+  let currentSettings = settings ? sanitizeEasySettings(settings) : readPersistedEasySettings(storage);
 
   const origSetAction = typeof engine?.setAction === 'function' ? engine.setAction.bind(engine) : null;
   const origClearInput = typeof engine?.clearInput === 'function' ? engine.clearInput.bind(engine) : null;
   const origStepTick = typeof engine?.stepTick === 'function' ? engine.stepTick.bind(engine) : null;
+  const origUpdateShip = typeof engine?._updateShip === 'function' ? engine._updateShip.bind(engine) : null;
 
-  const manualHeld = {
-    spinCW: Boolean(engine?.input?.spinCW?.held),
-    fire: Boolean(engine?.input?.fire?.held),
-    shield: Boolean(engine?.input?.shield?.held),
-  };
+  const manualHeld = {};
+  for (const action of ALL_HOLD_ACTIONS) {
+    manualHeld[action] = Boolean(engine?.input?.[action]?.held);
+  }
 
   const syncManualFromEngine = () => {
     if (!engine?.input) return;
-    for (const action of EASY_ACTIONS) {
+    for (const action of ALL_HOLD_ACTIONS) {
       manualHeld[action] = Boolean(engine.input[action]?.held);
     }
   };
 
-  const engageVirtualInputs = () => {
+  const engageVirtualInputs = ({ triggerEdge = true } = {}) => {
     if (!engine?.input) return;
-    for (const action of EASY_ACTIONS) {
+    for (const action of ALL_HOLD_ACTIONS) {
+      if (!currentSettings.hold[action]) continue;
       const slot = engine.input[action];
       if (!slot) continue;
-      if (origSetAction) {
+      if (action === 'hyper') {
+        if (triggerEdge) {
+          if (origSetAction) origSetAction('hyper', true);
+          else {
+            slot.held = true;
+            slot.edge = true;
+          }
+        } else {
+          slot.held = true;
+        }
+      } else if (origSetAction) {
         if (!slot.held) origSetAction(action, true);
       } else {
         slot.held = true;
@@ -125,17 +314,42 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
     }
   };
 
+  const releaseActionSlot = (action) => {
+    const slot = engine?.input?.[action];
+    if (!slot) return;
+    if (manualHeld[action]) {
+      if (origSetAction) origSetAction(action, true);
+      else slot.held = true;
+    } else {
+      slot.held = false;
+      slot.edge = false;
+    }
+  };
+
   const disengageVirtualInputs = () => {
     if (!engine?.input) return;
-    for (const action of EASY_ACTIONS) {
-      const slot = engine.input[action];
-      if (!slot) continue;
-      if (manualHeld[action]) {
-        if (origSetAction) origSetAction(action, true);
-        else slot.held = true;
-      } else {
-        slot.held = false;
-        slot.edge = false;
+    for (const action of ALL_HOLD_ACTIONS) {
+      releaseActionSlot(action);
+    }
+  };
+
+  const syncActiveInputs = (prevHold) => {
+    if (!engine?.input) return;
+    for (const action of ALL_HOLD_ACTIONS) {
+      const want = Boolean(currentSettings.hold[action]);
+      const had = Boolean(prevHold?.[action]);
+      if (want) {
+        const slot = engine.input[action];
+        if (!slot) continue;
+        if (!had || !slot.held) {
+          if (origSetAction) origSetAction(action, true);
+          else {
+            slot.held = true;
+            slot.edge = true;
+          }
+        }
+      } else if (had) {
+        releaseActionSlot(action);
       }
     }
   };
@@ -153,14 +367,63 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
     }
   };
 
+  const emitSettingsChange = () => {
+    if (typeof onSettingsChange === 'function') {
+      onSettingsChange(sanitizeEasySettings(currentSettings));
+    }
+  };
+
+  const setSettings = (next) => {
+    const prevMods = currentSettings.mods;
+    const prevHold = currentSettings.hold;
+    currentSettings = sanitizeEasySettings(next);
+    writePersistedEasySettings(storage, currentSettings);
+    if (active) {
+      const modsChanged = EASY_MOD_DEFS.some((d) => prevMods[d.key] !== currentSettings.mods[d.key]);
+      const holdChanged = EASY_HOLD_DEFS.some((d) => prevHold[d.action] !== currentSettings.hold[d.action]);
+      if (modsChanged) {
+        const disabledMods = {};
+        let anyDisabled = false;
+        for (const def of EASY_MOD_DEFS) {
+          if (prevMods[def.key] && !currentSettings.mods[def.key]) {
+            disabledMods[def.key] = true;
+            anyDisabled = true;
+          } else if (!prevMods[def.key] && currentSettings.mods[def.key] && snapshot && def.patch) {
+            for (const prop of Object.keys(def.patch)) {
+              snapshot[prop] = engine[prop];
+            }
+          }
+        }
+        if (anyDisabled && snapshot) {
+          restoreEasySnapshot(engine, snapshot, disabledMods);
+        }
+        applyEasySettings(engine, currentSettings);
+      }
+      if (holdChanged) {
+        syncActiveInputs(prevHold);
+      }
+      if (modsChanged || holdChanged) {
+        syncUi();
+      }
+    }
+    emitSettingsChange();
+    return sanitizeEasySettings(currentSettings);
+  };
+
+  const resetSettings = () =>
+    setSettings({
+      ...EASY_DEFAULT_SETTINGS,
+      configOpen: currentSettings.configOpen,
+    });
+
   const engage = () => {
     if (!engine || engine.modalOpen || active) return false;
     syncManualFromEngine();
     snapshot = captureEasySnapshot(engine);
-    applyEasyMax(engine);
+    applyEasySettings(engine, currentSettings);
     active = true;
     lastState = engine.state;
-    engageVirtualInputs();
+    engageVirtualInputs({ triggerEdge: true });
     syncUi();
     emitChange(true);
     return true;
@@ -171,7 +434,7 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
     const snap = snapshot;
     snapshot = null;
     active = false;
-    restoreEasySnapshot(engine, snap);
+    restoreEasySnapshot(engine, snap, currentSettings.mods);
     disengageVirtualInputs();
     syncUi();
     emitChange(false);
@@ -208,9 +471,9 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
 
   if (origSetAction) {
     engine.setAction = function wrappedSetAction(action, down) {
-      if (EASY_ACTION_SET.has(action)) {
+      if (ALL_HOLD_SET.has(action)) {
         manualHeld[action] = Boolean(down);
-        if (active) {
+        if (active && currentSettings.hold[action]) {
           if (down) return origSetAction(action, true);
           if (engine.input?.[action]) {
             engine.input[action].held = true;
@@ -224,24 +487,40 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
 
   if (origClearInput) {
     engine.clearInput = function wrappedClearInput() {
-      manualHeld.spinCW = false;
-      manualHeld.fire = false;
-      manualHeld.shield = false;
+      for (const action of ALL_HOLD_ACTIONS) {
+        manualHeld[action] = false;
+      }
       return origClearInput();
+    };
+  }
+
+  if (origUpdateShip) {
+    engine._updateShip = function wrappedUpdateShip(...args) {
+      const protect = active && currentSettings.mods.invulnerable && engine.state === GameState.PLAYING;
+      if (protect && engine.ship && engine.ship.alive) {
+        engine.ship.hp = 100;
+        engine.shipDead = false;
+      }
+      const res = origUpdateShip(...args);
+      if (protect && engine.ship && engine.ship.alive) {
+        engine.ship.hp = 100;
+        engine.shipDead = false;
+      }
+      return res;
     };
   }
 
   if (origStepTick) {
     engine.stepTick = function wrappedStepTick(...args) {
       if (active && engine.state === GameState.PLAYING) {
-        applyEasyMax(engine);
-        engageVirtualInputs();
+        applyEasySettings(engine, currentSettings);
+        engageVirtualInputs({ triggerEdge: true });
       }
       const res = origStepTick(...args);
       onEngineState(engine.state);
       if (active && engine.state === GameState.PLAYING) {
-        applyEasyMax(engine);
-        engageVirtualInputs();
+        applyEasySettings(engine, currentSettings);
+        engageVirtualInputs({ triggerEdge: false });
       }
       return res;
     };
@@ -251,12 +530,17 @@ export function createEasyController({ engine, ui, onChange, onHoldChange } = {}
     disengage();
     if (origSetAction) engine.setAction = origSetAction;
     if (origClearInput) engine.clearInput = origClearInput;
+    if (origUpdateShip) engine._updateShip = origUpdateShip;
     if (origStepTick) engine.stepTick = origStepTick;
   };
 
   return {
     isActive: () => active,
     getSnapshot: () => (snapshot ? { ...snapshot } : null),
+    getExportSnapshot: () => getScopedSnapshotPatch(snapshot, currentSettings.mods),
+    getSettings: () => sanitizeEasySettings(currentSettings),
+    setSettings,
+    resetSettings,
     engage,
     disengage,
     toggle,
@@ -380,22 +664,165 @@ const EASY_CSS = `
   letter-spacing: 0.4px;
   line-height: 1;
 }
+.yaac-easy-dock.expanded {
+  width: 208px;
+  padding: 4px 7px 6px;
+  gap: 4px;
+}
 .yaac-easy-dock.active .yaac-easy-caption {
   color: #a80000;
 }
-body.yaac-touch-portrait .yaac-easy-dock {
+.yaac-easy-cfg-toggle {
+  width: 100%;
+  padding: 2px 6px;
+  font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  color: #000000;
+  background: #c0c0c0;
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #404040;
+  border-bottom: 1px solid #404040;
+  box-shadow: inset -1px -1px 0 #808080, inset 1px 1px 0 #dfdfdf;
+  cursor: pointer;
+  line-height: 1.2;
+  outline: none;
+}
+.yaac-easy-cfg-toggle:active,
+.yaac-easy-dock.expanded .yaac-easy-cfg-toggle {
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #808080;
+  background: #b6b6b6;
+}
+.yaac-easy-settings {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+.yaac-easy-settings * {
+  touch-action: pan-y;
+}
+.yaac-easy-settings[hidden] {
+  display: none;
+}
+.yaac-easy-group {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 5px;
+  background: #c8c8c8;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #dfdfdf;
+}
+.yaac-easy-group-hdr {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: #000080;
+  letter-spacing: 0.3px;
+  margin-bottom: 3px;
+  line-height: 1;
+}
+.yaac-easy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 5px;
+}
+.yaac-easy-opt {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  line-height: 1.15;
+  color: #000000;
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+}
+.yaac-easy-opt input {
+  width: 11px;
+  height: 11px;
+  margin: 0;
+  padding: 0;
+  accent-color: #000080;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.yaac-easy-opt span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.yaac-easy-settings-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 12px;
+}
+.yaac-easy-reset {
+  padding: 2px 6px;
+  font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
+  font-size: 8.5px;
+  font-weight: 700;
+  color: #000000;
+  background: #c0c0c0;
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #404040;
+  border-bottom: 1px solid #404040;
+  cursor: pointer;
+  outline: none;
+}
+.yaac-easy-reset:active {
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+}
+body.yaac-touch-portrait .yaac-easy-dock:not(.expanded) {
   width: 112px;
 }
-body.yaac-touch-landscape .yaac-easy-dock {
+body.yaac-touch-landscape .yaac-easy-dock:not(.expanded) {
   width: 96px;
   padding: 4px 6px 5px;
 }
+body.yaac-touch-landscape .yaac-easy-dock.expanded {
+  width: 162px;
+  padding: 3px 5px 4px;
+  gap: 3px;
+}
 body.yaac-touch-landscape .yaac-easy-well {
-  width: 72px;
-  height: 72px;
+  width: 68px;
+  height: 68px;
+}
+body.yaac-touch-landscape .yaac-easy-dock.expanded .yaac-easy-well {
+  width: 44px;
+  height: 44px;
+  padding: 3px;
 }
 body.yaac-touch-landscape .yaac-easy-btn {
   font-size: 13px;
+}
+body.yaac-touch-landscape .yaac-easy-dock.expanded .yaac-easy-btn {
+  font-size: 10px;
+  letter-spacing: 0.4px;
+}
+body.yaac-touch-landscape .yaac-easy-dock.expanded .yaac-easy-opt {
+  font-size: 8px;
+  gap: 2px;
+}
+body.yaac-touch-landscape .yaac-easy-dock.expanded .yaac-easy-opt input {
+  width: 10px;
+  height: 10px;
 }
 `;
 
@@ -403,6 +830,8 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   const d = doc || (typeof document !== 'undefined' ? document : null);
   const w = win || (typeof window !== 'undefined' ? window : null);
   if (!d || !w || !engine || !ui) return null;
+
+  const storage = getDefaultStorage(w);
 
   const styleEl = d.createElement('style');
   styleEl.id = 'yaac-easy-style';
@@ -432,8 +861,8 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   btn.type = 'button';
   btn.className = 'yaac-easy-btn';
   btn.textContent = 'EASY';
-  btn.title = 'Click to toggle Easy Mode (maxes upgrades, shields, fire & CW spin)';
-  btn.setAttribute('aria-label', 'Easy Mode (click to toggle maxed upgrades, shield, fire and spin CW)');
+  btn.title = 'Click to toggle Easy Mode (configurable upgrades & auto-hold keys)';
+  btn.setAttribute('aria-label', 'Easy Mode (click to toggle configured upgrades and hold keys)');
   btn.setAttribute('aria-pressed', 'false');
   well.appendChild(btn);
 
@@ -441,26 +870,119 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   caption.className = 'yaac-easy-caption';
   caption.textContent = 'CLICK TO MAX';
 
+  const configToggle = d.createElement('button');
+  configToggle.id = 'yaac-easy-config-toggle';
+  configToggle.type = 'button';
+  configToggle.className = 'yaac-easy-cfg-toggle';
+  configToggle.textContent = 'Config \u25be';
+  configToggle.title = 'Show/hide Easy Mode settings and auto-hold keys';
+  configToggle.setAttribute('aria-expanded', 'false');
+
+  const settingsPanel = d.createElement('div');
+  settingsPanel.id = 'yaac-easy-settings';
+  settingsPanel.className = 'yaac-easy-settings';
+  settingsPanel.hidden = true;
+
+  const modCheckboxes = {};
+  const holdCheckboxes = {};
+  const checkboxCleanups = [];
+
+  const modsGroup = d.createElement('div');
+  modsGroup.className = 'yaac-easy-group';
+  const modsHdr = d.createElement('div');
+  modsHdr.className = 'yaac-easy-group-hdr';
+  modsHdr.textContent = 'EASY MODS';
+  const modsGrid = d.createElement('div');
+  modsGrid.className = 'yaac-easy-grid';
+  for (const def of EASY_MOD_DEFS) {
+    const lbl = d.createElement('label');
+    lbl.className = 'yaac-easy-opt';
+    lbl.title = def.title;
+    const cb = d.createElement('input');
+    cb.type = 'checkbox';
+    cb.id = `yaac-easy-mod-${def.key}`;
+    const sp = d.createElement('span');
+    sp.textContent = def.label;
+    lbl.append(cb, sp);
+    modsGrid.appendChild(lbl);
+    modCheckboxes[def.key] = cb;
+  }
+  modsGroup.append(modsHdr, modsGrid);
+
+  const holdGroup = d.createElement('div');
+  holdGroup.className = 'yaac-easy-group';
+  const holdHdr = d.createElement('div');
+  holdHdr.className = 'yaac-easy-group-hdr';
+  holdHdr.textContent = 'HOLD KEYS';
+  const holdGrid = d.createElement('div');
+  holdGrid.className = 'yaac-easy-grid';
+  for (const def of EASY_HOLD_DEFS) {
+    const lbl = d.createElement('label');
+    lbl.className = 'yaac-easy-opt';
+    lbl.title = def.title;
+    const cb = d.createElement('input');
+    cb.type = 'checkbox';
+    cb.id = `yaac-easy-hold-${def.action}`;
+    const sp = d.createElement('span');
+    sp.textContent = def.label;
+    lbl.append(cb, sp);
+    holdGrid.appendChild(lbl);
+    holdCheckboxes[def.action] = cb;
+  }
+  holdGroup.append(holdHdr, holdGrid);
+
+  const settingsFoot = d.createElement('div');
+  settingsFoot.className = 'yaac-easy-settings-foot';
+  const resetButton = d.createElement('button');
+  resetButton.id = 'yaac-easy-reset-btn';
+  resetButton.type = 'button';
+  resetButton.className = 'yaac-easy-reset';
+  resetButton.textContent = 'Defaults';
+  resetButton.title = 'Reset Easy Mode mods and Hold Keys to defaults';
+  settingsFoot.appendChild(resetButton);
+
+  settingsPanel.append(modsGroup, holdGroup, settingsFoot);
+
   const grip = d.createElement('div');
   grip.className = 'yaac-win-grip';
   grip.title = 'Drag to resize MOD / EASY';
 
-  dock.append(header, well, caption, grip);
+  dock.append(header, well, caption, configToggle, settingsPanel, grip);
   root.appendChild(dock);
   d.body.appendChild(root);
 
   const wm = acquireWindowManager({ ui, doc: d, win: w });
 
+  const syncSettingsDom = (s) => {
+    const open = Boolean(s.configOpen);
+    dock.classList.toggle('expanded', open);
+    settingsPanel.hidden = !open;
+    configToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    configToggle.textContent = open ? 'Config \u25b4' : 'Config \u25be';
+    for (const def of EASY_MOD_DEFS) {
+      if (modCheckboxes[def.key]) modCheckboxes[def.key].checked = Boolean(s.mods[def.key]);
+    }
+    for (const def of EASY_HOLD_DEFS) {
+      if (holdCheckboxes[def.action]) holdCheckboxes[def.action].checked = Boolean(s.hold[def.action]);
+    }
+  };
+
   const ctrl = createEasyController({
     engine,
     ui,
+    storage,
     onChange(engaged) {
       dock.classList.toggle('active', engaged);
       btn.classList.toggle('active', engaged);
       btn.setAttribute('aria-pressed', engaged ? 'true' : 'false');
       caption.textContent = engaged ? 'ENGAGED' : 'CLICK TO MAX';
     },
+    onSettingsChange(next) {
+      syncSettingsDom(next);
+    },
   });
+
+  syncSettingsDom(ctrl.getSettings());
 
   // Wrap game lifecycle & modal hooks cleanly so toggle state never leaks across resets/dialogs/saves.
   const origStartNewGame = engine.startNewGame.bind(engine);
@@ -484,15 +1006,13 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   };
   engine.exportSaveData = function wrappedExportSaveData(...args) {
     const data = origExportSaveData(...args);
-    const snap = ctrl.getSnapshot();
-    if (!ctrl.isActive() || !snap) return data;
-    return {
-      ...data,
-      ...snap,
-      engCur: Math.min(snap.engMax, snap.engCur),
-      wpnCur: Math.min(snap.wpnMax, snap.wpnCur),
-      shlCur: Math.min(snap.shlMax, snap.shlCur),
-    };
+    const patch = typeof ctrl.getExportSnapshot === 'function' ? ctrl.getExportSnapshot() : ctrl.getSnapshot();
+    if (!ctrl.isActive() || !patch) return data;
+    const merged = { ...data, ...patch };
+    if ('engCur' in patch) merged.engCur = Math.min(merged.engMax, patch.engCur);
+    if ('wpnCur' in patch) merged.wpnCur = Math.min(merged.wpnMax, patch.wpnCur);
+    if ('shlCur' in patch) merged.shlCur = Math.min(merged.shlMax, patch.shlCur);
+    return merged;
   };
   ui.syncMenuStates = function wrappedSyncMenuStates(...args) {
     ctrl.onEngineState(engine.state);
@@ -504,9 +1024,11 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
   };
 
   const applyEasySize = (width) => {
-    const wPx = Math.max(84, Math.min(180, Math.round(width)));
-    const wellPx = Math.max(64, Math.min(156, Math.round(wPx * (82 / 104))));
-    const fontPx = Math.max(12, Math.min(26, Math.round(wPx * (15 / 104))));
+    const minW = dock.classList.contains('expanded') ? 190 : 84;
+    const wPx = Math.max(minW, Math.min(300, Math.round(width)));
+    const wellBase = dock.classList.contains('expanded') ? 82 : Math.round(wPx * (82 / 104));
+    const wellPx = Math.max(64, Math.min(156, wellBase));
+    const fontPx = Math.max(12, Math.min(26, Math.round(wellPx * (15 / 82))));
     dock.style.width = `${wPx}px`;
     well.style.width = `${wellPx}px`;
     well.style.height = `${wellPx}px`;
@@ -530,10 +1052,43 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
       const isPortraitTouch = Boolean(d.body?.classList?.contains('yaac-touch-portrait'));
       const isLandscapeTouch = Boolean(d.body?.classList?.contains('yaac-touch-landscape'));
       const isTouch = isPortraitTouch || isLandscapeTouch;
+      const isExpanded = dock.classList.contains('expanded');
+
+      const winRect = ui.windowEl.getBoundingClientRect();
+      const scoreEl = typeof d.getElementById === 'function' ? d.getElementById('yaac-score-dock') : null;
+      const barEl = isPortraitTouch && typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-bar') : null;
+      const barTop = barEl ? barEl.getBoundingClientRect().top : vh - 190;
+      const rightPad = isLandscapeTouch && typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-pad.right') : null;
+      const padRect = rightPad ? rightPad.getBoundingClientRect() : null;
+
+      const landscapeMinTop = isLandscapeTouch && scoreEl ? 106 : 8;
+      const landscapeMaxBottom = isLandscapeTouch
+        ? Math.round((padRect ? padRect.top : vh) - 6)
+        : vh - 6;
+
+      if (isExpanded) {
+        let availH = Math.max(140, vh - 16);
+        if (isPortraitTouch) {
+          availH = Math.max(120, Math.round(barTop - winRect.bottom - 10));
+        } else if (isLandscapeTouch) {
+          availH = Math.max(100, landscapeMaxBottom - landscapeMinTop);
+        }
+        const overhead = isLandscapeTouch ? 106 : 144;
+        if (availH < overhead + 158) {
+          settingsPanel.style.maxHeight = `${Math.max(40, availH - overhead)}px`;
+          settingsPanel.style.overflowY = 'auto';
+        } else {
+          settingsPanel.style.maxHeight = '';
+          settingsPanel.style.overflowY = '';
+        }
+      } else {
+        settingsPanel.style.maxHeight = '';
+        settingsPanel.style.overflowY = '';
+      }
 
       const dockRect = dock.getBoundingClientRect();
-      const dockW = Math.round(dockRect.width) || 104;
-      const dockH = Math.round(dockRect.height) || 126;
+      const dockW = Math.round(dockRect.width) || (isExpanded ? (isLandscapeTouch ? 162 : 208) : 104);
+      const dockH = Math.round(dockRect.height) || (isExpanded ? 290 : 144);
       const wmState = wm?.getWindowState('easy');
 
       if (wmState?.userMoved) {
@@ -551,30 +1106,25 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
         return;
       }
 
-      const winRect = ui.windowEl.getBoundingClientRect();
       let left;
       let top;
 
       if (isPortraitTouch) {
-        const barEl = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-bar') : null;
-        const barTop = barEl ? barEl.getBoundingClientRect().top : vh - 190;
         const gapTop = Math.round(winRect.bottom);
         const gap = Math.max(0, barTop - gapTop);
-        left = Math.round((vw - dockW) / 2);
-        top = Math.round(gapTop + Math.max(6, (gap - dockH) * 0.6));
+        left = isExpanded && scoreEl
+          ? Math.max(6, Math.round((vw - dockW - 120) / 2))
+          : Math.round((vw - dockW) / 2);
+        top = Math.round(gapTop + Math.max(6, (gap - dockH) * 0.5));
         top = Math.max(gapTop + 6, Math.min(Math.round(barTop - dockH - 6), top));
       } else if (isLandscapeTouch) {
-        const rightPad = typeof d.querySelector === 'function' ? d.querySelector('.yaac-touch-pad.right') : null;
-        const padRect = rightPad ? rightPad.getBoundingClientRect() : null;
         if (padRect) {
           left = Math.round(padRect.left + (padRect.width - dockW) / 2);
-          top = Math.round(padRect.top - dockH - 14);
         } else {
           left = Math.round(winRect.right + 12);
-          top = Math.round(winRect.top + 12);
         }
         left = Math.max(Math.round(winRect.right + 6), Math.min(vw - dockW - 6, left));
-        top = Math.max(8, Math.min(padRect ? Math.round(padRect.top - dockH - 6) : vh - dockH - 8, top));
+        top = Math.max(8, Math.round(landscapeMaxBottom - dockH));
       } else if (ui.maximized) {
         left = Math.round(vw - dockW - 8);
         top = Math.round(vh - dockH - 8);
@@ -620,15 +1170,15 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
       axis: 'both',
       minWidth: 84,
       minHeight: 96,
-      maxWidth: 180,
-      maxHeight: 210,
+      maxWidth: 300,
+      maxHeight: 420,
       onResize({ width }) {
         applyEasySize(width);
         const st = wm.getWindowState('easy');
         if (st) {
           const rect = dock.getBoundingClientRect();
           st.userW = Math.round(rect.width) || width;
-          st.userH = Math.round(rect.height) || 126;
+          st.userH = Math.round(rect.height) || 144;
         }
       },
     });
@@ -645,10 +1195,70 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     ctrl.toggle();
     if (typeof btn.blur === 'function') btn.blur();
   };
+  const onConfigToggle = (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    const cur = ctrl.getSettings();
+    const nextOpen = !cur.configOpen;
+    const st = wm?.getWindowState('easy');
+    if (st) {
+      if (!st.userResized) {
+        resetEasySize();
+      } else {
+        if (nextOpen && st.userW < 208) {
+          st.userW = 208;
+          dock.style.width = '208px';
+        }
+        st.userH = 0;
+      }
+    } else {
+      resetEasySize();
+    }
+    ctrl.setSettings({ ...cur, configOpen: nextOpen });
+    if (st?.userResized) {
+      const rect = dock.getBoundingClientRect();
+      st.userH = Math.round(rect.height) || st.userH;
+    }
+    positionDock();
+    if (typeof configToggle.blur === 'function') configToggle.blur();
+  };
+  const onResetClick = (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    ctrl.resetSettings();
+    if (typeof resetButton.blur === 'function') resetButton.blur();
+  };
   const preventCtx = (e) => e.preventDefault();
+
+  for (const def of EASY_MOD_DEFS) {
+    const cb = modCheckboxes[def.key];
+    const onChangeCb = () => {
+      const cur = ctrl.getSettings();
+      ctrl.setSettings({
+        ...cur,
+        mods: { ...cur.mods, [def.key]: Boolean(cb.checked) },
+      });
+      if (typeof cb.blur === 'function') cb.blur();
+    };
+    cb.addEventListener('change', onChangeCb);
+    checkboxCleanups.push(() => cb.removeEventListener('change', onChangeCb));
+  }
+  for (const def of EASY_HOLD_DEFS) {
+    const cb = holdCheckboxes[def.action];
+    const onChangeCb = () => {
+      const cur = ctrl.getSettings();
+      ctrl.setSettings({
+        ...cur,
+        hold: { ...cur.hold, [def.action]: Boolean(cb.checked) },
+      });
+      if (typeof cb.blur === 'function') cb.blur();
+    };
+    cb.addEventListener('change', onChangeCb);
+    checkboxCleanups.push(() => cb.removeEventListener('change', onChangeCb));
+  }
 
   btn.addEventListener('click', onClick);
   btn.addEventListener('contextmenu', preventCtx);
+  configToggle.addEventListener('click', onConfigToggle);
+  resetButton.addEventListener('click', onResetClick);
 
   positionDock();
 
@@ -659,6 +1269,11 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
     header,
     grip,
     button: btn,
+    configToggle,
+    settingsPanel,
+    modCheckboxes,
+    holdCheckboxes,
+    resetButton,
     controller: ctrl,
     positionDock,
     destroy() {
@@ -671,6 +1286,9 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win } = {}) {
       ui.openModal = origOpenModal;
       btn.removeEventListener('click', onClick);
       btn.removeEventListener('contextmenu', preventCtx);
+      configToggle.removeEventListener('click', onConfigToggle);
+      resetButton.removeEventListener('click', onResetClick);
+      for (const cleanup of checkboxCleanups) cleanup();
       if (wm) {
         wm.unregisterWindow('easy');
         wm.release();

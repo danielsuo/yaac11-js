@@ -446,8 +446,8 @@ export function acquireWindowManager({ ui, doc, win } = {}) {
           ui.windowEl.style.top = `${clamped.top}px`;
           ui.windowEl.style.margin = '0';
         }
-        if (scoreEntry) scoreEntry.onLayout?.(null, { vw, vh, touch: true });
         if (easyEntry) easyEntry.onLayout?.(null, { vw, vh, touch: true });
+        if (scoreEntry) scoreEntry.onLayout?.(null, { vw, vh, touch: true });
       }
     } finally {
       applyingLayout = false;

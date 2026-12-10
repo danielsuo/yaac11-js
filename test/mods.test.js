@@ -8,7 +8,14 @@ import { MOD_REGISTRY, isModsDisabled, areModsEnabled, initMods } from '../mods/
 import { shouldEnableTouchControls } from '../mods/touch-controls.js';
 import {
   EASY_ACTIONS,
+  ALL_HOLD_ACTIONS,
   EASY_MAX_SETTINGS,
+  EASY_DEFAULT_SETTINGS,
+  EASY_MOD_DEFS,
+  EASY_HOLD_DEFS,
+  EASY_SETTINGS_STORAGE_KEY,
+  sanitizeEasySettings,
+  applyEasySettings,
   createEasyController,
   initEasyButtonMod,
 } from '../mods/easy-button.js';
@@ -1574,4 +1581,365 @@ test('regression: Wave 4001 + EASY + hyper keeps all rocks on-screen, and runawa
   assert.equal(engine.wave, 4002);
 
   scoreCtrl.destroy();
+});
+
+test('configurable EASY settings: selective upgrades, invulnerable without shield, H hyperspace + all hold keys, live toggle & snapshot restore', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+  engine.startNewGame();
+  engine.rocks.length = 0;
+  engine.aliens.length = 0;
+  engine.bullets.length = 0;
+  engine.tick = engine.respawnEndTick + 20;
+
+  // 1) Sanitization normalizes corrupt/partial inputs cleanly at boundary.
+  const clean = sanitizeEasySettings({
+    mods: { maxEngine: false, invulnerable: 'truthy', unknownKey: true },
+    hold: { hyper: true, spinCW: false, fire: false, shield: false },
+    configOpen: true,
+  });
+  assert.equal(clean.mods.maxEngine, false);
+  assert.equal(clean.mods.maxWeapon, true);
+  assert.equal(clean.mods.invulnerable, true);
+  assert.equal('unknownKey' in clean.mods, false);
+  assert.equal(clean.hold.hyper, true);
+  assert.equal(clean.hold.spinCW, false);
+  assert.equal(clean.configOpen, true);
+  assert.deepEqual(ALL_HOLD_ACTIONS, ['fire', 'spinCCW', 'spinCW', 'thrust', 'shield', 'hyper']);
+  assert.equal(EASY_MOD_DEFS.length, 7);
+  assert.equal(EASY_HOLD_DEFS.length, 6);
+
+  // 2) Selective mods + H (Hyperspace) + Thrust + Spin CCW (no Fire, no Shield):
+  const memStore = new Map();
+  const storage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+  };
+
+  let hyperSfx = 0;
+  const origOnSfx = engine.onSfx;
+  engine.onSfx = (name) => {
+    if (name === 'hyper') hyperSfx++;
+    origOnSfx?.(name);
+  };
+
+  engine.engMax = 45;
+  engine.wpnMax = 55;
+  engine.shlMax = 60;
+  engine.autoBrake = false;
+  engine.destructoShield = false;
+  engine.repulsorShield = false;
+
+  const ctrl = createEasyController({
+    engine,
+    storage,
+    settings: {
+      mods: {
+        maxEngine: false,
+        maxWeapon: true,
+        maxShield: false,
+        autoBrake: false,
+        destructoShield: false,
+        repulsorShield: false,
+        invulnerable: true,
+      },
+      hold: {
+        fire: false,
+        spinCCW: true,
+        spinCW: false,
+        thrust: true,
+        shield: false,
+        hyper: true,
+      },
+    },
+  });
+
+  // Engage: only maxWeapon applies; engine/shield stay at 45/60; autoBrake/destructo/repulsor stay false!
+  assert.equal(ctrl.engage(), true);
+  assert.equal(engine.wpnMax, 100);
+  assert.equal(engine.mainGuns, 3);
+  assert.equal(engine.engMax, 45, 'unchecked maxEngine must leave engMax untouched');
+  assert.equal(engine.shlMax, 60, 'unchecked maxShield must leave shlMax untouched');
+  assert.equal(engine.autoBrake, false);
+  assert.equal(engine.destructoShield, false);
+  assert.equal(engine.repulsorShield, false);
+
+  // Place rock + enemy bullet directly on Sparky while unshielded: invulnerable keeps Sparky alive!
+  engine.rocks.push({
+    kind: 'rock', size: 64, x: engine.ship.x, y: engine.ship.y, ix: engine.ship.ix, iy: engine.ship.iy,
+    vx: 0, vy: 0, width: 64, height: 64, radius: 28, mass: 28, hasFriction: false, frame: 1, spin: 0, dead: false,
+  });
+  const startDir = engine.ship.dir;
+  engine.stepTicks(3);
+  assert.equal(engine.ship.alive, true, 'invulnerable must protect Sparky even with Shield hold disabled');
+  assert.equal(engine.shipDead, false);
+  assert.equal(engine.ship.shieldOn, false);
+  assert.equal(engine.ship.dir, wrapDir(startDir + 3), 'checked spinCCW must rotate +1 CCW per tick');
+  assert.equal(hyperSfx, 3, 'checked H (Hyperspace) hold must trigger hyperspace jump every tick');
+  assert.ok(Math.hypot(engine.ship.vx, engine.ship.vy) > 0, 'checked thrust hold must accelerate Sparky');
+  assert.equal(engine.bullets.length, 0, 'unchecked fire must not shoot');
+
+  // 3) Live-updating settings while EASY is active: uncheck maxWeapon -> reverts wpnMax to 55 immediately!
+  // Also uncheck hyper & thrust, and enable fire -> releases hyper/thrust cleanly and engages fire.
+  engine.setAction('spinCCW', true); // simulate manual Left key held concurrently
+  ctrl.setSettings({
+    mods: {
+      maxEngine: false,
+      maxWeapon: false,
+      maxShield: false,
+      autoBrake: false,
+      destructoShield: false,
+      repulsorShield: false,
+      invulnerable: true,
+    },
+    hold: {
+      fire: true,
+      spinCCW: false,
+      spinCW: false,
+      thrust: false,
+      shield: false,
+      hyper: false,
+    },
+  });
+  assert.equal(engine.wpnMax, 55, 'live unchecking maxWeapon restores snapshot wpnMax immediately');
+  assert.equal(engine.mainGuns, 1);
+  assert.equal(engine.input.hyper.held, false);
+  assert.equal(engine.input.hyper.edge, false);
+  assert.equal(engine.input.thrust.held, false);
+  assert.equal(engine.input.fire.held, true);
+  assert.equal(engine.input.spinCCW.held, true, 'concurrent manual Left key stays held when mod spinCCW turns off');
+
+  // Persisted to storage cleanly and survives reload.
+  const persisted = sanitizeEasySettings(JSON.parse(storage.getItem(EASY_SETTINGS_STORAGE_KEY)));
+  assert.equal(persisted.mods.maxWeapon, false);
+  assert.equal(persisted.mods.invulnerable, true);
+  assert.equal(persisted.hold.fire, true);
+  assert.equal(persisted.hold.hyper, false);
+
+  // Disengage EASY releases mod-held fire while keeping manual spinCCW until released.
+  assert.equal(ctrl.disengage(), true);
+  assert.equal(engine.input.fire.held, false);
+  assert.equal(engine.input.spinCCW.held, true);
+  engine.setAction('spinCCW', false);
+  assert.equal(engine.input.spinCCW.held, false);
+
+  // applyEasySettings helper with default preset matches EASY_MAX_SETTINGS.
+  applyEasySettings(engine, EASY_DEFAULT_SETTINGS);
+  for (const [key, val] of Object.entries(EASY_MAX_SETTINGS)) {
+    assert.equal(engine[key], val);
+  }
+
+  ctrl.destroy();
+});
+
+test('easy-button collapsible Win95 Config drawer persists settings, blurs all controls, and relayouts window-manager without overlap', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    const classes = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      type: '',
+      title: '',
+      checked: false,
+      disabled: false,
+      textContent: '',
+      blurCount: 0,
+      style: {},
+      dataset: {},
+      children: [],
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) {
+            if (classes.has(cls)) { classes.delete(cls); return false; }
+            classes.add(cls); return true;
+          }
+          if (force) classes.add(cls);
+          else classes.delete(cls);
+          return force;
+        },
+        contains: (cls) => classes.has(cls),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      append(...items) { node.children.push(...items); },
+      appendChild(item) { node.children.push(item); return item; },
+      remove() {},
+      blur() { node.blurCount++; },
+      getBoundingClientRect() {
+        const expanded = classes.has('expanded');
+        const w = parseInt(node.style.width, 10) || (expanded ? 208 : 104);
+        const h = expanded ? 300 : 144;
+        const left = parseInt(node.style.left, 10) || 0;
+        const top = parseInt(node.style.top, 10) || 0;
+        return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        const list = listeners.get(ev);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of [...(listeners.get(ev) || [])]) {
+          fn({ preventDefault() {}, target: node, ...payload });
+        }
+      },
+    };
+    Object.defineProperty(node, 'className', {
+      get: () => [...classes].join(' '),
+      set: (v) => {
+        classes.clear();
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+    });
+    return node;
+  };
+
+  const memStore = new Map();
+  const storage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+  };
+  const head = makeEl('head');
+  const body = makeEl('body');
+  const desktop = makeEl('div');
+  const windowEl = makeEl('div');
+  windowEl.getBoundingClientRect = () => {
+    const left = parseInt(windowEl.style.left, 10) || 200;
+    const top = parseInt(windowEl.style.top, 10) || 140;
+    return { left, top, right: left + 624, bottom: top + 478, width: 624, height: 478 };
+  };
+  const doc = {
+    head,
+    body,
+    hidden: false,
+    createElement: makeEl,
+    querySelector: () => null,
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    localStorage: storage,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const ui = {
+    desktop,
+    windowEl,
+    playfieldW: 500,
+    playfieldH: 400,
+    maximized: false,
+    fitToViewport() {},
+    syncHud() {},
+    syncMenuStates() {},
+    openModal() {},
+  };
+
+  const mod = initEasyButtonMod({ engine, ui, doc, win });
+  assert.ok(mod.configToggle, 'must expose configToggle button');
+  assert.ok(mod.settingsPanel, 'must expose collapsible settingsPanel');
+  assert.equal(mod.dock.classList.contains('expanded'), false, 'collapsed by default');
+  assert.equal(mod.configToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(mod.settingsPanel.hidden, true);
+
+  // Expand Config drawer -> updates dock class, blurs toggle, and relayouts with 0 overlap!
+  mod.configToggle.dispatch('click');
+  assert.equal(mod.dock.classList.contains('expanded'), true);
+  assert.equal(mod.configToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(mod.settingsPanel.hidden, false);
+  assert.equal(mod.configToggle.blurCount, 1, 'configToggle must blur so Spacebar never re-toggles drawer');
+
+  const gameRect = ui.windowEl.getBoundingClientRect();
+  const easyRect = mod.dock.getBoundingClientRect();
+  assert.equal(rectsOverlap(gameRect, easyRect), false, 'expanded MOD dock must not overlap #game-window');
+
+  // Toggle "H (Hyper)" checkbox ON, "Spin CW" OFF, and "Max Engine" OFF -> persists & blurs checkbox!
+  const hyperCb = mod.holdCheckboxes.hyper;
+  const spinCwCb = mod.holdCheckboxes.spinCW;
+  const maxEngCb = mod.modCheckboxes.maxEngine;
+  assert.ok(hyperCb && spinCwCb && maxEngCb);
+
+  hyperCb.checked = true;
+  hyperCb.dispatch('change');
+  assert.equal(hyperCb.blurCount, 1, 'checkbox change must blur for Spacebar safety');
+
+  spinCwCb.checked = false;
+  spinCwCb.dispatch('change');
+
+  maxEngCb.checked = false;
+  maxEngCb.dispatch('change');
+
+  mod.button.dispatch('click');
+  assert.equal(engine.input.hyper.held, true);
+  assert.equal(engine.input.spinCW.held, false);
+  assert.equal(engine.engMax, 50);
+
+  // Reloading initEasyButtonMod from localStorage restores exact toggles & expanded state!
+  mod.destroy();
+  engine.clearInput();
+  const mod2 = initEasyButtonMod({ engine, ui, doc, win });
+  assert.equal(mod2.dock.classList.contains('expanded'), true);
+  assert.equal(mod2.holdCheckboxes.hyper.checked, true);
+  assert.equal(mod2.holdCheckboxes.spinCW.checked, false);
+  assert.equal(mod2.modCheckboxes.maxEngine.checked, false);
+
+  // Reset button restores EASY_DEFAULT_SETTINGS and blurs.
+  mod2.resetButton.dispatch('click');
+  assert.equal(mod2.resetButton.blurCount, 1);
+  assert.equal(mod2.holdCheckboxes.hyper.checked, false);
+  assert.equal(mod2.holdCheckboxes.spinCW.checked, true);
+  assert.equal(mod2.modCheckboxes.maxEngine.checked, true);
+
+  // Regression (task-5035 review):
+  // 1) Toggling Config or Hold Keys while EASY is active with maxEngine=false must NOT clobber
+  //    live engCur/bonuses, and disengage()/exportSaveData() must scope snapshot restoration to enabled mods only.
+  // 2) .yaac-easy-settings CSS enables touch-action: pan-y for mobile landscape drawer scrolling.
+  const easyStyle = head.children.find((el) => el.id === 'yaac-easy-style');
+  assert.ok(easyStyle?.textContent.includes('touch-action: pan-y'), 'settings drawer must allow vertical touch scrolling');
+
+  mod2.modCheckboxes.maxEngine.checked = false;
+  mod2.modCheckboxes.maxEngine.dispatch('change');
+  engine.engMax = 50;
+  engine.engCur = 50;
+  engine.wpnMax = 50;
+
+  mod2.button.dispatch('click'); // engage EASY (maxEngine=false, maxWeapon=true)
+  assert.equal(engine.wpnMax, 100);
+  assert.equal(engine.engMax, 50);
+  // Simulate spending engine energy + collecting a real +5 Engine Max bonus while EASY is active!
+  engine.engMax = 55;
+  engine.engCur = 33;
+  // Click Config toggle (configOpen change) and toggle H: Hyper (hold change) -> live engMax=55, engCur=33 MUST remain!
+  mod2.configToggle.dispatch('click');
+  mod2.holdCheckboxes.hyper.checked = true;
+  mod2.holdCheckboxes.hyper.dispatch('change');
+  assert.equal(engine.engMax, 55, 'config/hold changes must not clobber unchecked mod engMax');
+  assert.equal(engine.engCur, 33, 'config/hold changes must not clobber unchecked mod engCur');
+
+  // exportSaveData() while EASY is active preserves live engMax=55/engCur=33 while restoring wpnMax=50!
+  const scopedExport = engine.exportSaveData();
+  assert.equal(scopedExport.engMax, 55);
+  assert.equal(scopedExport.engCur, 33);
+  assert.equal(scopedExport.wpnMax, 50);
+
+  // Disengage preserves live engMax=55/engCur=33 while restoring wpnMax=50!
+  mod2.button.dispatch('click');
+  assert.equal(engine.engMax, 55);
+  assert.equal(engine.engCur, 33);
+  assert.equal(engine.wpnMax, 50);
+
+  mod2.destroy();
 });
