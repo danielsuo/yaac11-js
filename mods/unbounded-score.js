@@ -813,6 +813,37 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   let insideModStart = false;
   let insideModLoad = false;
   const ramKilledAliens = new WeakSet();
+  let rocksLeftDirty = true;
+  let cachedRocksLen = -1;
+  let cachedRocksWave = -1;
+  let cachedRocksLeft = { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
+
+  const getCachedRocksLeft = () => {
+    const len = Array.isArray(engine?.rocks) ? engine.rocks.length : 0;
+    const wave = Number(engine?.wave) || 0;
+    if (rocksLeftDirty || len !== cachedRocksLen || wave !== cachedRocksWave) {
+      cachedRocksLeft = computeRocksLeft(engine);
+      cachedRocksLen = len;
+      cachedRocksWave = wave;
+      rocksLeftDirty = false;
+    }
+    return {
+      live: cachedRocksLeft.live,
+      total: cachedRocksLeft.total,
+      bySize: { ...cachedRocksLeft.bySize },
+    };
+  };
+
+  const syncRocksLen = () => {
+    if (!rocksLeftDirty && Array.isArray(engine?.rocks)) {
+      const len = engine.rocks.length;
+      if (len === cachedRocksLeft.live || len === cachedRocksLen) {
+        cachedRocksLen = len;
+      } else {
+        rocksLeftDirty = true;
+      }
+    }
+  };
 
   const origAddScore = typeof engine?.addScore === 'function' ? engine.addScore.bind(engine) : null;
   const origSetScore = typeof engine?.setScore === 'function' ? engine.setScore.bind(engine) : null;
@@ -823,6 +854,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   const origQuitToTitle = typeof engine?.quitToTitle === 'function' ? engine.quitToTitle.bind(engine) : null;
   const origStepTick = typeof engine?.stepTick === 'function' ? engine.stepTick.bind(engine) : null;
   const origInitWave = typeof engine?._initWave === 'function' ? engine._initWave.bind(engine) : null;
+  const origUpdateRocks = typeof engine?._updateRocks === 'function' ? engine._updateRocks.bind(engine) : null;
   const origSpawnRock = typeof engine?.spawnRock === 'function' ? engine.spawnRock.bind(engine) : null;
   const origDestroyRock = typeof engine?._destroyRock === 'function' ? engine._destroyRock.bind(engine) : null;
   const origSpawnPlayerBullet = typeof engine?._spawnPlayerBullet === 'function'
@@ -873,7 +905,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       playTicks: counters.playTicks,
       runTime: formatRunTime(counters.playTicks),
       peakRocks: counters.peakRocks,
-      rocksLeft: computeRocksLeft(engine),
+      rocksLeft: getCachedRocksLeft(),
       shipsLost: counters.shipsLost,
       hyperspaceJumps: counters.hyperspaceJumps,
       startWaveOffset: counters.startWaveOffset || 1,
@@ -906,6 +938,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   };
 
   const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, baselineRocks = 0, skipBestUpdate = false } = {}) => {
+    rocksLeftDirty = true;
     counters = createEmptyRunCounters();
     counters.startBaselineScore = toNonNegativeBigInt(baselineScore);
     counters.startBaselineRocks = Math.max(0, Math.trunc(Number(baselineRocks) || 0));
@@ -1098,6 +1131,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       let res;
       try {
         res = origStepTick(...args);
+        syncRocksLen();
         if (wasPlaying && engine.state === GameState.NEXT_WAVE) {
           counters.wavesCleared++;
         }
@@ -1118,6 +1152,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       let res;
       try {
         res = origInitWave(...args);
+        rocksLeftDirty = true;
         counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
       } finally {
         stepDepth--;
@@ -1127,9 +1162,33 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     };
   }
 
+  if (origUpdateRocks) {
+    engine._updateRocks = function wrappedUpdateRocks(...args) {
+      const res = origUpdateRocks(...args);
+      syncRocksLen();
+      return res;
+    };
+  }
+
   if (origSpawnRock) {
     engine.spawnRock = function wrappedSpawnRock(...args) {
+      const lenBefore = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
       const rock = origSpawnRock(...args);
+      const lenAfter = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
+      if (!rocksLeftDirty && rock && lenBefore === cachedRocksLen && lenAfter === lenBefore + 1) {
+        if (!rock.dead) {
+          const sz = rock.size;
+          const rem = ROCK_REMAINING_KILLS[sz] || 0;
+          if (sz === 64 || sz === 48 || sz === 32 || sz === 24) {
+            cachedRocksLeft.bySize[sz]++;
+          }
+          cachedRocksLeft.live++;
+          cachedRocksLeft.total += rem;
+        }
+        cachedRocksLen = lenAfter;
+      } else {
+        rocksLeftDirty = true;
+      }
       counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
       emit();
       return rock;
@@ -1138,10 +1197,31 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
 
   if (origDestroyRock) {
     engine._destroyRock = function wrappedDestroyRock(rock, awardScore, impactSource = null) {
+      const lenBefore = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
       const wasAlive = Boolean(rock && !rock.dead);
       const eligible = Boolean(wasAlive && awardScore);
       const size = rock?.size;
-      const res = origDestroyRock(rock, awardScore, impactSource);
+      const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && Array.isArray(engine?.rocks);
+      if (canDecrementEarly) {
+        const rem = ROCK_REMAINING_KILLS[size] || 0;
+        if (size === 64 || size === 48 || size === 32 || size === 24) {
+          cachedRocksLeft.bySize[size] = Math.max(0, cachedRocksLeft.bySize[size] - 1);
+        }
+        cachedRocksLeft.live = Math.max(0, cachedRocksLeft.live - 1);
+        cachedRocksLeft.total = Math.max(0, cachedRocksLeft.total - rem);
+      } else if (wasAlive) {
+        rocksLeftDirty = true;
+      }
+      let res;
+      try {
+        res = origDestroyRock(rock, awardScore, impactSource);
+      } catch (err) {
+        if (canDecrementEarly) rocksLeftDirty = true;
+        throw err;
+      }
+      if (canDecrementEarly && !rock?.dead) {
+        rocksLeftDirty = true;
+      }
       if (eligible && rock?.dead) {
         counters.rocks.total++;
         if (size === 64 || size === 48 || size === 32 || size === 24) {
@@ -1177,6 +1257,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       if (deltaHits > 0) {
         counters.combat.bulletsHit += deltaHits;
       }
+      syncRocksLen();
       emit();
       return res;
     };
@@ -1188,6 +1269,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       const hyperPending = Boolean(engine.ship?.alive && engine.input?.hyper?.edge);
       const aliveAliens = (engine.aliens || []).filter((a) => a && !a.dead && a.hp > 0);
       const res = origUpdateShip(...args);
+      syncRocksLen();
       if (hyperPending && engine.input && !engine.input.hyper.edge) {
         counters.hyperspaceJumps++;
       }
@@ -1250,6 +1332,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     if (origQuitToTitle) engine.quitToTitle = origQuitToTitle;
     if (origStepTick) engine.stepTick = origStepTick;
     if (origInitWave) engine._initWave = origInitWave;
+    if (origUpdateRocks) engine._updateRocks = origUpdateRocks;
     if (origSpawnRock) engine.spawnRock = origSpawnRock;
     if (origDestroyRock) engine._destroyRock = origDestroyRock;
     if (origSpawnPlayerBullet) engine._spawnPlayerBullet = origSpawnPlayerBullet;

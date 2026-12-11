@@ -26,7 +26,10 @@ import {
   GameObject,
   REASON,
   ROCK_UNIT_SPHERE,
+  SPHERE_PARTS,
+  SPHERE_TEXCOORDS,
 } from '../src/entities.js';
+import { WebGLRenderer } from '../src/gl.js';
 import { LightPool, MAX_DYNAMIC_LIGHTS } from '../src/lights.js';
 import {
   PI,
@@ -683,4 +686,152 @@ test('deferred WebAudio resume starts both looping thruster and in-flight one-sh
   engine.world.persistPendingHiScore();
   assert.equal(engine.world.hiScore, 0);
   assert.equal(backing.getItem(HI_SCORE_KEY), '640');
+});
+
+test('WebGL world spatial grid matches linear lowest-index collision & WebGLRenderer caches static sphere buffers and GL state', () => {
+  const { engine } = makeEngine(999);
+  const world = engine.world;
+  world.flushLevel();
+  const rng = createRng(createSeededRandom(12345));
+
+  for (let i = 0; i < 120; i++) {
+    const o = new GameObject();
+    o.side = i % 3;
+    o.width = 0.25 + (i % 4) * 0.05;
+    o.collidable = i % 17 !== 0;
+    o.dying = i % 23 === 0;
+    o.pos[12] = rng.random() * 6.4 - 3.2;
+    o.pos[13] = rng.random() * 4.8 - 2.4;
+    world.addObject(o);
+  }
+  world._buildObjGrid();
+
+  for (let q = 0; q < 50; q++) {
+    const probe = new GameObject();
+    probe.side = q % 3;
+    probe.width = 0.2;
+    probe.pos[12] = rng.random() * 6.4 - 3.2;
+    probe.pos[13] = rng.random() * 4.8 - 2.4;
+
+    const gridHit = world.checkCollisions(probe);
+    let linearHit = null;
+    for (let i = 0; i < world.objects.length; i++) {
+      const obj = world.objects[i];
+      if (obj !== probe && obj.overlapping(probe)) {
+        linearHit = obj;
+        break;
+      }
+    }
+    assert.equal(gridHit, linearHit, `probe ${q} collision mismatch`);
+  }
+
+  // Mock WebGL context verifying static buffer caching & redundant GL call elimination.
+  let staticUploads = 0;
+  let dynUploads = 0;
+  let texBinds = 0;
+  let uniform1iCalls = 0;
+  const bufUses = new Map();
+  const mockGl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    STREAM_DRAW: 0x88e0,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    DEPTH_TEST: 0x0b71,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    CCW: 0x0901,
+    BACK: 0x0405,
+    CULL_FACE: 0x0b44,
+    LEQUAL: 0x0203,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    TRIANGLE_FAN: 0x0006,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    createShader: () => ({}),
+    deleteShader() {},
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    attachShader() {},
+    bindAttribLocation() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    useProgram() {},
+    getUniformLocation: (_p, name) => name,
+    createBuffer: () => ({ id: bufUses.size + 1 }),
+    bindBuffer() {},
+    bufferData(_t, _d, usage) {
+      if (usage === 0x88e4) staticUploads++;
+      else dynUploads++;
+    },
+    createTexture: () => ({ tex: true }),
+    bindTexture() { texBinds++; },
+    texImage2D() {},
+    generateMipmap() {},
+    texParameteri() {},
+    pixelStorei() {},
+    viewport() {},
+    clearColor() {},
+    clearDepth() {},
+    depthFunc() {},
+    enable() {},
+    disable() {},
+    blendFunc() {},
+    frontFace() {},
+    cullFace() {},
+    activeTexture() {},
+    clear() {},
+    uniform1i() { uniform1iCalls++; },
+    uniform1f() {},
+    uniform1fv() {},
+    uniform3f() {},
+    uniform3fv() {},
+    uniform4fv() {},
+    uniformMatrix3fv() {},
+    uniformMatrix4fv() {},
+    vertexAttrib3f() {},
+    vertexAttrib4f() {},
+    vertexAttrib4fv() {},
+    enableVertexAttribArray() {},
+    disableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    drawArrays() {},
+    drawElements() {},
+  };
+  const canvas = { width: 640, height: 480, getContext: () => mockGl };
+  const glr = new WebGLRenderer(canvas, new LightPool());
+  glr.uploadTexture('rock', { width: 1, height: 1, channels: 4, data: new Uint8Array([255, 255, 255, 255]) });
+
+  const staticBefore = staticUploads;
+  const dynBefore = dynUploads;
+  const pts = new Float32Array(ROCK_UNIT_SPHERE);
+  for (let frame = 0; frame < 3; frame++) {
+    glr.beginFrame();
+    for (let k = 0; k < 10; k++) {
+      glr.pushMatrix();
+      glr.translate(k * 0.1, 0, -6);
+      glr.setTexture(true);
+      glr.bindTexture('rock');
+      glr.drawSphere(pts, ROCK_UNIT_SPHERE, SPHERE_TEXCOORDS, SPHERE_PARTS);
+      glr.popMatrix();
+    }
+    assert.equal(glr._mvDepth, 0);
+  }
+  // Only 6 static uploads once (normals, uvs, 4 part index buffers), 30 dynamic point uploads (10 rocks x 3 frames), and 1 bindTexture!
+  assert.equal(staticUploads - staticBefore, 6);
+  assert.equal(dynUploads - dynBefore, 30);
+  assert.equal(texBinds, 1); // 1 in uploadTexture; bindTexture('rock') reuses bound texture!
+  assert.ok(uniform1iCalls <= 6, `expected cached uniform1i calls, got ${uniform1iCalls}`);
 });

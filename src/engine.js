@@ -68,6 +68,11 @@ export const MAX_SHIELD_IMPULSE_VEL = 16;
 export const MAX_ENTITY_SPEED = 24;
 export const MAX_SHIP_SPEED = 64;
 
+const ROCK_GRID_THRESHOLD = 48;
+const ROCK_GRID_COLS = 16;
+const ROCK_GRID_ROWS = 13;
+const OCCLUDED_ROCK_THRESHOLD = 64;
+
 export function clampSpeed(v, maxSpeed) {
   if (!Number.isFinite(v)) return 0;
   if (v > maxSpeed) return maxSpeed;
@@ -75,37 +80,44 @@ export function clampSpeed(v, maxSpeed) {
   return v;
 }
 
+function advanceToroidalFast(obj, vx, vy) {
+  obj.x += vx;
+  obj.y -= vy;
+  let ix = Math.round(obj.x);
+  if (ix < 0 || ix >= VIRTUAL_WIDTH) {
+    obj.x -= Math.floor(ix / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+    ix = Math.round(obj.x);
+    if (ix < 0) {
+      obj.x += VIRTUAL_WIDTH;
+      ix = Math.round(obj.x);
+    } else if (ix >= VIRTUAL_WIDTH) {
+      obj.x -= VIRTUAL_WIDTH;
+      ix = Math.round(obj.x);
+    }
+  }
+  obj.ix = ix;
+  const h = obj.height || 0;
+  let iy = Math.round(obj.y);
+  const top = iy - h;
+  if (top < 0 || top >= VIRTUAL_HEIGHT) {
+    obj.y -= Math.floor(top / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
+    iy = Math.round(obj.y);
+    const wrappedTop = iy - h;
+    if (wrappedTop < 0) {
+      obj.y += VIRTUAL_HEIGHT;
+      iy = Math.round(obj.y);
+    } else if (wrappedTop >= VIRTUAL_HEIGHT) {
+      obj.y -= VIRTUAL_HEIGHT;
+      iy = Math.round(obj.y);
+    }
+  }
+  obj.iy = iy;
+}
+
 export function wrapEntityToroidally(obj) {
   if (!Number.isFinite(obj.x)) obj.x = 0;
   if (!Number.isFinite(obj.y)) obj.y = obj.height || 0;
-
-  obj.ix = Math.round(obj.x);
-  if (obj.ix < 0 || obj.ix >= VIRTUAL_WIDTH) {
-    obj.x -= Math.floor(obj.ix / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
-    obj.ix = Math.round(obj.x);
-    if (obj.ix < 0) {
-      obj.x += VIRTUAL_WIDTH;
-      obj.ix = Math.round(obj.x);
-    } else if (obj.ix >= VIRTUAL_WIDTH) {
-      obj.x -= VIRTUAL_WIDTH;
-      obj.ix = Math.round(obj.x);
-    }
-  }
-
-  obj.iy = Math.round(obj.y);
-  const top = obj.iy - (obj.height || 0);
-  if (top < 0 || top >= VIRTUAL_HEIGHT) {
-    obj.y -= Math.floor(top / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
-    obj.iy = Math.round(obj.y);
-    const wrappedTop = obj.iy - (obj.height || 0);
-    if (wrappedTop < 0) {
-      obj.y += VIRTUAL_HEIGHT;
-      obj.iy = Math.round(obj.y);
-    } else if (wrappedTop >= VIRTUAL_HEIGHT) {
-      obj.y -= VIRTUAL_HEIGHT;
-      obj.iy = Math.round(obj.y);
-    }
-  }
+  advanceToroidalFast(obj, 0, 0);
 }
 
 export function sanitizeEntityMotion(obj) {
@@ -230,6 +242,15 @@ export class YaacEngine {
     this.shrapnel = [];
     this.bonuses = [];
 
+    // Reusable 32x32 uniform spatial grid over 500x400 for high-rock broadphase.
+    this._rockGridHead = new Int32Array(ROCK_GRID_COLS * ROCK_GRID_ROWS);
+    this._rockNext = new Int32Array(0);
+    this._rockGridValid = false;
+    this._rockGridCount = 0;
+    this._rockGridMaxR = 32;
+    this._rocksHasDead = false;
+    this._shipRockHits = [];
+
     this._initStars();
   }
 
@@ -328,10 +349,17 @@ export class YaacEngine {
     const clamped = Math.max(0, Math.min(250, dtMs));
     this._accumMs += clamped;
     let steps = 0;
+    this._needsRender = false;
     while (this._accumMs >= TICK_MS) {
       this._accumMs -= TICK_MS;
+      this._skipRender = this._accumMs >= TICK_MS;
       this.stepTick();
       steps++;
+    }
+    this._skipRender = false;
+    if (this._needsRender) {
+      this._needsRender = false;
+      this.renderPlayfield();
     }
     return steps;
   }
@@ -1236,13 +1264,23 @@ export class YaacEngine {
     this._updateParticles(this.fireballs, DEFAULTS.fireballFrames);
     this._updateParticles(this.shrapnel, DEFAULTS.particleFrames);
     this._updateParticles(this.thrustParticles, DEFAULTS.particleFrames);
-    this._updateBullets();
+    this._updateBullets(true);
     this._updateAliens();
     this._updateBonuses();
     this._updateShip();
+    if (this._rocksHasDead) {
+      this._rocksHasDead = false;
+      this._rockGridValid = false;
+      this._compact(this.rocks);
+    }
 
     // 2. Render frame in exact YAAC z-order (seg1:3ef0..3f84).
-    this.renderPlayfield();
+    if (this._skipRender) {
+      this._needsRender = true;
+    } else {
+      this._needsRender = false;
+      this.renderPlayfield();
+    }
 
     // 3. Check escalating badguy spawns (seg1:3bcf..3e4c).
     this._checkAlienSpawns();
@@ -1271,39 +1309,170 @@ export class YaacEngine {
     }
   }
 
-  _updateRocks() {
-    for (let i = 0; i < this.rocks.length; i++) {
-      const r = this.rocks[i];
+  _buildRockGrid(count) {
+    this._rockGridHead.fill(-1);
+    if (this._rockNext.length < count) {
+      let cap = Math.max(256, this._rockNext.length || 256);
+      while (cap < count) cap *= 2;
+      this._rockNext = new Int32Array(cap);
+    }
+    const head = this._rockGridHead;
+    const next = this._rockNext;
+    const rocks = this.rocks;
+    let maxR = 0;
+    for (let j = count - 1; j >= 0; j--) {
+      const r = rocks[j];
       if (r.dead) continue;
-      this._stepMotion(r);
+      if (r.radius > maxR) maxR = r.radius;
+      const cx = r.x + r.width * 0.5;
+      const cy = r.y - r.height * 0.5;
+      const gx = cx < 0 ? 0 : (cx >= 512 ? 15 : ((cx | 0) >> 5));
+      const gy = cy < 0 ? 0 : (cy >= 416 ? 12 : ((cy | 0) >> 5));
+      const cell = gy * ROCK_GRID_COLS + gx;
+      next[j] = head[cell];
+      head[cell] = j;
+    }
+    this._rockGridValid = true;
+    this._rockGridCount = count;
+    this._rockGridMaxR = maxR;
+  }
+
+  _findFirstHitRock(ent, useGrid, indexedCount) {
+    const rocks = this.rocks;
+    if (!useGrid) {
+      for (let j = 0; j < rocks.length; j++) {
+        const r = rocks[j];
+        if (!r.dead && circlesOverlap(ent, r)) return r;
+      }
+      return null;
+    }
+    const head = this._rockGridHead;
+    const next = this._rockNext;
+    const margin = this._rockGridMaxR + ent.radius + 1;
+    const qx = ent.x + ent.width * 0.5;
+    const qy = ent.y - ent.height * 0.5;
+    const xMin = qx - margin;
+    const xMax = qx + margin;
+    const yMin = qy - margin;
+    const yMax = qy + margin;
+    const gx0 = xMin < 0 ? 0 : (xMin >= 512 ? 15 : ((xMin | 0) >> 5));
+    const gx1 = xMax < 0 ? 0 : (xMax >= 512 ? 15 : ((xMax | 0) >> 5));
+    const gy0 = yMin < 0 ? 0 : (yMin >= 416 ? 12 : ((yMin | 0) >> 5));
+    const gy1 = yMax < 0 ? 0 : (yMax >= 416 ? 12 : ((yMax | 0) >> 5));
+
+    let bestIdx = indexedCount;
+    let bestRock = null;
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowBase = gy * ROCK_GRID_COLS;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        let j = head[rowBase + gx];
+        while (j !== -1 && j < bestIdx) {
+          const r = rocks[j];
+          if (!r.dead && circlesOverlap(ent, r)) {
+            bestIdx = j;
+            bestRock = r;
+            break;
+          }
+          j = next[j];
+        }
+      }
+    }
+    if (bestRock !== null) return bestRock;
+    for (let j = indexedCount; j < rocks.length; j++) {
+      const r = rocks[j];
+      if (!r.dead && circlesOverlap(ent, r)) return r;
+    }
+    return null;
+  }
+
+  _updateRocks() {
+    const rocks = this.rocks;
+    let anyDead = false;
+    for (let i = 0; i < rocks.length; i++) {
+      const r = rocks[i];
+      if (r.dead) {
+        anyDead = true;
+        continue;
+      }
+      if (
+        Number.isFinite(r.vx) &&
+        Number.isFinite(r.vy) &&
+        Number.isFinite(r.x) &&
+        Number.isFinite(r.y) &&
+        !r.hasFriction
+      ) {
+        let vx = r.vx;
+        if (vx > MAX_ENTITY_SPEED) vx = MAX_ENTITY_SPEED;
+        else if (vx < -MAX_ENTITY_SPEED) vx = -MAX_ENTITY_SPEED;
+        let vy = r.vy;
+        if (vy > MAX_ENTITY_SPEED) vy = MAX_ENTITY_SPEED;
+        else if (vy < -MAX_ENTITY_SPEED) vy = -MAX_ENTITY_SPEED;
+        r.vx = vx;
+        r.vy = vy;
+        advanceToroidalFast(r, vx, vy);
+      } else {
+        this._stepMotion(r);
+      }
       r.frame = wrapDir(r.frame + r.spin);
     }
-    this._compact(this.rocks);
+    this._rockGridValid = false;
+    if (anyDead) this._compact(rocks);
   }
 
   _updateParticles(list, maxFrame) {
+    let w = 0;
     for (let i = 0; i < list.length; i++) {
       const p = list[i];
       if (p.dead) continue;
-      this._stepMotion(p);
+      if (
+        Number.isFinite(p.vx) &&
+        Number.isFinite(p.vy) &&
+        Number.isFinite(p.x) &&
+        Number.isFinite(p.y) &&
+        !p.hasFriction
+      ) {
+        advanceToroidalFast(p, p.vx, p.vy);
+      } else {
+        this._stepMotion(p);
+      }
       if (p.frame < maxFrame) p.frame++;
       p.life--;
-      if (p.life <= 0) p.dead = true;
+      if (p.life <= 0) {
+        p.dead = true;
+      } else {
+        if (w !== i) list[w] = p;
+        w++;
+      }
     }
-    this._compact(list);
+    list.length = w;
   }
 
-  _updateBullets() {
-    for (let i = 0; i < this.bullets.length; i++) {
+  _updateBullets(deferCompact = false) {
+    const bulletCount = this.bullets.length;
+    if (bulletCount === 0) {
+      if (!deferCompact && this._rocksHasDead) {
+        this._rocksHasDead = false;
+        this._rockGridValid = false;
+        this._compact(this.rocks);
+      }
+      return;
+    }
+    const initialRockCount = this.rocks.length;
+    const useGrid = initialRockCount >= ROCK_GRID_THRESHOLD;
+    if (useGrid) {
+      this._buildRockGrid(initialRockCount);
+    }
+    let rocksKilled = false;
+
+    for (let i = 0; i < bulletCount; i++) {
       const b = this.bullets[i];
       if (b.dead) continue;
       this._stepMotion(b);
 
       if (b.kind === 'player_bullet') {
         // Player bullet vs rocks (seg3:176e..18ea).
-        for (let j = 0; j < this.rocks.length; j++) {
-          const r = this.rocks[j];
-          if (r.dead || !circlesOverlap(b, r)) continue;
+        const r = this._findFirstHitRock(b, useGrid, initialRockCount);
+        if (r !== null) {
           b.life = 0;
           const postVx = (r.vx + b.vx) * 0.5;
           const postVy = (r.vy + b.vy) * 0.5;
@@ -1312,7 +1481,7 @@ export class YaacEngine {
           }
           this._destroyRock(r, true, b);
           this.shotsHit++;
-          break;
+          rocksKilled = true;
         }
         // Player bullet vs badguys (seg3:18f0..19b5).
         if (b.life > 0) {
@@ -1328,12 +1497,11 @@ export class YaacEngine {
         }
       } else {
         // Enemy bullet / mine vs rocks: splits & explodes without score (seg3:1a1f..1e37).
-        for (let j = 0; j < this.rocks.length; j++) {
-          const r = this.rocks[j];
-          if (r.dead || !circlesOverlap(b, r)) continue;
+        const r = this._findFirstHitRock(b, useGrid, initialRockCount);
+        if (r !== null) {
           b.life = 0;
           this._destroyRock(r, false, b);
-          break;
+          rocksKilled = true;
         }
         // Enemy bullet / mine vs unshielded, non-invulnerable Sparky (seg3:1e38..1e95).
         if (
@@ -1353,7 +1521,15 @@ export class YaacEngine {
       if (b.life <= 0) b.dead = true;
     }
     this._compact(this.bullets);
-    this._compact(this.rocks);
+    if (rocksKilled) {
+      if (deferCompact) {
+        this._rocksHasDead = true;
+      } else {
+        this._rocksHasDead = false;
+        this._rockGridValid = false;
+        this._compact(this.rocks);
+      }
+    }
   }
 
   // Badguy AI updates for WIMPY, HEFTY, and MINER (seg3:204c..2aa8).
@@ -1663,24 +1839,84 @@ export class YaacEngine {
     // in the same tick (YAAC.EXE prepends children before the linked-list cursor, seg3:127f / seg2:280b).
     if (this.tick > this.respawnEndTick) {
       const rockCount = this.rocks.length;
-      for (let i = 0; i < rockCount; i++) {
-        const r = this.rocks[i];
-        if (r.dead || !circlesOverlap(s, r)) continue;
-        if (shieldActive) {
-          s.vx = clampSpeed(s.vx + r.vx, MAX_SHIP_SPEED);
-          s.vy = clampSpeed(s.vy + r.vy, MAX_SHIP_SPEED);
-          if (this.repulsorShield) {
-            r.vx = clampSpeed(r.vx - s.vx, MAX_SHIELD_IMPULSE_VEL);
-            r.vy = clampSpeed(r.vy - s.vy, MAX_SHIELD_IMPULSE_VEL);
+      let shipKilledRock = false;
+      if (rockCount >= ROCK_GRID_THRESHOLD && this._rockGridValid && this._rockGridCount <= rockCount) {
+        const head = this._rockGridHead;
+        const next = this._rockNext;
+        const rocks = this.rocks;
+        const indexedCount = this._rockGridCount;
+        const margin = this._rockGridMaxR + s.radius + 1;
+        const sx = s.x + s.width * 0.5;
+        const sy = s.y - s.height * 0.5;
+        const xMin = sx - margin;
+        const xMax = sx + margin;
+        const yMin = sy - margin;
+        const yMax = sy + margin;
+        const gx0 = xMin < 0 ? 0 : (xMin >= 512 ? 15 : ((xMin | 0) >> 5));
+        const gx1 = xMax < 0 ? 0 : (xMax >= 512 ? 15 : ((xMax | 0) >> 5));
+        const gy0 = yMin < 0 ? 0 : (yMin >= 416 ? 12 : ((yMin | 0) >> 5));
+        const gy1 = yMax < 0 ? 0 : (yMax >= 416 ? 12 : ((yMax | 0) >> 5));
+        const hits = this._shipRockHits;
+        hits.length = 0;
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const rowBase = gy * ROCK_GRID_COLS;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            let j = head[rowBase + gx];
+            while (j !== -1) {
+              const r = rocks[j];
+              if (!r.dead && circlesOverlap(s, r)) hits.push(j);
+              j = next[j];
+            }
           }
-          if (this.destructoShield) {
-            this._destroyRock(r, true, null);
+        }
+        for (let j = indexedCount; j < rockCount; j++) {
+          const r = rocks[j];
+          if (!r.dead && circlesOverlap(s, r)) hits.push(j);
+        }
+        if (hits.length > 1) hits.sort((a, b) => a - b);
+        for (let k = 0; k < hits.length; k++) {
+          const r = rocks[hits[k]];
+          if (r.dead) continue;
+          if (shieldActive) {
+            s.vx = clampSpeed(s.vx + r.vx, MAX_SHIP_SPEED);
+            s.vy = clampSpeed(s.vy + r.vy, MAX_SHIP_SPEED);
+            if (this.repulsorShield) {
+              r.vx = clampSpeed(r.vx - s.vx, MAX_SHIELD_IMPULSE_VEL);
+              r.vy = clampSpeed(r.vy - s.vy, MAX_SHIELD_IMPULSE_VEL);
+            }
+            if (this.destructoShield) {
+              this._destroyRock(r, true, null);
+              shipKilledRock = true;
+            }
+          } else {
+            s.hp = 0;
           }
-        } else {
-          s.hp = 0;
+        }
+      } else {
+        for (let i = 0; i < rockCount; i++) {
+          const r = this.rocks[i];
+          if (r.dead || !circlesOverlap(s, r)) continue;
+          if (shieldActive) {
+            s.vx = clampSpeed(s.vx + r.vx, MAX_SHIP_SPEED);
+            s.vy = clampSpeed(s.vy + r.vy, MAX_SHIP_SPEED);
+            if (this.repulsorShield) {
+              r.vx = clampSpeed(r.vx - s.vx, MAX_SHIELD_IMPULSE_VEL);
+              r.vy = clampSpeed(r.vy - s.vy, MAX_SHIELD_IMPULSE_VEL);
+            }
+            if (this.destructoShield) {
+              this._destroyRock(r, true, null);
+              shipKilledRock = true;
+            }
+          } else {
+            s.hp = 0;
+          }
         }
       }
-      this._compact(this.rocks);
+      if (shipKilledRock || this._rocksHasDead) {
+        this._rocksHasDead = false;
+        this._rockGridValid = false;
+        this._compact(this.rocks);
+      }
 
       for (let i = 0; i < this.bonuses.length; i++) {
         const b = this.bonuses[i];
@@ -1709,7 +1945,6 @@ export class YaacEngine {
         }
       }
     }
-
     // Per-tick E/W/S recharge clamped to [EngMax, WpnMax, ShlMax] (seg3:3602..3654).
     this.engCur = Math.min(this.engMax, this.engCur + this.engRate);
     this.wpnCur = Math.min(this.wpnMax, this.wpnCur + this.wpnRate);
@@ -1893,6 +2128,31 @@ export class YaacEngine {
     }
   }
 
+  _drawParticleLayer(fb, list, sprites, size, layerTag, seenCleared) {
+    if (list.length > 64) {
+      if (!seenCleared) { fb.beginOccludedBatch(); seenCleared = true; }
+      else fb.resetOcclusion();
+      const layerBits = layerTag << 28;
+      for (let i = list.length - 1; i >= 0 && fb._uncovered > 0; i--) {
+        const p = list[i];
+        if (p.dead) continue;
+        const ix = p.ix;
+        const iy = p.iy;
+        if (ix >= VIRTUAL_WIDTH || iy < 0 || ix + size <= 0 || iy - size + 1 >= VIRTUAL_HEIGHT) continue;
+        const key = (ix >= -64 && ix < 960 && iy >= -64 && iy < 960)
+          ? ((layerBits | (p.frame << 20) | ((ix + 64) << 10) | (iy + 64)) >>> 0)
+          : 0;
+        fb.drawSpriteFrontToBack(sprites[p.frame], ix, iy, key);
+      }
+    } else {
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (!p.dead) fb.drawSprite(sprites[p.frame], p.ix, p.iy);
+      }
+    }
+    return seenCleared;
+  }
+
   // Render active playfield in exact YAAC draw order (seg1:3b2a..3b55, 3ef0..3f84):
   // Black -> Stars -> Rocks -> Aliens -> Fireballs -> Shrapnel -> Thrust -> Bullets -> Bonuses -> Ship.
   renderPlayfield() {
@@ -1900,17 +2160,43 @@ export class YaacEngine {
     const assets = this.assets;
     fb.clear();
 
-    if (this.config.drawStarfield) {
-      for (let i = 0; i < this.stars.length; i++) {
-        const st = this.stars[i];
-        fb.putPixel(Math.round(st.x), Math.round(st.y), st.color);
-      }
-    }
-
     const rockSet = assets.rockSets[this.rockSetIndex] || assets.rockSets[0];
-    for (let i = 0; i < this.rocks.length; i++) {
-      const r = this.rocks[i];
-      if (!r.dead) fb.drawSprite(rockSet[r.size][r.frame], r.ix, r.iy);
+    let seenCleared = false;
+    if (this.rocks.length > OCCLUDED_ROCK_THRESHOLD) {
+      fb.beginOccludedBatch();
+      seenCleared = true;
+      const rocks = this.rocks;
+      for (let i = rocks.length - 1; i >= 0 && fb._uncovered > 0; i--) {
+        const r = rocks[i];
+        if (r.dead) continue;
+        const ix = r.ix;
+        const iy = r.iy;
+        const sz = r.size;
+        if (ix >= VIRTUAL_WIDTH || iy < 0 || ix + sz <= 0 || iy - sz + 1 >= VIRTUAL_HEIGHT) continue;
+        let key = 0;
+        if (ix >= -64 && ix < 960 && iy >= -64 && iy < 960) {
+          const szBits = sz === 24 ? 0 : (sz === 32 ? 1 : (sz === 48 ? 2 : 3));
+          key = ((1 << 28) | (szBits << 26) | (r.frame << 20) | ((ix + 64) << 10) | (iy + 64)) >>> 0;
+        }
+        fb.drawSpriteFrontToBack(rockSet[sz][r.frame], ix, iy, key);
+      }
+      if (this.config.drawStarfield) {
+        for (let i = 0; i < this.stars.length; i++) {
+          const st = this.stars[i];
+          fb.putPixelIfEmpty(Math.round(st.x), Math.round(st.y), st.color);
+        }
+      }
+    } else {
+      if (this.config.drawStarfield) {
+        for (let i = 0; i < this.stars.length; i++) {
+          const st = this.stars[i];
+          fb.putPixel(Math.round(st.x), Math.round(st.y), st.color);
+        }
+      }
+      for (let i = 0; i < this.rocks.length; i++) {
+        const r = this.rocks[i];
+        if (!r.dead) fb.drawSprite(rockSet[r.size][r.frame], r.ix, r.iy);
+      }
     }
 
     for (let i = 0; i < this.aliens.length; i++) {
@@ -1919,24 +2205,13 @@ export class YaacEngine {
     }
 
     if (this.config.drawFireball) {
-      for (let i = 0; i < this.fireballs.length; i++) {
-        const f = this.fireballs[i];
-        if (!f.dead) fb.drawSprite(assets.fireballs[f.frame], f.ix, f.iy);
-      }
+      seenCleared = this._drawParticleLayer(fb, this.fireballs, assets.fireballs, DEFAULTS.fireballSize, 2, seenCleared);
     }
-
     if (this.config.drawShrapnel) {
-      for (let i = 0; i < this.shrapnel.length; i++) {
-        const p = this.shrapnel[i];
-        if (!p.dead) fb.drawSprite(assets.shrapnel[p.frame], p.ix, p.iy);
-      }
+      seenCleared = this._drawParticleLayer(fb, this.shrapnel, assets.shrapnel, DEFAULTS.particleSize, 3, seenCleared);
     }
-
     if (this.config.drawThrust) {
-      for (let i = 0; i < this.thrustParticles.length; i++) {
-        const p = this.thrustParticles[i];
-        if (!p.dead) fb.drawSprite(assets.thrust[p.frame], p.ix, p.iy);
-      }
+      seenCleared = this._drawParticleLayer(fb, this.thrustParticles, assets.thrust, DEFAULTS.particleSize, 4, seenCleared);
     }
 
     for (let i = 0; i < this.bullets.length; i++) {

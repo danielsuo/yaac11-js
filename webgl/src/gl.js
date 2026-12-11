@@ -203,7 +203,8 @@ export class WebGLRenderer {
     this.projection = createMat4();
     this.projStack = [];
     this.modelView = createMat4();
-    this.mvStack = [];
+    this._mvPool = [];
+    this._mvDepth = 0;
     this._normalMat = new Float32Array(9);
     this._scratchMatA = createMat4();
     this._scratchMatB = createMat4();
@@ -217,6 +218,13 @@ export class WebGLRenderer {
     this.alphaTest = false;
     this.alphaFuncName = 'GEQUAL';
     this.alphaRef = 0.0625;
+    this._lightingSynced = null;
+    this._texUniformSynced = null;
+    this._boundGlTex = null;
+    this._alphaModeSynced = -1;
+    this._alphaRefSynced = NaN;
+    this._staticArrayBufs = new WeakMap();
+    this._staticElemBufs = new WeakMap();
 
     this.textures = new Map();
     this.meshes = new Map();
@@ -341,6 +349,7 @@ export class WebGLRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     this.textures.set(name, tex);
     this.boundTextureName = name;
+    this._boundGlTex = tex;
   }
 
   uploadMesh(name, parsedMesh) {
@@ -368,7 +377,7 @@ export class WebGLRenderer {
     const gl = this.gl;
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     sgMakeIdentMat4(this.modelView);
-    this.mvStack.length = 0;
+    this._mvDepth = 0;
     this.projStack.length = 0;
     this._uploadLights();
   }
@@ -413,9 +422,9 @@ export class WebGLRenderer {
 
   setLighting(enabled) {
     const next = Boolean(enabled);
-    if (this.lighting !== next) {
-      this.lighting = next;
-    }
+    if (this._lightingSynced === next) return;
+    this.lighting = next;
+    this._lightingSynced = next;
     this.gl.uniform1i(this.u.lighting, next ? 1 : 0);
   }
 
@@ -424,21 +433,27 @@ export class WebGLRenderer {
   }
 
   setTexture(enabled) {
-    this.texEnabled = Boolean(enabled);
+    const next = Boolean(enabled);
+    if (this.texEnabled === next && this._texUniformSynced !== null) return;
+    this.texEnabled = next;
     this._syncTexUniform();
   }
 
   bindTexture(name) {
     const tex = this.textures.get(name) || null;
-    this.boundTextureName = tex ? name : null;
-    if (tex) {
+    const nextName = tex ? name : null;
+    if (tex && this._boundGlTex !== tex) {
       this.gl.bindTexture(this.gl.TEXTURE_2D, tex);
+      this._boundGlTex = tex;
     }
+    this.boundTextureName = nextName;
     this._syncTexUniform();
   }
 
   _syncTexUniform() {
     const active = this.texEnabled && this.boundTextureName !== null;
+    if (this._texUniformSynced === active) return;
+    this._texUniformSynced = active;
     this.gl.uniform1i(this.u.texEnabled, active ? 1 : 0);
   }
 
@@ -467,20 +482,32 @@ export class WebGLRenderer {
     if (this.alphaTest) {
       mode = this.alphaFuncName === 'GREATER' ? 2 : 1;
     }
-    this.gl.uniform1i(this.u.alphaMode, mode);
-    this.gl.uniform1f(this.u.alphaRef, this.alphaRef);
+    if (this._alphaModeSynced !== mode) {
+      this._alphaModeSynced = mode;
+      this.gl.uniform1i(this.u.alphaMode, mode);
+    }
+    if (this._alphaRefSynced !== this.alphaRef) {
+      this._alphaRefSynced = this.alphaRef;
+      this.gl.uniform1f(this.u.alphaRef, this.alphaRef);
+    }
   }
 
   // --- Matrix stack operations ---
   pushMatrix() {
-    const copy = new Float32Array(16);
-    copy.set(this.modelView);
-    this.mvStack.push(copy);
+    let slot = this._mvPool[this._mvDepth];
+    if (!slot) {
+      slot = new Float32Array(16);
+      this._mvPool[this._mvDepth] = slot;
+    }
+    slot.set(this.modelView);
+    this._mvDepth++;
   }
 
   popMatrix() {
-    const prev = this.mvStack.pop();
-    if (prev) this.modelView.set(prev);
+    if (this._mvDepth > 0) {
+      this._mvDepth--;
+      this.modelView.set(this._mvPool[this._mvDepth]);
+    }
   }
 
   multMatrix(m) {
@@ -667,6 +694,24 @@ export class WebGLRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  _getStaticArrayBuf(typedArray) {
+    let buf = this._staticArrayBufs.get(typedArray);
+    if (!buf) {
+      buf = this._createStaticBuffer(typedArray, this.gl.ARRAY_BUFFER);
+      this._staticArrayBufs.set(typedArray, buf);
+    }
+    return buf;
+  }
+
+  _getStaticElemBuf(typedArray) {
+    let buf = this._staticElemBufs.get(typedArray);
+    if (!buf) {
+      buf = this._createStaticBuffer(typedArray, this.gl.ELEMENT_ARRAY_BUFFER);
+      this._staticElemBufs.set(typedArray, buf);
+    }
+    return buf;
+  }
+
   drawSphere(points, normals, texcoords, parts) {
     const gl = this.gl;
     this._syncModelView();
@@ -676,23 +721,20 @@ export class WebGLRenderer {
     gl.enableVertexAttribArray(ATTR_POS);
     gl.vertexAttribPointer(ATTR_POS, 3, gl.FLOAT, false, 0, 0);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._dynNormalBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STREAM_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._getStaticArrayBuf(normals));
     gl.enableVertexAttribArray(ATTR_NORMAL);
     gl.vertexAttribPointer(ATTR_NORMAL, 3, gl.FLOAT, false, 0, 0);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._dynUvBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, texcoords, gl.STREAM_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._getStaticArrayBuf(texcoords));
     gl.enableVertexAttribArray(ATTR_UV);
     gl.vertexAttribPointer(ATTR_UV, 2, gl.FLOAT, false, 0, 0);
 
     gl.disableVertexAttribArray(ATTR_COLOR);
     gl.vertexAttrib4fv(ATTR_COLOR, this.color);
 
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this._dynIndexBuf);
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, part.indices, gl.STREAM_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this._getStaticElemBuf(part.indices));
       gl.drawElements(this._toGlMode(part.mode), part.indices.length, gl.UNSIGNED_BYTE, 0);
     }
   }

@@ -108,6 +108,7 @@ export class YaacAudio {
     this.midi.setVolume(config.musicVolume ?? 128);
     this.lastSfx = null;
     this.sfxPlayCount = 0;
+    this._lastSfxTime = Object.create(null);
   }
 
   // Lazily construct & resume AudioContext on first user gesture (never blocks headless startup).
@@ -168,6 +169,12 @@ export class YaacAudio {
     if (!this.ctx || this.ctx.state !== 'running') return false;
     const buf = this._buffers.get(name);
     if (!buf) return false;
+    const now = this.ctx.currentTime;
+    const prev = this._lastSfxTime[name];
+    if (prev !== undefined && now - prev < 0.025) {
+      return true;
+    }
+    this._lastSfxTime[name] = now;
 
     let slot = this._channels[0];
     for (let i = 1; i < this._channels.length; i++) {

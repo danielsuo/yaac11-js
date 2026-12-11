@@ -178,6 +178,47 @@ export async function loadGraphicsAssets(loadBinary) {
   };
 }
 
+// Precompute contiguous non-zero (opaque) horizontal spans + 32-bit row bitmasks per sprite.
+function ensureSpriteSpans(sprite) {
+  if (sprite._spans && sprite._spansPixels === sprite.pixels) return sprite._spans;
+  const sw = sprite.width;
+  const sh = sprite.height;
+  const sp = sprite.pixels;
+  const rowOffsets = new Int32Array(sh + 1);
+  const raw = [];
+  const words = sw > 32 ? 2 : 1;
+  const rowMasks = new Uint32Array(sh * words);
+  for (let ry = 0; ry < sh; ry++) {
+    rowOffsets[ry] = raw.length;
+    const rowBase = ry * sw;
+    let x = 0;
+    let m0 = 0;
+    let m1 = 0;
+    while (x < sw) {
+      while (x < sw && sp[rowBase + x] === 0) x++;
+      if (x >= sw) break;
+      const start = x;
+      while (x < sw && sp[rowBase + x] !== 0) {
+        if (x < 32) m0 |= 1 << x;
+        else if (x < 64) m1 |= 1 << (x - 32);
+        x++;
+      }
+      raw.push(start, x);
+    }
+    if (words === 1) {
+      rowMasks[ry] = m0 >>> 0;
+    } else {
+      rowMasks[ry * 2] = m0 >>> 0;
+      rowMasks[ry * 2 + 1] = m1 >>> 0;
+    }
+  }
+  rowOffsets[sh] = raw.length;
+  const spans = { rowOffsets, pairs: new Uint16Array(raw), rowMasks, words };
+  sprite._spans = spans;
+  sprite._spansPixels = sp;
+  return spans;
+}
+
 // Fastgraph-exact 8-bit 500x400 indexed virtual framebuffer with palette-fade LUT.
 export class IndexedFramebuffer {
   constructor(palette, width = VIRTUAL_WIDTH, height = VIRTUAL_HEIGHT) {
@@ -189,6 +230,28 @@ export class IndexedFramebuffer {
     this.rgba32 = new Uint32Array(this.rgba.buffer);
     this.lut32 = new Uint32Array(256);
     this._cachedFade = -1;
+    this._wordsPerRow = Math.ceil(width / 32);
+    this._covInit = new Uint32Array(this._wordsPerRow * height);
+    const tailBits = width & 31;
+    if (tailBits !== 0) {
+      const tailPadMask = (~((1 << tailBits) - 1)) >>> 0;
+      const lastW = this._wordsPerRow - 1;
+      for (let y = 0; y < height; y++) {
+        this._covInit[y * this._wordsPerRow + lastW] = tailPadMask;
+      }
+    }
+    this._covMask = new Uint32Array(this._covInit.length);
+    this._bandsY = Math.ceil(height / 4);
+    this._blockInit = new Uint8Array(this._wordsPerRow * this._bandsY);
+    for (let by = 0; by < this._bandsY; by++) {
+      const bh = Math.min(4, height - by * 4);
+      for (let w = 0; w < this._wordsPerRow; w++) {
+        this._blockInit[by * this._wordsPerRow + w] = bh;
+      }
+    }
+    this._blockRowsLeft = new Uint8Array(this._blockInit.length);
+    this._seenRocks = new Uint32Array(65536);
+    this._uncovered = width * height;
     this.setFade(FADE_STEPS);
   }
 
@@ -221,6 +284,25 @@ export class IndexedFramebuffer {
     this.indices[y * this.width + x] = colorIndex;
   }
 
+  putPixelIfEmpty(x, y, colorIndex) {
+    if (x < 0 || x >= this.width || y < 0 || y >= this.height || colorIndex === 0) return;
+    const idx = y * this.width + x;
+    if (this.indices[idx] === 0) this.indices[idx] = colorIndex;
+  }
+
+  beginOccludedBatch() {
+    this._covMask.set(this._covInit);
+    this._blockRowsLeft.set(this._blockInit);
+    this._seenRocks.fill(0);
+    this._uncovered = this.width * this.height;
+  }
+
+  resetOcclusion() {
+    this._covMask.set(this._covInit);
+    this._blockRowsLeft.set(this._blockInit);
+    this._uncovered = this.width * this.height;
+  }
+
   // Fastgraph fg_move(ix, iy) + fg_clpimage(bits, w, h):
   // ix = left edge, iy = bottom edge (inclusive) -> top = iy - h + 1; color index 0 is transparent.
   drawSprite(sprite, ix, iy) {
@@ -234,16 +316,220 @@ export class IndexedFramebuffer {
     const y1 = top + sh > this.height ? this.height : top + sh;
     if (x0 >= x1 || y0 >= y1) return;
 
+    const { rowOffsets, pairs } = ensureSpriteSpans(sprite);
     const sp = sprite.pixels;
     const dst = this.indices;
     const fbW = this.width;
+    const clipL = x0 - ix;
+    const clipR = x1 - ix;
+
+    if (clipL === 0 && clipR === sw) {
+      for (let y = y0; y < y1; y++) {
+        const ry = y - top;
+        const dBase = y * fbW + ix;
+        const sBase = ry * sw;
+        const pStart = rowOffsets[ry];
+        const pEnd = rowOffsets[ry + 1];
+        for (let k = pStart; k < pEnd; k += 2) {
+          const sx0 = pairs[k];
+          const sx1 = pairs[k + 1];
+          for (let x = sx0; x < sx1; x++) {
+            dst[dBase + x] = sp[sBase + x];
+          }
+        }
+      }
+      return;
+    }
+
     for (let y = y0; y < y1; y++) {
-      let sIdx = (y - top) * sw + (x0 - ix);
-      let dIdx = y * fbW + x0;
-      const span = x1 - x0;
-      for (let k = 0; k < span; k++) {
-        const c = sp[sIdx + k];
-        if (c !== 0) dst[dIdx + k] = c;
+      const ry = y - top;
+      const dBase = y * fbW + ix;
+      const sBase = ry * sw;
+      const pStart = rowOffsets[ry];
+      const pEnd = rowOffsets[ry + 1];
+      for (let k = pStart; k < pEnd; k += 2) {
+        const sx0 = pairs[k];
+        const sx1 = pairs[k + 1];
+        const cx0 = sx0 > clipL ? sx0 : clipL;
+        const cx1 = sx1 < clipR ? sx1 : clipR;
+        for (let x = cx0; x < cx1; x++) {
+          dst[dBase + x] = sp[sBase + x];
+        }
+      }
+    }
+  }
+
+  // Front-to-back occluded sprite draw on an initially cleared buffer:
+  // writes only empty (0) pixels via 1-bit/px L1 coverage mask, 32x4 block occlusion, and dedup tag.
+  drawSpriteFrontToBack(sprite, ix, iy, dedupKey = 0) {
+    if (!sprite || this._uncovered === 0) return;
+    if (dedupKey !== 0) {
+      const seen = this._seenRocks;
+      const slot = (Math.imul(dedupKey, 2654435761) >>> 16) & 65535;
+      if (seen[slot] === dedupKey) return;
+      seen[slot] = dedupKey;
+    }
+
+    const sw = sprite.width;
+    const sh = sprite.height;
+    const top = iy - sh + 1;
+    const x0 = ix < 0 ? 0 : ix;
+    const y0 = top < 0 ? 0 : top;
+    const x1 = ix + sw > this.width ? this.width : ix + sw;
+    const y1 = top + sh > this.height ? this.height : top + sh;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const wordsPerRow = this._wordsPerRow;
+    const blockRows = this._blockRowsLeft;
+    const w0 = x0 >> 5;
+    const wMax = (x1 - 1) >> 5;
+    const by0 = y0 >> 2;
+    const by1 = (y1 - 1) >> 2;
+
+    let anyBlockEmpty = false;
+    for (let by = by0; by <= by1 && !anyBlockEmpty; by++) {
+      const bRow = by * wordsPerRow;
+      for (let w = w0; w <= wMax; w++) {
+        if (blockRows[bRow + w] !== 0) {
+          anyBlockEmpty = true;
+          break;
+        }
+      }
+    }
+    if (!anyBlockEmpty) return;
+
+    const spans = (sprite._spans && sprite._spansPixels === sprite.pixels)
+      ? sprite._spans
+      : ensureSpriteSpans(sprite);
+    const rowMasks = spans.rowMasks;
+    const words = spans.words;
+    if (sw > 64) {
+      // Fallback for arbitrary >64px synthetic sprites
+      const sp = sprite.pixels;
+      const dst = this.indices;
+      const fbW = this.width;
+      const cov = this._covMask;
+      for (let y = y0; y < y1; y++) {
+        const dBase = y * fbW;
+        const sBase = (y - top) * sw - ix;
+        const cBase = y * wordsPerRow;
+        for (let x = x0; x < x1; x++) {
+          const c = sp[sBase + x];
+          const wIdx = cBase + (x >> 5);
+          const bit = 1 << (x & 31);
+          if (c !== 0 && (cov[wIdx] & bit) === 0) {
+            dst[dBase + x] = c;
+            const oldW = cov[wIdx];
+            const newW = (oldW | bit) >>> 0;
+            cov[wIdx] = newW;
+            if (oldW !== 0xffffffff && newW === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + (x >> 5)]--;
+            this._uncovered--;
+          }
+        }
+      }
+      return;
+    }
+
+    const sp = sprite.pixels;
+    const dst = this.indices;
+    const fbW = this.width;
+    const cov = this._covMask;
+
+    if (words === 1 && ix >= 0) {
+      const bitOff = ix & 31;
+      const invBitOff = 32 - bitOff;
+      const twoWords = wMax > w0;
+      for (let y = y0; y < y1; y++) {
+        const rm = rowMasks[y - top];
+        if (rm === 0) continue;
+        const cBase = y * wordsPerRow + w0;
+        const m0 = (rm << bitOff) >>> 0;
+        const old0 = cov[cBase];
+        let diff0 = m0 & ~old0;
+        if (diff0 !== 0) {
+          const new0 = (old0 | diff0) >>> 0;
+          cov[cBase] = new0;
+          if (new0 === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + w0]--;
+          const dBase = y * fbW + (w0 << 5);
+          const sBase = (y - top) * sw + ((w0 << 5) - ix);
+          while (diff0 !== 0) {
+            const lsb = diff0 & -diff0;
+            const b = 31 - Math.clz32(lsb);
+            dst[dBase + b] = sp[sBase + b];
+            this._uncovered--;
+            diff0 ^= lsb;
+          }
+        }
+        if (twoWords && bitOff !== 0) {
+          const m1 = rm >>> invBitOff;
+          if (m1 !== 0) {
+            const cBase1 = cBase + 1;
+            const old1 = cov[cBase1];
+            let diff1 = m1 & ~old1;
+            if (diff1 !== 0) {
+              const new1 = (old1 | diff1) >>> 0;
+              cov[cBase1] = new1;
+              if (new1 === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + w0 + 1]--;
+              const dBase = y * fbW + ((w0 + 1) << 5);
+              const sBase = (y - top) * sw + (((w0 + 1) << 5) - ix);
+              while (diff1 !== 0) {
+                const lsb = diff1 & -diff1;
+                const b = 31 - Math.clz32(lsb);
+                dst[dBase + b] = sp[sBase + b];
+                this._uncovered--;
+                diff1 ^= lsb;
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // General <= 64px path (handles 48px/64px and negative left-clipped ix)
+    for (let y = y0; y < y1; y++) {
+      const ry = y - top;
+      const lo = words === 1 ? rowMasks[ry] : rowMasks[ry * 2];
+      const hi = words === 1 ? 0 : rowMasks[ry * 2 + 1];
+      if ((lo | hi) === 0) continue;
+      const cRow = y * wordsPerRow;
+      const bRow = (y >> 2) * wordsPerRow;
+      const dRow = y * fbW;
+      const sRow = ry * sw;
+      for (let w = w0; w <= wMax; w++) {
+        const shift = (w << 5) - ix; // sprite col at bit 0 of word w
+        let mw = 0;
+        if (shift >= 0) {
+          if (shift < 32) {
+            mw = (lo >>> shift) >>> 0;
+            if (shift > 0) mw = (mw | (hi << (32 - shift))) >>> 0;
+          } else if (shift < 64) {
+            mw = (hi >>> (shift - 32)) >>> 0;
+          }
+        } else {
+          const lshift = -shift; // 1..31 when ix >= 0 and w === w0
+          if (lshift < 32) {
+            mw = (lo << lshift) >>> 0;
+          }
+        }
+        if (mw === 0) continue;
+        const cIdx = cRow + w;
+        const oldW = cov[cIdx];
+        let diff = mw & ~oldW;
+        if (diff !== 0) {
+          const newW = (oldW | diff) >>> 0;
+          cov[cIdx] = newW;
+          if (newW === 0xffffffff) blockRows[bRow + w]--;
+          const dBase = dRow + (w << 5);
+          const sBase = sRow + shift;
+          while (diff !== 0) {
+            const lsb = diff & -diff;
+            const b = 31 - Math.clz32(lsb);
+            dst[dBase + b] = sp[sBase + b];
+            this._uncovered--;
+            diff ^= lsb;
+          }
+        }
       }
     }
   }

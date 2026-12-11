@@ -24,7 +24,7 @@ import {
   SFX_NAMES,
   validateMagicWord,
 } from '../src/constants.js';
-import { loadGraphicsAssets } from '../src/assets.js';
+import { IndexedFramebuffer, loadGraphicsAssets } from '../src/assets.js';
 import { decodeWavPcm, loadAudioAssets } from '../src/audio.js';
 import { parseMidi } from '../src/midi.js';
 import { YaacEngine } from '../src/engine.js';
@@ -874,4 +874,210 @@ test('regression: O(1) modular _stepMotion wrap and shield-ram velocity clamp pr
     assert.ok(top >= 0 && top < VIRTUAL_HEIGHT, `wrapped rock top=${top} must lie in [0, 400)`);
   }
 });
+
+test('bit-exact parity: occluded front-to-back blitter and spatial grid match reference painter & linear order', async () => {
+  const assets = await getAssets();
+  let seed = 0x9e3779b9;
+  const rng = () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng });
+  engine.startNewGame();
+  engine.rocks.length = 0;
+
+  // 300 overlapping rocks across all 4 sizes, edge clips (negative & right/bottom), and duplicates.
+  const sizes = [64, 48, 32, 24];
+  for (let i = 0; i < 300; i++) {
+    const sz = sizes[i & 3];
+    const x = i < 20 ? -20 + (i % 5) * 4 : (i < 40 ? 485 + (i % 15) : Math.floor(rng() * 520) - 20);
+    const y = i < 20 ? 15 + i * 3 : Math.floor(rng() * 440) - 10;
+    const r = engine.spawnRock(sz, x, y, 0, 0);
+    r.frame = (i % 32) + 1;
+    if (i % 11 === 0 && engine.rocks.length > 1) {
+      // Exact duplicate placement to verify dedupKey invariance
+      const dup = engine.spawnRock(engine.rocks[0].size, engine.rocks[0].x, engine.rocks[0].y, 0, 0);
+      dup.frame = engine.rocks[0].frame;
+    }
+  }
+  for (let i = 0; i < 100; i++) {
+    engine.fireballs.push({
+      kind: 'fireball',
+      x: 100 + (i % 25) * 4,
+      y: 120 + (i % 19) * 3,
+      ix: 100 + (i % 25) * 4,
+      iy: 120 + (i % 19) * 3,
+      vx: 0,
+      vy: 0,
+      width: 32,
+      height: 32,
+      hasFriction: false,
+      frame: (i % 16) + 1,
+      life: 5,
+      dead: false,
+    });
+  }
+  for (let i = 0; i < 150; i++) {
+    engine.shrapnel.push({
+      kind: 'shrapnel',
+      x: 110 + (i % 15),
+      y: 110 + (i % 13),
+      ix: 110 + (i % 15),
+      iy: 110 + (i % 13),
+      vx: 0,
+      vy: 0,
+      width: 3,
+      height: 3,
+      hasFriction: false,
+      frame: (i % 10) + 1,
+      life: 5,
+      dead: false,
+    });
+  }
+  for (let i = 0; i < 90; i++) {
+    engine.thrustParticles.push({
+      kind: 'thrust',
+      x: 200 + (i % 9),
+      y: 200 + (i % 7),
+      ix: 200 + (i % 9),
+      iy: 200 + (i % 7),
+      vx: 0,
+      vy: 0,
+      width: 3,
+      height: 3,
+      hasFriction: false,
+      frame: (i % 10) + 1,
+      life: 5,
+      dead: false,
+    });
+  }
+
+  // Reference back-to-front painter's order render.
+  const refFb = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+  refFb.clear();
+  for (const st of engine.stars) refFb.putPixel(Math.round(st.x), Math.round(st.y), st.color);
+  const rockSet = assets.rockSets[engine.rockSetIndex] || assets.rockSets[0];
+  for (const r of engine.rocks) if (!r.dead) refFb.drawSprite(rockSet[r.size][r.frame], r.ix, r.iy);
+  for (const f of engine.fireballs) if (!f.dead) refFb.drawSprite(assets.fireballs[f.frame], f.ix, f.iy);
+  for (const p of engine.shrapnel) if (!p.dead) refFb.drawSprite(assets.shrapnel[p.frame], p.ix, p.iy);
+  for (const p of engine.thrustParticles) if (!p.dead) refFb.drawSprite(assets.thrust[p.frame], p.ix, p.iy);
+  const sheet = engine.ship.shieldOn ? assets.shipShield : assets.ship;
+  refFb.drawSprite(sheet[engine.ship.dir], engine.ship.ix, engine.ship.iy);
+
+  engine.renderPlayfield();
+  assert.equal(Buffer.compare(Buffer.from(refFb.indices), Buffer.from(engine.fb.indices)), 0);
+
+  // Verify spatial grid lowest-index bullet hit parity against linear scan across dense Wave 2015 rocks.
+  for (const expWave of [200, 2015, 5000]) {
+    let s = expWave >>> 0;
+    const lcg = () => {
+      s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    const e = new YaacEngine(assets, { instantTransitions: true, rng: lcg });
+    e.startNewGame();
+    e.wave = expWave;
+    e._initWave(expWave);
+    e.respawnEndTick = 0;
+    e.engMax = 255; e.wpnMax = 255; e.shlMax = 255;
+    e.engCur = 255; e.wpnCur = 255; e.shlCur = 255;
+    e.engRate = 9; e.wpnRate = 9; e.shlRate = 9;
+    e.bultDist = 50; e.bultSpeed = 12;
+    e.mainGuns = 3; e.sideGuns = true; e.tailGun = true;
+    e.recoilOn = false; e.autoBrake = true;
+    e.destructoShield = true; e.repulsorShield = true;
+    e._buildRockGrid(e.rocks.length);
+    for (let i = 0; i < 40; i++) {
+      const probe = { x: (i * 37) % VIRTUAL_WIDTH, y: (i * 53) % VIRTUAL_HEIGHT, radius: 3 };
+      const gridHit = e._findFirstHitRock(probe, true, e.rocks.length);
+      const linHit = e._findFirstHitRock(probe, false, e.rocks.length);
+      assert.equal(gridHit, linHit, `wave ${expWave} probe ${i} grid vs linear rock hit mismatch`);
+    }
+    for (let t = 0; t < 20; t++) {
+      e.setAction('fire', true);
+      e.setAction('shield', true);
+      e.setAction('spinCW', t % 3 === 0);
+      e.setAction('thrust', t % 5 === 0);
+      if (t === 10) e.setAction('hyper', true);
+      e.stepTick();
+    }
+    const r2 = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+    r2.clear();
+    for (const st of e.stars) r2.putPixel(Math.round(st.x), Math.round(st.y), st.color);
+    const rSet = assets.rockSets[e.rockSetIndex] || assets.rockSets[0];
+    for (const r of e.rocks) if (!r.dead) r2.drawSprite(rSet[r.size][r.frame], r.ix, r.iy);
+    for (const a of e.aliens) if (!a.dead) r2.drawSprite(assets.aliens[a.alienKind][a.dir], a.ix, a.iy);
+    for (const f of e.fireballs) if (!f.dead) r2.drawSprite(assets.fireballs[f.frame], f.ix, f.iy);
+    for (const p of e.shrapnel) if (!p.dead) r2.drawSprite(assets.shrapnel[p.frame], p.ix, p.iy);
+    for (const p of e.thrustParticles) if (!p.dead) r2.drawSprite(assets.thrust[p.frame], p.ix, p.iy);
+    for (const b of e.bullets) if (!b.dead) r2.drawSprite(assets.bullets[b.spriteIdx], b.ix, b.iy);
+    for (const b of e.bonuses) if (!b.dead) r2.drawSprite(assets.bonuses[b.bonusKind * 2 + (b.anim >> 1) + 1], b.ix, b.iy);
+    if (e.ship && e.ship.alive && (e.tick > e.respawnEndTick || e.tick % 2 === 0)) {
+      const sh = e.ship.shieldOn ? assets.shipShield : assets.ship;
+      r2.drawSprite(sh[e.ship.dir], e.ship.ix, e.ship.iy);
+    }
+    assert.equal(Buffer.compare(Buffer.from(r2.indices), Buffer.from(e.fb.indices)), 0, `wave ${expWave} pixel parity mismatch`);
+  }
+});
+
+test('regression: deferred rock compaction flushes cleanly even when _updateShip exits early, and >64px occluded sprites honor _covMask', async () => {
+  const assets = await getAssets();
+  const { engine } = makeEngine(assets);
+  engine.startNewGame();
+  engine.stepTicks(2);
+  engine.respawnEndTick = 0;
+  engine.config.drawFireball = false;
+
+  // 1) Bullet destroys the last rock on the exact tick ship.hp <= 0 (early return in _updateShip).
+  engine.rocks.length = 0;
+  engine.bullets.length = 0;
+  engine.fireballs.length = 0;
+  engine.spawnRock(24, 120, 120, 0, 0);
+  engine._spawnPlayerBullet(132, 108, 0, 0);
+  engine.ship.hp = 0;
+  engine.stepTick();
+  assert.equal(engine.rocks.length, 0);
+  assert.equal(engine._rocksHasDead, false);
+  assert.equal(engine.shipDead, true);
+
+  // 2) Bullet destroys a rock on a tick where ship.alive === false (already dead, early return in _updateShip).
+  engine._setState(GameState.PLAYING);
+  engine.ship.alive = false;
+  engine.spawnRock(24, 220, 220, 0, 0);
+  engine._spawnPlayerBullet(232, 208, 0, 0);
+  engine.stepTick();
+  assert.equal(engine.rocks.length, 0);
+  assert.equal(engine._rocksHasDead, false);
+
+  // 3) >64px wide sprite in occluded front-to-back pass checks _covMask (allowing overwrites of earlier layers).
+  const fbA = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+  const fbB = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+  const bgSprite = {
+    width: 80,
+    height: 4,
+    pixels: new Uint8Array(80 * 4).fill(42),
+  };
+  const bigSprite = {
+    width: 72,
+    height: 4,
+    pixels: new Uint8Array(72 * 4).fill(55),
+  };
+  const fgSprite = {
+    width: 16,
+    height: 4,
+    pixels: new Uint8Array(16 * 4).fill(99),
+  };
+  fbA.clear();
+  fbA.drawSprite(bgSprite, 10, 10);
+  fbA.drawSprite(bigSprite, 10, 10);
+  fbA.drawSprite(fgSprite, 20, 10);
+
+  fbB.clear();
+  fbB.drawSprite(bgSprite, 10, 10);
+  fbB.beginOccludedBatch();
+  fbB.drawSpriteFrontToBack(fgSprite, 20, 10, 0);
+  fbB.drawSpriteFrontToBack(bigSprite, 10, 10, 0);
+  assert.equal(Buffer.compare(Buffer.from(fbA.indices), Buffer.from(fbB.indices)), 0);
+});
+
 

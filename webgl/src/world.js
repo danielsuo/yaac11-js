@@ -43,6 +43,11 @@ export class World {
     this.checklevelcounter = 0;
     this.objects = [];
     this.noncollidableObjects = [];
+    this._objGridHead = new Int32Array(16 * 12);
+    this._objGridNext = new Int32Array(0);
+    this._objGridValid = false;
+    this._objGridCount = 0;
+    this._objGridMaxW = 0.5;
     this.levelScript = createLevelScript(engine);
   }
 
@@ -62,6 +67,7 @@ export class World {
   addObject(obj) {
     if (obj.collidable) {
       this.objects.push(obj);
+      this._objGridValid = false;
     } else {
       this.noncollidableObjects.push(obj);
     }
@@ -150,12 +156,71 @@ export class World {
     }
     this.objects.length = 0;
     this.noncollidableObjects.length = 0;
+    this._objGridValid = false;
+  }
+
+  _buildObjGrid() {
+    const objs = this.objects;
+    const n = objs.length;
+    if (this._objGridNext.length < n) {
+      this._objGridNext = new Int32Array(Math.max(256, n));
+    }
+    const head = this._objGridHead;
+    const next = this._objGridNext;
+    head.fill(-1);
+    let maxW = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      const obj = objs[i];
+      if (!obj.collidable) continue;
+      if (obj.width > maxW) maxW = obj.width;
+      const gxRaw = Math.floor((obj.pos[12] + 4.0) * 2.0);
+      const gyRaw = Math.floor((obj.pos[13] + 3.0) * 2.0);
+      const gx = gxRaw < 0 ? 0 : (gxRaw > 15 ? 15 : gxRaw);
+      const gy = gyRaw < 0 ? 0 : (gyRaw > 11 ? 11 : gyRaw);
+      const cell = gy * 16 + gx;
+      next[i] = head[cell];
+      head[cell] = i;
+    }
+    this._objGridMaxW = maxW;
+    this._objGridCount = n;
+    this._objGridValid = true;
   }
 
   // world.cpp:714-721
   checkCollisions(src) {
-    for (let i = 0; i < this.objects.length; i++) {
-      const obj = this.objects[i];
+    const objs = this.objects;
+    const n = objs.length;
+    if (this._objGridValid && this._objGridCount === n) {
+      const head = this._objGridHead;
+      const next = this._objGridNext;
+      const margin = this._objGridMaxW + src.width + 0.01;
+      const sx = src.pos[12];
+      const sy = src.pos[13];
+      const gx0 = Math.max(0, Math.min(15, Math.floor((sx - margin + 4.0) * 2.0)));
+      const gx1 = Math.max(0, Math.min(15, Math.floor((sx + margin + 4.0) * 2.0)));
+      const gy0 = Math.max(0, Math.min(11, Math.floor((sy - margin + 3.0) * 2.0)));
+      const gy1 = Math.max(0, Math.min(11, Math.floor((sy + margin + 3.0) * 2.0)));
+      let bestIdx = n;
+      let bestObj = null;
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const rowBase = gy * 16;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          let j = head[rowBase + gx];
+          while (j !== -1 && j < bestIdx) {
+            const obj = objs[j];
+            if (obj !== src && obj.overlapping(src)) {
+              bestIdx = j;
+              bestObj = obj;
+              break;
+            }
+            j = next[j];
+          }
+        }
+      }
+      return bestObj;
+    }
+    for (let i = 0; i < n; i++) {
+      const obj = objs[i];
       if (obj !== src && obj.overlapping(src)) {
         return obj;
       }
@@ -215,6 +280,7 @@ export class World {
     // Exact mirror of std::list traversal in world.cpp:478-499 (`tit = it; it++;`):
     // if `tit` was already the tail element, `it` became `end()` before `update()`,
     // so objects pushed by that tail element wait until the next tick.
+    this._objGridValid = false;
     for (let i = 0; i < this.objects.length; ) {
       const obj = this.objects[i];
       const wasTail = i + 1 === this.objects.length;
@@ -231,6 +297,9 @@ export class World {
       i++;
     }
 
+    if (this.objects.length >= 48 && this.noncollidableObjects.length > 0) {
+      this._buildObjGrid();
+    }
     for (let i = 0; i < this.noncollidableObjects.length; ) {
       const obj = this.noncollidableObjects[i];
       const wasTail = i + 1 === this.noncollidableObjects.length;
@@ -246,6 +315,7 @@ export class World {
       if (wasTail) break;
       i++;
     }
+    this._objGridValid = false;
 
     if (this.finished === STATE.FINISH_KILLED) return false;
 

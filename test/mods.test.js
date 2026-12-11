@@ -2158,3 +2158,97 @@ test('SCORE+ has no max start wave: waves > 9,999 (10k / 12,345 / 50k / 1M+) wor
 
   mod.destroy();
 });
+
+test('perf regression: Wave 50,000 (125,015 rocks + EASY firing + SCORE+ stats) executes in < 30ms/tick', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+  const scoreCtrl = createUnboundedScoreController({ engine, storage: null });
+  const easyCtrl = createEasyController({ engine });
+
+  scoreCtrl.startAtWave(50000);
+  easyCtrl.toggle();
+  engine.setAction('fire', true);
+  engine.setAction('shield', true);
+  for (let i = 0; i < 2; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+
+  const ticks = 6;
+  const t0 = performance.now();
+  for (let i = 0; i < ticks; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+  const avgMs = (performance.now() - t0) / ticks;
+  assert.ok(avgMs < 30, `Wave 50,000 avg tick+render+stats ${avgMs.toFixed(2)}ms exceeded 30ms budget`);
+
+  easyCtrl.destroy();
+  scoreCtrl.destroy();
+});
+
+test('SCORE+ incremental rocksLeft cache stays exact across spawns, splits, combat ticks, and direct array replacement', async () => {
+  const assets = await getAssets();
+  let s = 424242;
+  const rng = () => {
+    s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng });
+  const scoreCtrl = createUnboundedScoreController({ engine, storage: null });
+  const easyCtrl = createEasyController({ engine });
+
+  scoreCtrl.startAtWave(2016); // BABY ROCKS (5,055 rocks)
+  easyCtrl.toggle();
+  assert.deepEqual(scoreCtrl.getStats().rocksLeft, computeRocksLeft(engine));
+
+  engine.setAction('fire', true);
+  engine.setAction('shield', true);
+  for (let t = 0; t < 15; t++) {
+    engine.stepTick();
+    assert.deepEqual(scoreCtrl.getStats().rocksLeft, computeRocksLeft(engine), `tick ${t} rocksLeft drift`);
+  }
+
+  engine.spawnRock(64, 250, 200, 0, 0);
+  assert.deepEqual(scoreCtrl.getStats().rocksLeft, computeRocksLeft(engine));
+  engine.rocks = [];
+  assert.deepEqual(scoreCtrl.getStats().rocksLeft, { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } });
+
+  easyCtrl.destroy();
+  scoreCtrl.destroy();
+
+  // Verify onChange emits exact live & total rocksLeft mid-split AND avoids full computeRocksLeft scan per split.
+  engine.startNewGame();
+  engine.rocks.length = 0;
+  engine.spawnRock(64, 200, 200, 0, 0);
+  const splitSnapshots = [];
+  const spyCtrl = createUnboundedScoreController({
+    engine,
+    storage: null,
+    onChange: (_score, _overCap, snap) => {
+      splitSnapshots.push({
+        rocksLeft: { ...snap.rocksLeft, bySize: { ...snap.rocksLeft.bySize } },
+        actual: computeRocksLeft(engine),
+      });
+    },
+  });
+  // Prime cache and verify every onChange snapshot emitted during _destroyRock matches computeRocksLeft(engine)
+  assert.deepEqual(spyCtrl.getStats().rocksLeft, computeRocksLeft(engine));
+  splitSnapshots.length = 0;
+  engine._destroyRock(engine.rocks[0], true, null);
+  assert.ok(splitSnapshots.length >= 3, `expected >=3 split snapshots, got ${splitSnapshots.length}`);
+  for (const entry of splitSnapshots) {
+    assert.deepEqual(entry.rocksLeft, entry.actual);
+  }
+  // Confirm zero O(N) rescan occurred during the split: verify a hidden alive rock injected directly
+  // into rocks[0] without touching length isn't picked up until dirtying (proving O(1) path stayed clean!).
+  const deadSlot = engine.rocks.find((r) => r.dead);
+  assert.ok(deadSlot);
+  deadSlot.dead = false;
+  assert.equal(spyCtrl.getStats().rocksLeft.live, 3, 'split must stay on O(1) cache without dirty rescan');
+  deadSlot.dead = true;
+
+  spyCtrl.destroy();
+});
