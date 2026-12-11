@@ -118,6 +118,7 @@ export class RockPool {
     const cap = Math.max(16, initialCapacity | 0);
     this.capacity = cap;
     this.length = 0;
+    this.deadCount = 0;
     this.hasDead = false;
     this.hasUnboundedMotion = false;
     this.maxSize = 0;
@@ -138,6 +139,7 @@ export class RockPool {
       this._wasmInst = wasmBacking.inst;
       this._wasmOffsets = wasmBacking.offsets;
       this._wasmScratchOffsets = wasmBacking.scratchOffsets;
+      this._wasmEpochOffsets = wasmBacking.epochOffsets;
       const buf = wasmBacking.memory.buffer;
       this.x = new Float64Array(buf, wasmBacking.offsets.x, cap);
       this.y = new Float64Array(buf, wasmBacking.offsets.y, cap);
@@ -152,14 +154,43 @@ export class RockPool {
           t8or0: new Uint32Array(buf, s.t8or0, 512),
           t8or1: new Uint32Array(buf, s.t8or1, 512),
           seen: new Uint32Array(buf, s.seen, 131072),
-          visOut: new Int32Array(buf, s.visOut, 1024),
-          visMeta: new Int32Array(buf, s.visMeta, 4),
+          visOut: new Int32Array(buf, s.visOut, 2048),
+          visPackedOut: new Int32Array(buf, s.visPackedOut, 2048),
+          visMeta: new Int32Array(buf, s.visMeta, 16),
           activeMask: new Uint32Array(buf, s.activeMask, 32),
           gridPairs: new Int32Array(buf, s.gridPairs, WASM_GRID_PAIR_CAP * 2),
           initFb: null,
         };
       } else {
         this._wasmScratch = null;
+      }
+      if (wasmBacking.epochOffsets) {
+        const e = wasmBacking.epochOffsets;
+        const hotWords = (cap + 31) >>> 5;
+        this._wasmEpoch = {
+          cellOf: new Uint8Array(buf, e.cellOf, cap),
+          subCellOf: new Uint16Array(buf, e.subCellOf, cap),
+          bucketRockIdx: new Int32Array(buf, e.bucketRockIdx, cap),
+          hotBits: new Uint32Array(buf, e.hotBits, hotWords),
+          subCount: new Int32Array(buf, e.subCount, 3328),
+          subStart: new Int32Array(buf, e.subStart, 3329),
+          subWrite: new Int32Array(buf, e.subWrite, 3328),
+          subMinCx0: new Float32Array(buf, e.subBounds, 3328),
+          subMaxCx0: new Float32Array(buf, e.subBounds + 3328 * 4, 3328),
+          subMinCy0: new Float32Array(buf, e.subBounds + 3328 * 8, 3328),
+          subMaxCy0: new Float32Array(buf, e.subBounds + 3328 * 12, 3328),
+          subMinVx: new Float32Array(buf, e.subBounds + 3328 * 16, 3328),
+          subMaxVx: new Float32Array(buf, e.subBounds + 3328 * 20, 3328),
+          subMinVy: new Float32Array(buf, e.subBounds + 3328 * 24, 3328),
+          subMaxVy: new Float32Array(buf, e.subBounds + 3328 * 28, 3328),
+          subMaxR: new Float32Array(buf, e.subBounds + 3328 * 32, 3328),
+          subMaxHalf: new Float32Array(buf, e.subBounds + 3328 * 36, 3328),
+          hotListOut: new Int32Array(buf, e.hotListOut, 4096),
+          epochMetaI32: new Int32Array(buf, e.epochMeta, 16),
+          epochMetaF64: new Float64Array(buf, e.epochMeta, 8),
+        };
+      } else {
+        this._wasmEpoch = null;
       }
       return;
     }
@@ -168,6 +199,8 @@ export class RockPool {
     this._wasmOffsets = null;
     this._wasmScratchOffsets = null;
     this._wasmScratch = null;
+    this._wasmEpochOffsets = null;
+    this._wasmEpoch = null;
     this.x = new Float64Array(cap);
     this.y = new Float64Array(cap);
     this.vx = new Float64Array(cap);
@@ -212,8 +245,13 @@ export class RockPool {
     this._reallocate(minCap);
   }
 
+  get aliveCount() {
+    return Math.max(0, this.length - this.deadCount);
+  }
+
   shrinkTo(cap = 64) {
     this.length = 0;
+    this.deadCount = 0;
     this.hasDead = false;
     this.hasUnboundedMotion = false;
     this.maxSize = 0;
@@ -227,6 +265,7 @@ export class RockPool {
 
   clear() {
     this.length = 0;
+    this.deadCount = 0;
     this.hasDead = false;
     this.hasUnboundedMotion = false;
     this.maxSize = 0;
@@ -240,6 +279,14 @@ export class RockPool {
       return;
     }
     if (n >= this.length) return;
+    if (this.deadCount > 0) {
+      let removedDead = 0;
+      for (let i = n; i < this.length; i++) {
+        if (this.isDead(i)) removedDead++;
+      }
+      this.deadCount = Math.max(0, this.deadCount - removedDead);
+      this.hasDead = this.deadCount > 0;
+    }
     if (this.overflow) {
       for (const k of this.overflow.keys()) {
         if (k >= n) this.overflow.delete(k);
@@ -264,6 +311,7 @@ export class RockPool {
       if (this.overflow) this.overflow.delete(i);
     }
     if (this.overflow && this.overflow.size === 0) this.overflow = null;
+    this.deadCount += n - oldLen;
     this.hasDead = true;
     this.length = n;
   }
@@ -360,11 +408,20 @@ export class RockPool {
   }
   setDead(idx, v) {
     const dead = Boolean(v);
-    if (dead) {
+    const ov = this.overflow?.get(idx);
+    const wasDead = ov ? ov.dead : this.packed[idx] < 0;
+    if (dead !== wasDead) {
+      if (dead) {
+        this.deadCount++;
+        this.hasDead = true;
+        if (this._onDead) this._onDead();
+      } else {
+        this.deadCount = Math.max(0, this.deadCount - 1);
+      }
+    } else if (dead) {
       this.hasDead = true;
       if (this._onDead) this._onDead();
     }
-    const ov = this.overflow?.get(idx);
     if (ov) ov.dead = dead;
     if (dead) this.packed[idx] |= 0x80000000;
     else this.packed[idx] &= 0x7fffffff;
@@ -381,6 +438,7 @@ export class RockPool {
     const isDead = Boolean(dead);
     if (size > this.maxSize) this.maxSize = size;
     if (isDead) {
+      this.deadCount++;
       this.hasDead = true;
       if (this._onDead) this._onDead();
     }
@@ -427,8 +485,11 @@ export class RockPool {
   setAt(idx, obj) {
     const i = idx | 0;
     if (i < 0) return;
-    if (i > this.length) this.expandTo(i);
+    const oldLen = this.length;
+    if (i > oldLen) this.expandTo(i);
     else if (i >= this.capacity) this._ensureCapacity(i + 1);
+    const wasExisting = i < oldLen;
+    const wasDead = wasExisting ? this.isDead(i) : false;
     if (i >= this.length) this.length = i + 1;
     const size = obj?.size || 24;
     const x = Number.isFinite(obj?.x) ? obj.x : 0;
@@ -439,6 +500,12 @@ export class RockPool {
     const spin = obj?.spin === -1 ? -1 : (obj?.spin === 0 ? 0 : 1);
     const dead = Boolean(obj?.dead);
     if (size > this.maxSize) this.maxSize = size;
+    if (wasExisting) {
+      if (dead && !wasDead) this.deadCount++;
+      else if (!dead && wasDead) this.deadCount = Math.max(0, this.deadCount - 1);
+    } else if (dead) {
+      this.deadCount++;
+    }
     if (dead) {
       this.hasDead = true;
       if (this._onDead) this._onDead();
@@ -503,6 +570,7 @@ export class RockPool {
     let write = 0;
     while (write < len && packed[write] >= 0) write++;
     if (write === len) {
+      this.deadCount = 0;
       this.hasDead = false;
       return len;
     }
@@ -537,8 +605,22 @@ export class RockPool {
     if (nextOv && nextOv.size === 0) nextOv = null;
     this.overflow = nextOv;
     this.length = write;
+    this.deadCount = 0;
     this.hasDead = false;
     return write;
+  }
+
+  compactIfNeeded(minDead = 2048, smallWaveLimit = 4096) {
+    if (!this.hasDead && this.deadCount === 0) return false;
+    if (
+      this.length < smallWaveLimit ||
+      this.deadCount >= this.length ||
+      this.deadCount >= Math.max(minDead, this.length >>> 4)
+    ) {
+      this.compact();
+      return true;
+    }
+    return false;
   }
 
   *[Symbol.iterator]() {
@@ -557,22 +639,35 @@ function parseArrayIndex(prop, len) {
   return n;
 }
 
-export function createRockArrayFacade(pool) {
+export function createRockArrayFacade(pool, beforeElementAccess = null) {
   const target = [];
+  const flush = () => {
+    if (beforeElementAccess) beforeElementAccess();
+  };
   return new Proxy(target, {
     get(_t, prop, receiver) {
       if (prop === 'isRockPool') return true;
-      if (prop === '_pool') return pool;
+      if (prop === '_pool') {
+        flush();
+        return pool;
+      }
       if (prop === 'length') return pool.length;
-      if (prop === Symbol.iterator) return () => pool[Symbol.iterator]();
+      if (prop === Symbol.iterator) {
+        return () => {
+          flush();
+          return pool[Symbol.iterator]();
+        };
+      }
       if (prop === 'push') {
         return (...items) => {
+          flush();
           for (let i = 0; i < items.length; i++) pool.push(items[i]);
           return pool.length;
         };
       }
       if (prop === 'pop') {
         return () => {
+          flush();
           if (pool.length === 0) return undefined;
           const s = pool.snapshotAt(pool.length - 1);
           pool.truncate(pool.length - 1);
@@ -581,6 +676,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'map') {
         return (fn, thisArg) => {
+          flush();
           const out = new Array(pool.length);
           for (let i = 0; i < pool.length; i++) out[i] = fn.call(thisArg, pool.view(i), i, receiver);
           return out;
@@ -588,6 +684,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'filter') {
         return (fn, thisArg) => {
+          flush();
           const out = [];
           for (let i = 0; i < pool.length; i++) {
             const v = pool.view(i);
@@ -598,6 +695,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'slice') {
         return (start = 0, end = pool.length) => {
+          flush();
           const len = pool.length;
           const s = start < 0 ? Math.max(len + start, 0) : Math.min(start, len);
           const e = end < 0 ? Math.max(len + end, 0) : Math.min(end, len);
@@ -608,11 +706,13 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'forEach') {
         return (fn, thisArg) => {
+          flush();
           for (let i = 0; i < pool.length; i++) fn.call(thisArg, pool.view(i), i, receiver);
         };
       }
       if (prop === 'some') {
         return (fn, thisArg) => {
+          flush();
           for (let i = 0; i < pool.length; i++) {
             if (fn.call(thisArg, pool.view(i), i, receiver)) return true;
           }
@@ -621,6 +721,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'every') {
         return (fn, thisArg) => {
+          flush();
           for (let i = 0; i < pool.length; i++) {
             if (!fn.call(thisArg, pool.view(i), i, receiver)) return false;
           }
@@ -629,6 +730,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'find') {
         return (fn, thisArg) => {
+          flush();
           for (let i = 0; i < pool.length; i++) {
             const v = pool.view(i);
             if (fn.call(thisArg, v, i, receiver)) return v;
@@ -638,6 +740,7 @@ export function createRockArrayFacade(pool) {
       }
       if (prop === 'findIndex') {
         return (fn, thisArg) => {
+          flush();
           for (let i = 0; i < pool.length; i++) {
             if (fn.call(thisArg, pool.view(i), i, receiver)) return i;
           }
@@ -645,11 +748,15 @@ export function createRockArrayFacade(pool) {
         };
       }
       const idx = parseArrayIndex(prop, pool.length);
-      if (idx !== -1) return pool.view(idx);
+      if (idx !== -1) {
+        flush();
+        return pool.view(idx);
+      }
       return Reflect.get(target, prop, receiver);
     },
     set(_t, prop, value) {
       if (prop === 'length') {
+        flush();
         const n = Math.max(0, Number(value) | 0);
         if (n < pool.length) {
           pool.truncate(n);
@@ -663,6 +770,7 @@ export function createRockArrayFacade(pool) {
         if (c0 >= 48 && c0 <= 57) {
           const n = Number(prop);
           if (Number.isInteger(n) && n >= 0 && String(n) === prop) {
+            flush();
             pool.setAt(n, value);
             return true;
           }

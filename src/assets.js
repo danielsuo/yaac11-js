@@ -261,10 +261,11 @@ export class IndexedFramebuffer {
     }
     this._tile8Left = new Uint8Array(this._tile8Init.length);
     this._tile8Mask = new Uint32Array(this._tile8MaskInit.length);
-    this._seenRocks = new Uint32Array(131072);
+    this._seenRocks = new Uint32Array(524288);
     this._uncovered = width * height;
     this._t8orActive = false;
     this._t8orClearedCount = 0;
+    this._tileClearedVersion = 0;
     if (this._tile8Words === 2 && width <= 512 && height <= 512) {
       this._m8Lo = new Uint32Array(4096);
       this._m8Hi = new Uint32Array(4096);
@@ -447,6 +448,42 @@ export class IndexedFramebuffer {
     return false;
   }
 
+  _anyTile8UncoveredToroidal(xLo, yLo, xHi, yHi) {
+    const fbW = this.width;
+    const fbH = this.height;
+    const xRanges = [];
+    if (xLo < 0) {
+      xRanges.push([0, Math.min(fbW, xHi)]);
+      xRanges.push([Math.max(0, xLo + fbW), fbW]);
+    } else if (xHi > fbW) {
+      xRanges.push([Math.max(0, xLo), fbW]);
+      xRanges.push([0, Math.min(fbW, xHi - fbW)]);
+    } else {
+      xRanges.push([Math.max(0, xLo), Math.min(fbW, xHi)]);
+    }
+    const yRanges = [];
+    if (yLo < 0) {
+      yRanges.push([0, Math.min(fbH, yHi)]);
+      yRanges.push([Math.max(0, yLo + fbH), fbH]);
+    } else if (yHi > fbH) {
+      yRanges.push([Math.max(0, yLo), fbH]);
+      yRanges.push([0, Math.min(fbH, yHi - fbH)]);
+    } else {
+      yRanges.push([Math.max(0, yLo), Math.min(fbH, yHi)]);
+    }
+    for (let xi = 0; xi < xRanges.length; xi++) {
+      const rx0 = xRanges[xi][0];
+      const rx1 = xRanges[xi][1];
+      if (rx0 >= rx1) continue;
+      for (let yi = 0; yi < yRanges.length; yi++) {
+        const ry0 = yRanges[yi][0];
+        const ry1 = yRanges[yi][1];
+        if (ry0 < ry1 && this._anyTile8Uncovered(rx0, ry0, rx1, ry1)) return true;
+      }
+    }
+    return false;
+  }
+
   // Front-to-back occluded sprite draw on an initially cleared buffer:
   // writes only empty (0) pixels via 1-bit/px L1 coverage mask, 8x8 tile occlusion bitmask, and dedup tag.
   drawSpriteFrontToBack(sprite, ix, iy, dedupKey = 0) {
@@ -464,7 +501,7 @@ export class IndexedFramebuffer {
 
     if (dedupKey !== 0) {
       const seen = this._seenRocks;
-      const slot = Math.imul(dedupKey, 2654435761) >>> 15;
+      const slot = Math.imul(dedupKey, 2654435761) >>> 13;
       if (seen[slot] === dedupKey) return;
       seen[slot] = dedupKey;
     }
@@ -525,9 +562,14 @@ export class IndexedFramebuffer {
 
   // Tight SoA front-to-back rock loop: skips dead/off-screen/fully-covered-tile rocks
   // in a few scalar instructions without allocating RockView wrappers.
-  drawRocksSoAFrontToBack(pool, rockSet) {
+  drawRocksSoAFrontToBack(pool, rockSet, epoch = null) {
     const count = pool.length;
     if (count === 0 || this._uncovered === 0) return;
+
+    if (epoch && epoch.active && epoch.dt > 0 && pool.overflow === null) {
+      this._drawRocksEpochFrontToBack(pool, rockSet, epoch);
+      return;
+    }
 
     const fbW = this.width;
     const fbH = this.height;
@@ -575,7 +617,7 @@ export class IndexedFramebuffer {
             const y0 = top < 0 ? 0 : top;
             const x1 = ix + sz > fbW ? fbW : ix + sz;
             const y1 = iy + 1 > fbH ? fbH : iy + 1;
-            if (!this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+            if (this._t8orClearedCount !== prevCleared && !this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
 
             const f = ((p >>> 22) & 31) + 1;
             const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
@@ -605,7 +647,7 @@ export class IndexedFramebuffer {
         if (((t8or0[ty] & m8Lo[xKey]) | (t8or1[ty] & m8Hi[xKey])) === 0) continue;
 
         const key = ((p & 0x07ffffff) | 0x08000000) >>> 0;
-        const slot = Math.imul(key, 2654435761) >>> 15;
+        const slot = Math.imul(key, 2654435761) >>> 13;
         if (seen[slot] === key) continue;
         seen[slot] = key;
 
@@ -650,7 +692,7 @@ export class IndexedFramebuffer {
       if (ix >= -64 && ix < 960 && iy >= -64 && iy < 960) {
         const szBits = sz === 24 ? 0 : (sz === 32 ? 1 : (sz === 48 ? 2 : 3));
         const key = ((1 << 28) | (szBits << 26) | (f << 20) | ((ix + 64) << 10) | (iy + 64)) >>> 0;
-        const slot = Math.imul(key, 2654435761) >>> 15;
+        const slot = Math.imul(key, 2654435761) >>> 13;
         if (seen[slot] === key) continue;
         seen[slot] = key;
       }
@@ -660,6 +702,478 @@ export class IndexedFramebuffer {
       if (!sprite) continue;
       this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
     }
+  }
+
+  _drawRocksEpochFrontToBack(pool, rockSet, epoch) {
+    const count = pool.length;
+    if (count === 0 || this._uncovered === 0) return;
+
+    const fbW = this.width;
+    const fbH = this.height;
+    const seen = this._seenRocks;
+    const set24 = rockSet[24];
+    const set32 = rockSet[32];
+    const set48 = rockSet[48];
+    const set64 = rockSet[64];
+
+    const dt = epoch.dt | 0;
+    const xArr = pool.x;
+    const yArr = pool.y;
+    const vxArr = pool.vx;
+    const vyArr = pool.vy;
+    const packed = pool.packed;
+    const hotBits = epoch.hotBits;
+    const epochRockCount = epoch.epochRockCount;
+    const hasHot = epoch.hotList.length > 0;
+    const cellOf = epoch.cellOf;
+    const cellMinCx0 = epoch.cellMinCx0;
+    const cellMaxCx0 = epoch.cellMaxCx0;
+    const cellMinCy0 = epoch.cellMinCy0;
+    const cellMaxCy0 = epoch.cellMaxCy0;
+    const cellMinVx = epoch.cellMinVx;
+    const cellMaxVx = epoch.cellMaxVx;
+    const cellMinVy = epoch.cellMinVy;
+    const cellMaxVy = epoch.cellMaxVy;
+    const cellMaxHalf = epoch.cellMaxHalf;
+    const cellStart = epoch.cellStart;
+    const subStart = epoch.subStart;
+    const subMinCx0 = epoch.subMinCx0;
+    const subMaxCx0 = epoch.subMaxCx0;
+    const subMinCy0 = epoch.subMinCy0;
+    const subMaxCy0 = epoch.subMaxCy0;
+    const subMinVx = epoch.subMinVx;
+    const subMaxVx = epoch.subMaxVx;
+    const subMinVy = epoch.subMinVy;
+    const subMaxVy = epoch.subMaxVy;
+    const subMaxHalf = epoch.subMaxHalf;
+    const bucketRockIdx = epoch.bucketRockIdx;
+    const hotList = epoch.hotList;
+    if (!this._cellVis) {
+      this._cellVis = new Uint8Array(208);
+      this._cellVisClearVer = new Int32Array(208);
+      this._visSubs = [];
+      this._visSubCursor = new Int32Array(3328);
+      this._visHotSorted = [];
+    }
+    const cellVis = this._cellVis;
+    const cellVisVer = this._cellVisClearVer;
+    cellVis.fill(1);
+    cellVisVer.fill(-1);
+    let lastSelectiveUncov = this._uncovered;
+    let selectiveTries = 0;
+
+    const useT8Or = Boolean(this._t8or0);
+    if (useT8Or) {
+      this._syncT8OrAll();
+      this._t8orActive = true;
+    }
+
+    const ws = pool._wasmScratch;
+    const we = pool._wasmEpoch;
+    if (
+      useT8Or &&
+      dt * epoch.actualMaxSpeed < 399 &&
+      pool.overflow === null &&
+      fbW === 500 &&
+      fbH === 400 &&
+      ws &&
+      we &&
+      epoch._wasmPool === pool &&
+      pool._wasmInst &&
+      pool._wasmInst.exports.scanVisibleRocksEpoch &&
+      isWasmSimdEnabled()
+    ) {
+      if (ws.initFb !== this) {
+        ws.m8Lo.set(this._m8Lo);
+        ws.m8Hi.set(this._m8Hi);
+        ws.initFb = this;
+      }
+      ws.t8or0.set(this._t8or0);
+      ws.t8or1.set(this._t8or1);
+      ws.seen.fill(0);
+      const bitWords = (epochRockCount + 31) >>> 5;
+      if (epoch.hotBits !== we.hotBits && bitWords > 0) {
+        we.hotBits.set(epoch.hotBits.subarray(0, bitWords));
+      }
+
+      const so = pool._wasmScratchOffsets;
+      const eo = pool._wasmEpochOffsets;
+      const o = pool._wasmOffsets;
+      const visMeta = ws.visMeta;
+      const visPackedOut = ws.visPackedOut;
+      visMeta[0] = count - 1;
+      visMeta[1] = epochRockCount;
+      visMeta[2] = dt;
+      visMeta[3] = WASM_VIS_OUT_CAP;
+      visMeta[4] = hasHot ? 1 : 0;
+      visMeta[5] = so.m8Lo;
+      visMeta[6] = so.m8Hi;
+      visMeta[7] = so.t8or0;
+      visMeta[8] = so.t8or1;
+      visMeta[9] = so.seen;
+      visMeta[10] = so.visOut;
+      visMeta[11] = so.visPackedOut;
+
+      const scanEpochFn = pool._wasmInst.exports.scanVisibleRocksEpoch;
+      let wasmSelectiveTries = 0;
+      let wasmLastUncov = this._uncovered;
+      while (visMeta[0] >= 0 && this._uncovered > 0) {
+        const prevCleared = this._t8orClearedCount;
+        const visCount = scanEpochFn(
+          o.packed, o.x, o.y, o.vx, o.vy, eo.hotBits, so.visMeta
+        );
+        for (let k = 0; k < visCount; k++) {
+          const p = visPackedOut[k];
+          const ix = ((p >>> 10) & 1023) - ROCK_PACK_BIAS;
+          const iy = (p & 1023) - ROCK_PACK_BIAS;
+          const sc = (p >>> 20) & 3;
+          const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+          const top = iy - sz + 1;
+          if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+          const x0 = ix < 0 ? 0 : ix;
+          const y0 = top < 0 ? 0 : top;
+          const x1 = ix + sz > fbW ? fbW : ix + sz;
+          const y1 = iy + 1 > fbH ? fbH : iy + 1;
+          if (this._t8orClearedCount !== prevCleared && !this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+
+          const f = ((p >>> 22) & 31) + 1;
+          const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
+          const sprite = sheet ? sheet[f] : null;
+          if (!sprite) continue;
+          this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+          if (this._uncovered === 0) break;
+        }
+        if (visMeta[0] >= 0 && this._uncovered > 0) {
+          if (
+            visMeta[0] > 8192 &&
+            wasmSelectiveTries < 8 &&
+            (this._uncovered <= 4096 || (this._uncovered <= 16384 && wasmLastUncov - this._uncovered >= 2048))
+          ) {
+            wasmLastUncov = this._uncovered;
+            wasmSelectiveTries++;
+            if (this._trySwitchToSelectiveCells(pool, rockSet, epoch, dt, visMeta[0])) {
+              this._t8orActive = false;
+              return;
+            }
+          }
+          if (this._t8orClearedCount !== prevCleared) {
+            ws.t8or0.set(this._t8or0);
+            ws.t8or1.set(this._t8or1);
+          }
+        }
+      }
+      this._t8orActive = false;
+      return;
+    }
+
+    const m8Lo = this._m8Lo;
+    const m8Hi = this._m8Hi;
+    const t8or0 = this._t8or0;
+    const t8or1 = this._t8or1;
+
+    if (dt === 0) {
+      for (let i = count - 1; i >= 0 && this._uncovered > 0; i--) {
+        if ((i & 4095) === 0 && (this._uncovered <= 4096 || lastSelectiveUncov - this._uncovered >= 2048) && selectiveTries < 8) {
+          lastSelectiveUncov = this._uncovered;
+          selectiveTries++;
+          if (this._trySwitchToSelectiveCells(pool, rockSet, epoch, 0, i)) {
+            this._t8orActive = false;
+            return;
+          }
+        }
+        const p = packed[i];
+        if (p < 0) continue;
+        if (i < epochRockCount && !(hasHot && (hotBits[i >>> 5] & (1 << (i & 31))) !== 0)) {
+          const c = cellOf[i];
+          if (cellVis[c] === 0 || (cellVisVer[c] !== (this._tileClearedVersion >>> 3) && !this._checkEpochCellVisible(epoch, 0, c))) continue;
+        }
+        if (useT8Or) {
+          const xKey = (p >>> 10) & 4095;
+          const ty = ((p & 1023) >> 3) | ((p >>> 13) & 0x180);
+          if (((t8or0[ty] & m8Lo[xKey]) | (t8or1[ty] & m8Hi[xKey])) === 0) continue;
+        }
+        const key = ((p & 0x07ffffff) | 0x08000000) >>> 0;
+        const slot = Math.imul(key, 2654435761) >>> 13;
+        if (seen[slot] === key) continue;
+        const ix = ((p >>> 10) & 1023) - 128;
+        const iy = (p & 1023) - 128;
+        const sc = (p >>> 20) & 3;
+        const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+        const top = iy - sz + 1;
+        if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+        const x0 = ix < 0 ? 0 : ix;
+        const y0 = top < 0 ? 0 : top;
+        const x1 = ix + sz > fbW ? fbW : ix + sz;
+        const y1 = iy + 1 > fbH ? fbH : iy + 1;
+        if (!useT8Or && !this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+        seen[slot] = key;
+        const f = ((p >>> 22) & 31) + 1;
+        const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
+        const sprite = sheet ? sheet[f] : null;
+        if (!sprite) continue;
+        this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+      }
+      this._t8orActive = false;
+      return;
+    }
+
+    for (let i = count - 1; i >= 0 && this._uncovered > 0; i--) {
+      if ((i & 4095) === 0 && (this._uncovered <= 4096 || lastSelectiveUncov - this._uncovered >= 2048) && selectiveTries < 8) {
+        lastSelectiveUncov = this._uncovered;
+        selectiveTries++;
+        if (this._trySwitchToSelectiveCells(pool, rockSet, epoch, dt, i)) {
+          this._t8orActive = false;
+          return;
+        }
+      }
+      const p = packed[i];
+      if (p < 0) continue;
+      const sc = (p >>> 20) & 3;
+      const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+      let ix;
+      let iy;
+      let f;
+      if (i >= epochRockCount || (hasHot && (hotBits[i >>> 5] & (1 << (i & 31))) !== 0)) {
+        ix = ((p >>> 10) & 1023) - 128;
+        iy = (p & 1023) - 128;
+        f = ((p >>> 22) & 31) + 1;
+      } else {
+        const c = cellOf[i];
+        if (cellVis[c] === 0 || (cellVisVer[c] !== (this._tileClearedVersion >>> 3) && !this._checkEpochCellVisible(epoch, dt, c))) continue;
+        let x = xArr[i] + vxArr[i] * dt;
+        if (x < -0.5) x += fbW;
+        else if (x >= fbW - 0.5) x -= fbW;
+        if (x < -0.5 || x >= fbW - 0.5) x -= Math.floor((x + 0.5) / fbW) * fbW;
+        let y = yArr[i] - vyArr[i] * dt;
+        if (y - sz < -0.5) y += fbH;
+        else if (y - sz >= fbH - 0.5) y -= fbH;
+        if (y - sz < -0.5 || y - sz >= fbH - 0.5) y -= Math.floor((y - sz + 0.5) / fbH) * fbH;
+        ix = ((x + 128.5) | 0) - 128;
+        iy = ((y + 128.5) | 0) - 128;
+        const spin = ((p >>> 27) & 3) - 1;
+        f = ((((p >>> 22) & 31) + spin * dt) & 31) + 1;
+      }
+
+      const top = iy - sz + 1;
+      if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+      if (useT8Or) {
+        const xKey = (sc << 10) | ((ix + 128) & 1023);
+        const ty = ((iy + 128) >> 3) | (sc << 7);
+        if (((t8or0[ty] & m8Lo[xKey]) | (t8or1[ty] & m8Hi[xKey])) === 0) continue;
+      }
+      const key = ((1 << 27) | ((f - 1) << 22) | (sc << 20) | (((ix + 128) & 1023) << 10) | ((iy + 128) & 1023)) >>> 0;
+      const slot = Math.imul(key, 2654435761) >>> 13;
+      if (seen[slot] === key) continue;
+      const x0 = ix < 0 ? 0 : ix;
+      const y0 = top < 0 ? 0 : top;
+      const x1 = ix + sz > fbW ? fbW : ix + sz;
+      const y1 = iy + 1 > fbH ? fbH : iy + 1;
+      if (!useT8Or && !this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+      seen[slot] = key;
+
+      const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
+      const sprite = sheet ? sheet[f] : null;
+      if (!sprite) continue;
+      this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+    }
+    this._t8orActive = false;
+  }
+
+  _checkEpochCellVisible(epoch, dt, c) {
+    const clearVer = this._tileClearedVersion >>> 3;
+    const cellVisVer = this._cellVisClearVer;
+    const cellVis = this._cellVis;
+    if (cellVisVer[c] === clearVer) return cellVis[c] !== 0;
+    cellVisVer[c] = clearVer;
+    const halfPad = (epoch.cellMaxHalf[c] || 32) + 1;
+    const xLo = (epoch.cellMinCx0[c] + dt * epoch.cellMinVx[c] - halfPad) | 0;
+    const xHi = Math.ceil(epoch.cellMaxCx0[c] + dt * epoch.cellMaxVx[c] + halfPad);
+    const yLo = (epoch.cellMinCy0[c] - dt * epoch.cellMaxVy[c] - halfPad) | 0;
+    const yHi = Math.ceil(epoch.cellMaxCy0[c] - dt * epoch.cellMinVy[c] + halfPad);
+    const vis = this._anyTile8UncoveredToroidal(xLo, yLo, xHi, yHi) ? 1 : 0;
+    cellVis[c] = vis;
+    return vis !== 0;
+  }
+
+  _blitEpochRock(pool, rockSet, epoch, dt, idx, isHot) {
+    const fbW = this.width;
+    const fbH = this.height;
+    const p = pool.packed[idx];
+    if (p < 0) return;
+    const sc = (p >>> 20) & 3;
+    const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+    let ix;
+    let iy;
+    let f;
+    if (isHot || dt === 0) {
+      ix = ((p >>> 10) & 1023) - 128;
+      iy = (p & 1023) - 128;
+      f = ((p >>> 22) & 31) + 1;
+    } else {
+      let x = pool.x[idx] + pool.vx[idx] * dt;
+      if (x < -0.5) x += fbW;
+      else if (x >= fbW - 0.5) x -= fbW;
+      if (x < -0.5 || x >= fbW - 0.5) x -= Math.floor((x + 0.5) / fbW) * fbW;
+      let y = pool.y[idx] - pool.vy[idx] * dt;
+      if (y - sz < -0.5) y += fbH;
+      else if (y - sz >= fbH - 0.5) y -= fbH;
+      if (y - sz < -0.5 || y - sz >= fbH - 0.5) y -= Math.floor((y - sz + 0.5) / fbH) * fbH;
+      ix = ((x + 128.5) | 0) - 128;
+      iy = ((y + 128.5) | 0) - 128;
+      const spin = ((p >>> 27) & 3) - 1;
+      f = ((((p >>> 22) & 31) + spin * dt) & 31) + 1;
+    }
+    const top = iy - sz + 1;
+    if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) return;
+    if (this._t8orActive) {
+      const xKey = (sc << 10) | ((ix + 128) & 1023);
+      const ty = ((iy + 128) >> 3) | (sc << 7);
+      if (((this._t8or0[ty] & this._m8Lo[xKey]) | (this._t8or1[ty] & this._m8Hi[xKey])) === 0) return;
+    }
+    const key = ((1 << 27) | ((f - 1) << 22) | (sc << 20) | (((ix + 128) & 1023) << 10) | ((iy + 128) & 1023)) >>> 0;
+    const slot = Math.imul(key, 2654435761) >>> 13;
+    const seen = this._seenRocks;
+    if (seen[slot] === key) return;
+    const x0 = ix < 0 ? 0 : ix;
+    const y0 = top < 0 ? 0 : top;
+    const x1 = ix + sz > fbW ? fbW : ix + sz;
+    const y1 = iy + 1 > fbH ? fbH : iy + 1;
+    if (!this._t8orActive && !this._anyTile8Uncovered(x0, y0, x1, y1)) return;
+    seen[slot] = key;
+    const sheet = rockSet[sz];
+    const sprite = sheet ? sheet[f] : null;
+    if (!sprite) return;
+    this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+  }
+
+  _trySwitchToSelectiveCells(pool, rockSet, epoch, dt, maxIdx) {
+    const count = pool.length;
+    const packed = pool.packed;
+    const hotBits = epoch.hotBits;
+    const epochRockCount = epoch.epochRockCount;
+    const hasHot = epoch.hotList.length > 0;
+    const hotList = epoch.hotList;
+    if (count - epochRockCount + hotList.length > 65536) return false;
+    const cellStart = epoch.cellStart;
+    const cellMinCx0 = epoch.cellMinCx0;
+    const cellMaxCx0 = epoch.cellMaxCx0;
+    const cellMinCy0 = epoch.cellMinCy0;
+    const cellMaxCy0 = epoch.cellMaxCy0;
+    const cellMinVx = epoch.cellMinVx;
+    const cellMaxVx = epoch.cellMaxVx;
+    const cellMinVy = epoch.cellMinVy;
+    const cellMaxVy = epoch.cellMaxVy;
+    const cellMaxHalf = epoch.cellMaxHalf;
+    const subStart = epoch.subStart;
+    const subMinCx0 = epoch.subMinCx0;
+    const subMaxCx0 = epoch.subMaxCx0;
+    const subMinCy0 = epoch.subMinCy0;
+    const subMaxCy0 = epoch.subMaxCy0;
+    const subMinVx = epoch.subMinVx;
+    const subMaxVx = epoch.subMaxVx;
+    const subMinVy = epoch.subMinVy;
+    const subMaxVy = epoch.subMaxVy;
+    const subMaxHalf = epoch.subMaxHalf;
+    const bucketRockIdx = epoch.bucketRockIdx;
+    const cellVis = this._cellVis;
+    const cellVisVer = this._cellVisClearVer;
+    const visSubs = this._visSubs;
+
+    visSubs.length = 0;
+    const clearVer = this._tileClearedVersion >>> 3;
+    for (let c = 0; c < 208; c++) {
+      if (cellStart[c] >= cellStart[c + 1]) {
+        cellVis[c] = 0;
+        cellVisVer[c] = clearVer;
+        continue;
+      }
+      const halfPad = (cellMaxHalf[c] || 32) + 1;
+      const cxLo = (cellMinCx0[c] + dt * cellMinVx[c] - halfPad) | 0;
+      const cxHi = Math.ceil(cellMaxCx0[c] + dt * cellMaxVx[c] + halfPad);
+      const cyLo = (cellMinCy0[c] - dt * cellMaxVy[c] - halfPad) | 0;
+      const cyHi = Math.ceil(cellMaxCy0[c] - dt * cellMinVy[c] + halfPad);
+      const cvis = this._anyTile8UncoveredToroidal(cxLo, cyLo, cxHi, cyHi) ? 1 : 0;
+      cellVis[c] = cvis;
+      cellVisVer[c] = clearVer;
+      if (cvis === 0) continue;
+
+      const sBase = c << 4;
+      for (let s = sBase; s < sBase + 16; s++) {
+        if (subStart[s] >= subStart[s + 1]) continue;
+        const sPad = (subMaxHalf[s] || 32) + 1;
+        const sxLo = (subMinCx0[s] + dt * subMinVx[s] - sPad) | 0;
+        const sxHi = Math.ceil(subMaxCx0[s] + dt * subMaxVx[s] + sPad);
+        const syLo = (subMinCy0[s] - dt * subMaxVy[s] - sPad) | 0;
+        const syHi = Math.ceil(subMaxCy0[s] - dt * subMinVy[s] + sPad);
+        if (this._anyTile8UncoveredToroidal(sxLo, syLo, sxHi, syHi)) {
+          visSubs.push(s);
+          if (visSubs.length > 256) return false;
+        }
+      }
+    }
+
+    const hotSorted = this._visHotSorted;
+    hotSorted.length = 0;
+    for (let k = 0; k < hotList.length; k++) {
+      const idx = hotList[k];
+      if (idx <= maxIdx && packed[idx] >= 0) hotSorted.push(idx);
+    }
+    if (hotSorted.length > 1) hotSorted.sort((a, b) => b - a);
+    let hotPos = 0;
+    const hotLen = hotSorted.length;
+
+    const visCur = this._visSubCursor;
+    for (let k = 0; k < visSubs.length; k++) {
+      const s = visSubs[k];
+      let lo = subStart[s];
+      let hi = subStart[s + 1] - 1;
+      let ans = lo - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (bucketRockIdx[mid] <= maxIdx) {
+          ans = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      visCur[s] = ans;
+    }
+
+    while (this._uncovered > 0) {
+      if (hotPos >= hotLen && visSubs.length === 1) {
+        const s0 = visSubs[0];
+        const sStart0 = subStart[s0];
+        for (let cur = visCur[s0]; cur >= sStart0 && this._uncovered > 0; cur--) {
+          const idx = bucketRockIdx[cur];
+          if (hasHot && (hotBits[idx >>> 5] & (1 << (idx & 31))) !== 0) continue;
+          this._blitEpochRock(pool, rockSet, epoch, dt, idx, false);
+        }
+        break;
+      }
+      let bestIdx = hotPos < hotLen ? hotSorted[hotPos] : -1;
+      let bestStream = bestIdx !== -1 ? -2 : -1;
+      for (let k = 0; k < visSubs.length; k++) {
+        const s = visSubs[k];
+        const cur = visCur[s];
+        if (cur < subStart[s]) continue;
+        const idx = bucketRockIdx[cur];
+        if (idx > bestIdx) {
+          bestIdx = idx;
+          bestStream = k;
+        }
+      }
+      if (bestIdx === -1) break;
+      if (bestStream === -2) {
+        hotPos++;
+        this._blitEpochRock(pool, rockSet, epoch, dt, bestIdx, true);
+      } else {
+        visCur[visSubs[bestStream]]--;
+        if (hasHot && (hotBits[bestIdx >>> 5] & (1 << (bestIdx & 31))) !== 0) continue;
+        this._blitEpochRock(pool, rockSet, epoch, dt, bestIdx, false);
+      }
+    }
+    return true;
   }
 
   _blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, w0, wMax) {
@@ -700,6 +1214,7 @@ export class IndexedFramebuffer {
             if (--tile8Left[ty8Row + tx] === 0) {
               const wordIdx = tx >> 5;
               tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+              this._tileClearedVersion++;
               if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
             }
             this._uncovered--;
@@ -709,70 +1224,94 @@ export class IndexedFramebuffer {
       return;
     }
 
+    let m0 = 0xffffffff;
+    let m1 = 0xffffffff;
+    const useTile8Strip = tile8Words === 2;
+    if (useTile8Strip) {
+      const tx0 = x0 >> 3;
+      const tx1 = (x1 - 1) >> 3;
+      if (tx1 < 32) {
+        m0 = ((-1 >>> (31 - (tx1 - tx0))) << tx0) >>> 0;
+        m1 = 0;
+      } else if (tx0 >= 32) {
+        m0 = 0;
+        m1 = ((-1 >>> (31 - (tx1 - tx0))) << (tx0 - 32)) >>> 0;
+      } else {
+        m0 = (0xffffffff << tx0) >>> 0;
+        m1 = (0xffffffff >>> (63 - tx1)) >>> 0;
+      }
+    }
+    const ty8Start = y0 >> 3;
+    const ty8End = (y1 - 1) >> 3;
+
     if (words === 1 && ix >= 0) {
       const bitOff = ix & 31;
       const invBitOff = 32 - bitOff;
       const twoWords = wMax > w0;
       const txBase0 = w0 << 2;
       const txBase1 = (w0 + 1) << 2;
-      for (let y = y0; y < y1; y++) {
-        const rm = rowMasks[y - top];
-        if (rm === 0) continue;
-        const cBase = y * wordsPerRow + w0;
-        const m0 = (rm << bitOff) >>> 0;
-        const old0 = cov[cBase];
-        let diff0 = m0 & ~old0;
-        if (diff0 !== 0) {
-          cov[cBase] = (old0 | diff0) >>> 0;
-          const ty8 = y >> 3;
-          const ty8Row = ty8 * tile8Cols;
-          const ty8MaskRow = ty8 * tile8Words;
-          const dBase = y * fbW + (w0 << 5);
-          const sBase = (y - top) * sw + ((w0 << 5) - ix);
-          let n0 = 0;
-          while (diff0 !== 0) {
-            const lsb = diff0 & -diff0;
-            const b = 31 - Math.clz32(lsb);
-            dst[dBase + b] = sp[sBase + b];
-            const tx = txBase0 + (b >> 3);
-            if (--tile8Left[ty8Row + tx] === 0) {
-              const wordIdx = tx >> 5;
-              tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
-              if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
-            }
-            n0++;
-            diff0 ^= lsb;
-          }
-          this._uncovered -= n0;
-        }
-        if (twoWords && bitOff !== 0) {
-          const m1 = rm >>> invBitOff;
-          if (m1 !== 0) {
-            const cBase1 = cBase + 1;
-            const old1 = cov[cBase1];
-            let diff1 = m1 & ~old1;
-            if (diff1 !== 0) {
-              cov[cBase1] = (old1 | diff1) >>> 0;
-              const ty8 = y >> 3;
-              const ty8Row = ty8 * tile8Cols;
-              const ty8MaskRow = ty8 * tile8Words;
-              const dBase = y * fbW + ((w0 + 1) << 5);
-              const sBase = (y - top) * sw + (((w0 + 1) << 5) - ix);
-              let n1 = 0;
-              while (diff1 !== 0) {
-                const lsb = diff1 & -diff1;
-                const b = 31 - Math.clz32(lsb);
-                dst[dBase + b] = sp[sBase + b];
-                const tx = txBase1 + (b >> 3);
-                if (--tile8Left[ty8Row + tx] === 0) {
-                  const wordIdx = tx >> 5;
-                  tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
-                  if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
-                }
-                n1++;
-                diff1 ^= lsb;
+      for (let ty8 = ty8Start; ty8 <= ty8End; ty8++) {
+        const ty8MaskRow = ty8 * tile8Words;
+        if (useTile8Strip && ((tile8Mask[ty8MaskRow] & m0) | (tile8Mask[ty8MaskRow + 1] & m1)) === 0) continue;
+        const ty8Row = ty8 * tile8Cols;
+        const sy0 = ty8 << 3;
+        const syStart = sy0 > y0 ? sy0 : y0;
+        const syEnd = sy0 + 8 < y1 ? sy0 + 8 : y1;
+        for (let y = syStart; y < syEnd; y++) {
+          const rm = rowMasks[y - top];
+          if (rm === 0) continue;
+          const cBase = y * wordsPerRow + w0;
+          const m0w = (rm << bitOff) >>> 0;
+          const old0 = cov[cBase];
+          let diff0 = m0w & ~old0;
+          if (diff0 !== 0) {
+            cov[cBase] = (old0 | diff0) >>> 0;
+            const dBase = y * fbW + (w0 << 5);
+            const sBase = (y - top) * sw + ((w0 << 5) - ix);
+            let n0 = 0;
+            while (diff0 !== 0) {
+              const lsb = diff0 & -diff0;
+              const b = 31 - Math.clz32(lsb);
+              dst[dBase + b] = sp[sBase + b];
+              const tx = txBase0 + (b >> 3);
+              if (--tile8Left[ty8Row + tx] === 0) {
+                const wordIdx = tx >> 5;
+                tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+                this._tileClearedVersion++;
+                if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
               }
-              this._uncovered -= n1;
+              n0++;
+              diff0 ^= lsb;
+            }
+            this._uncovered -= n0;
+          }
+          if (twoWords && bitOff !== 0) {
+            const m1w = rm >>> invBitOff;
+            if (m1w !== 0) {
+              const cBase1 = cBase + 1;
+              const old1 = cov[cBase1];
+              let diff1 = m1w & ~old1;
+              if (diff1 !== 0) {
+                cov[cBase1] = (old1 | diff1) >>> 0;
+                const dBase = y * fbW + ((w0 + 1) << 5);
+                const sBase = (y - top) * sw + (((w0 + 1) << 5) - ix);
+                let n1 = 0;
+                while (diff1 !== 0) {
+                  const lsb = diff1 & -diff1;
+                  const b = 31 - Math.clz32(lsb);
+                  dst[dBase + b] = sp[sBase + b];
+                  const tx = txBase1 + (b >> 3);
+                  if (--tile8Left[ty8Row + tx] === 0) {
+                    const wordIdx = tx >> 5;
+                    tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+                    this._tileClearedVersion++;
+                    if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+                  }
+                  n1++;
+                  diff1 ^= lsb;
+                }
+                this._uncovered -= n1;
+              }
             }
           }
         }
@@ -781,57 +1320,63 @@ export class IndexedFramebuffer {
     }
 
     // General <= 64px path (handles 48px/64px and negative left-clipped ix)
-    for (let y = y0; y < y1; y++) {
-      const ry = y - top;
-      const lo = words === 1 ? rowMasks[ry] : rowMasks[ry * 2];
-      const hi = words === 1 ? 0 : rowMasks[ry * 2 + 1];
-      if ((lo | hi) === 0) continue;
-      const cRow = y * wordsPerRow;
-      const dRow = y * fbW;
-      const sRow = ry * sw;
-      for (let w = w0; w <= wMax; w++) {
-        const shift = (w << 5) - ix; // sprite col at bit 0 of word w
-        let mw = 0;
-        if (shift >= 0) {
-          if (shift < 32) {
-            mw = (lo >>> shift) >>> 0;
-            if (shift > 0) mw = (mw | (hi << (32 - shift))) >>> 0;
-          } else if (shift < 64) {
-            mw = (hi >>> (shift - 32)) >>> 0;
-          }
-        } else {
-          const lshift = -shift; // 1..31 when ix >= 0 and w === w0
-          if (lshift < 32) {
-            mw = (lo << lshift) >>> 0;
-          }
-        }
-        if (mw === 0) continue;
-        const cIdx = cRow + w;
-        const oldW = cov[cIdx];
-        let diff = mw & ~oldW;
-        if (diff !== 0) {
-          cov[cIdx] = (oldW | diff) >>> 0;
-          const ty8 = y >> 3;
-          const ty8Row = ty8 * tile8Cols;
-          const ty8MaskRow = ty8 * tile8Words;
-          const dBase = dRow + (w << 5);
-          const sBase = sRow + shift;
-          const txBase = w << 2;
-          let nw = 0;
-          while (diff !== 0) {
-            const lsb = diff & -diff;
-            const b = 31 - Math.clz32(lsb);
-            dst[dBase + b] = sp[sBase + b];
-            const tx = txBase + (b >> 3);
-            if (--tile8Left[ty8Row + tx] === 0) {
-              const wordIdx = tx >> 5;
-              tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
-              if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+    for (let ty8 = ty8Start; ty8 <= ty8End; ty8++) {
+      const ty8MaskRow = ty8 * tile8Words;
+      if (useTile8Strip && ((tile8Mask[ty8MaskRow] & m0) | (tile8Mask[ty8MaskRow + 1] & m1)) === 0) continue;
+      const ty8Row = ty8 * tile8Cols;
+      const sy0 = ty8 << 3;
+      const syStart = sy0 > y0 ? sy0 : y0;
+      const syEnd = sy0 + 8 < y1 ? sy0 + 8 : y1;
+      for (let y = syStart; y < syEnd; y++) {
+        const ry = y - top;
+        const lo = words === 1 ? rowMasks[ry] : rowMasks[ry * 2];
+        const hi = words === 1 ? 0 : rowMasks[ry * 2 + 1];
+        if ((lo | hi) === 0) continue;
+        const cRow = y * wordsPerRow;
+        const dRow = y * fbW;
+        const sRow = ry * sw;
+        for (let w = w0; w <= wMax; w++) {
+          const shift = (w << 5) - ix; // sprite col at bit 0 of word w
+          let mw = 0;
+          if (shift >= 0) {
+            if (shift < 32) {
+              mw = (lo >>> shift) >>> 0;
+              if (shift > 0) mw = (mw | (hi << (32 - shift))) >>> 0;
+            } else if (shift < 64) {
+              mw = (hi >>> (shift - 32)) >>> 0;
             }
-            nw++;
-            diff ^= lsb;
+          } else {
+            const lshift = -shift; // 1..31 when ix >= 0 and w === w0
+            if (lshift < 32) {
+              mw = (lo << lshift) >>> 0;
+            }
           }
-          this._uncovered -= nw;
+          if (mw === 0) continue;
+          const cIdx = cRow + w;
+          const oldW = cov[cIdx];
+          let diff = mw & ~oldW;
+          if (diff !== 0) {
+            cov[cIdx] = (oldW | diff) >>> 0;
+            const dBase = dRow + (w << 5);
+            const sBase = sRow + shift;
+            const txBase = w << 2;
+            let nw = 0;
+            while (diff !== 0) {
+              const lsb = diff & -diff;
+              const b = 31 - Math.clz32(lsb);
+              dst[dBase + b] = sp[sBase + b];
+              const tx = txBase + (b >> 3);
+              if (--tile8Left[ty8Row + tx] === 0) {
+                const wordIdx = tx >> 5;
+                tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+                this._tileClearedVersion++;
+                if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+              }
+              nw++;
+              diff ^= lsb;
+            }
+            this._uncovered -= nw;
+          }
         }
       }
     }

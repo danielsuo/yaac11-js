@@ -33,6 +33,16 @@ import {
   unpackRockFrame,
   unpackRockSize,
 } from './rocks.js';
+import {
+  TEMPORAL_BUCKET_THRESHOLD,
+  buildCpuEpochState,
+  markEpochRockHot,
+  materializeAllEpochRocks,
+  materializeSingleEpochRock,
+  queryEpochAllHits,
+  queryEpochFirstHit,
+  stepSingleCpuRock,
+} from './spatial_ballistics.js';
 import { sanitizeConfig, sanitizeHighScores, sanitizeSaveData } from './storage.js';
 
 // Fast circle-circle overlap (seg2:3cf2): centers (x + w/2, y - h/2), dx^2 + dy^2 < (r1 + r2)^2.
@@ -280,7 +290,7 @@ export class YaacEngine {
     this.stars = [];
     this._rockPool = new RockPool();
     this._rockPool._onDead = () => { this._rocksHasDead = true; };
-    this._rocksFacade = createRockArrayFacade(this._rockPool);
+    this._rocksFacade = createRockArrayFacade(this._rockPool, () => this._materializeEpoch());
     this.aliens = [];
     this.bullets = [];
     this._stepMotionBound = (obj) => this._stepMotion(obj);
@@ -308,6 +318,7 @@ export class YaacEngine {
     this._activeCellMask = new Uint32Array(ROCK_GRID_ROWS);
     this._rockGridHasActiveMask = false;
     this._rockGridActiveMask = new Uint32Array(ROCK_GRID_ROWS);
+    this._epoch = null;
 
     this._initStars();
   }
@@ -318,6 +329,7 @@ export class YaacEngine {
 
   set rocks(list) {
     if (list === this._rocksFacade) return;
+    this._invalidateEpoch();
     const pool = this._rockPool;
     pool.clear();
     this._rockGridValid = false;
@@ -331,6 +343,7 @@ export class YaacEngine {
         pool.vx.set(src.vx.subarray(0, src.length));
         pool.vy.set(src.vy.subarray(0, src.length));
         pool.packed.set(src.packed.subarray(0, src.length));
+        pool.deadCount = src.deadCount;
         pool.hasDead = src.hasDead;
         pool.hasUnboundedMotion = src.hasUnboundedMotion;
         pool.maxSize = src.maxSize;
@@ -614,6 +627,8 @@ export class YaacEngine {
   }
 
   exportSaveData() {
+    this._materializeEpoch();
+    this._compactRocksIfNeeded(true);
     const turboRem =
       this.turboOn && this.turboEndTick > this.tick
         ? Math.min(DEFAULTS.turboDuration, this.turboEndTick - this.tick)
@@ -933,7 +948,51 @@ export class YaacEngine {
     return rank;
   }
 
+  _invalidateEpoch() {
+    if (this._epoch) {
+      this._epoch.active = false;
+      this._epoch.dt = 0;
+    }
+  }
+
+  _materializeEpoch() {
+    if (this._epoch && this._epoch.active) {
+      materializeAllEpochRocks(this._rockPool, this._epoch);
+    }
+  }
+
+  _initEpochIfEligible() {
+    const pool = this._rockPool;
+    if (
+      this._gpuEasyBridge?.isActive?.() ||
+      pool.length < TEMPORAL_BUCKET_THRESHOLD ||
+      pool.overflow !== null ||
+      pool.hasUnboundedMotion ||
+      pool.maxSize > 64
+    ) {
+      return false;
+    }
+    this._epoch = buildCpuEpochState(pool, this.fastRocks, this._epoch);
+    return true;
+  }
+
+  _compactRocksIfNeeded(force = false) {
+    const pool = this._rockPool;
+    if (!pool.hasDead && pool.deadCount === 0) return;
+    const deadThresh = pool.length >= 100000 ? (pool.length >>> 3) : Math.max(2048, pool.length >>> 4);
+    const willCompact =
+      force ||
+      pool.length < TEMPORAL_BUCKET_THRESHOLD ||
+      pool.deadCount >= pool.length ||
+      pool.deadCount >= deadThresh;
+    if (!willCompact) return;
+    this._materializeEpoch();
+    pool.compact();
+    this._rockGridValid = false;
+  }
+
   _clearEntities() {
+    this._invalidateEpoch();
     if (this._rockPool.capacity > 65536) {
       this._rockPool.shrinkTo(64);
       this._rockNext = new Int32Array(0);
@@ -1091,6 +1150,7 @@ export class YaacEngine {
     }
     this.setStatus(msg);
 
+    this._invalidateEpoch();
     this._rockPool.clear();
     this._rockGridValid = false;
     this._rocksHasDead = false;
@@ -1134,14 +1194,22 @@ export class YaacEngine {
     this._rockPool.add(size, x, y, vx, vy, frame, spin, false);
   }
 
-  // Create rock entity (seg2:280b..2960).
-  spawnRock(size, x, y, vx, vy) {
+  _spawnRockIdx(size, x, y, vx, vy) {
     const tier = ROCK_TIERS[size];
-    if (!tier) return null;
+    if (!tier) return -1;
     const frame = this.randInt(DIR_COUNT) + 1;
     const spin = this.randInt(2) === 0 ? 1 : -1;
     const idx = this._rockPool.add(size, x, y, vx, vy, frame, spin, false);
-    return this._rockPool.view(idx);
+    if (idx !== -1 && this._epoch && this._epoch.active) {
+      markEpochRockHot(this._epoch, idx, true);
+    }
+    return idx;
+  }
+
+  // Create rock entity (seg2:280b..2960).
+  spawnRock(size, x, y, vx, vy) {
+    const idx = this._spawnRockIdx(size, x, y, vx, vy);
+    return idx === -1 ? null : this._rockPool.view(idx);
   }
 
   // Exact YAAC asymmetric asteroid split (seg2:2514..280a):
@@ -1405,7 +1473,7 @@ export class YaacEngine {
     if (this._rocksHasDead) {
       this._rocksHasDead = false;
       this._rockGridValid = false;
-      this._rockPool.compact();
+      this._compactRocksIfNeeded(false);
     }
 
     // 2. Render frame in exact YAAC z-order (seg1:3ef0..3f84).
@@ -1437,7 +1505,8 @@ export class YaacEngine {
     }
 
     // 5. Wave cleared when all rocks AND all fireballs are gone and ship is intact (seg1:3e4d..3e84).
-    if (!this.shipDead && !this.gameOverPending && this._rockPool.length === 0 && !fireballsActive) {
+    if (!this.shipDead && !this.gameOverPending && this._rockPool.aliveCount === 0 && !fireballsActive) {
+      if (this._rockPool.length > 0) this._compactRocksIfNeeded(true);
       this.wave++;
       this.onSfx('endwave');
       this._setState(GameState.NEXT_WAVE);
@@ -1470,6 +1539,49 @@ export class YaacEngine {
     for (let gy = gy0; gy <= gy1; gy++) {
       mask[gy] = (mask[gy] | rowBits) >>> 0;
     }
+  }
+
+  _collectShipRockHitsWasm(pool, rockCount, sx, sy, sr, gx0, gx1, gy0, gy1, hits) {
+    const ws = pool._wasmScratch;
+    if (!ws || pool.overflow !== null || pool.maxSize > 64 || !pool._wasmInst?.exports.scanActiveRockGrid || !isWasmSimdEnabled()) {
+      return false;
+    }
+    const xArr = pool.x;
+    const yArr = pool.y;
+    const packed = pool.packed;
+    const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
+    ws.activeMask.fill(0);
+    let ayMask = 0;
+    for (let gy = gy0; gy <= gy1; gy++) {
+      ws.activeMask[gy] = rowBits;
+      ayMask |= 1 << (gy + 4);
+    }
+    const so = pool._wasmScratchOffsets;
+    const o = pool._wasmOffsets;
+    const pairs = ws.gridPairs;
+    const visMeta = ws.visMeta;
+    const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
+    let cursor = rockCount - 1;
+    let multiChunk = false;
+    while (cursor >= 0) {
+      const nHits = scanFn(
+        o.packed, o.x, o.y, cursor, rowBits >>> 0, ayMask >>> 0, so.activeMask, so.gridPairs, WASM_GRID_PAIR_CAP, so.visMeta
+      );
+      cursor = visMeta[0];
+      if (cursor >= 0) multiChunk = true;
+      for (let k = nHits - 1; k >= 0; k--) {
+        const j = pairs[k * 2];
+        if (packed[j] >= 0) {
+          const sz = unpackRockSize(packed[j]);
+          const dx = sx - (xArr[j] + sz * 0.5);
+          const dy = sy - (yArr[j] - sz * 0.5);
+          const r = sr + rockRadius(sz);
+          if (dx * dx + dy * dy < r * r) hits.push(j);
+        }
+      }
+    }
+    if (multiChunk && hits.length > 1) hits.sort((a, b) => a - b);
+    return true;
   }
 
   _buildRockGrid(count, useActiveMask = false) {
@@ -1622,14 +1734,17 @@ export class YaacEngine {
 
   _findFirstHitRockIdx(ent, useGrid, indexedCount) {
     const pool = this._rockPool;
+    const qx = ent.x + ent.width * 0.5;
+    const qy = ent.y - ent.height * 0.5;
+    const entR = ent.radius;
+    if (this._epoch && this._epoch.active) {
+      return queryEpochFirstHit(pool, this._epoch, this._epoch.dt, qx, qy, entR);
+    }
     const len = pool.length;
     const xArr = pool.x;
     const yArr = pool.y;
     const packed = pool.packed;
     const noOverflow = pool.overflow === null;
-    const qx = ent.x + ent.width * 0.5;
-    const qy = ent.y - ent.height * 0.5;
-    const entR = ent.radius;
 
     if (!useGrid) {
       for (let j = 0; j < len; j++) {
@@ -1707,13 +1822,45 @@ export class YaacEngine {
 
   _updateRocks() {
     const pool = this._rockPool;
-    const len = pool.length;
+    if (this._epoch && this._epoch.active) {
+      if (
+        this._gpuEasyBridge?.isActive?.() ||
+        pool.overflow !== null ||
+        pool.hasUnboundedMotion ||
+        pool.maxSize > 64 ||
+        pool.length < TEMPORAL_BUCKET_THRESHOLD ||
+        this._epoch.fastRocks !== Boolean(this.fastRocks) ||
+        this._epoch.dt >= this._epoch.horizon
+      ) {
+        this._materializeEpoch();
+      }
+    }
+    if ((!this._epoch || !this._epoch.active)) {
+      if (pool.deadCount > 0 && pool.deadCount >= (pool.length >>> 4)) {
+        pool.compact();
+        this._rockGridValid = false;
+      }
+      this._initEpochIfEligible();
+    }
+    if (this._epoch && this._epoch.active) {
+      this._epoch.dt++;
+      const hotList = this._epoch.hotList;
+      let anyDead = false;
+      for (let k = 0; k < hotList.length; k++) {
+        if (stepSingleCpuRock(pool, hotList[k])) anyDead = true;
+      }
+      this._rockGridValid = false;
+      if (anyDead) this._compactRocksIfNeeded(false);
+      return;
+    }
+
     const xArr = pool.x;
     const yArr = pool.y;
     const vxArr = pool.vx;
     const vyArr = pool.vy;
     const packed = pool.packed;
 
+    const len = pool.length;
     let anyDead = false;
     if (pool.overflow === null && !pool.hasUnboundedMotion) {
       if (len === 0) {
@@ -1800,7 +1947,7 @@ export class YaacEngine {
       }
     }
     this._rockGridValid = false;
-    if (anyDead) pool.compact();
+    if (anyDead) this._compactRocksIfNeeded(false);
   }
 
   _updateBullets(deferCompact = false) {
@@ -1809,7 +1956,7 @@ export class YaacEngine {
       if (!deferCompact && this._rocksHasDead) {
         this._rocksHasDead = false;
         this._rockGridValid = false;
-        this._rockPool.compact();
+        this._compactRocksIfNeeded(false);
       }
       return;
     }
@@ -1819,7 +1966,8 @@ export class YaacEngine {
     }
     const pool = this._rockPool;
     const initialRockCount = pool.length;
-    const useGrid = initialRockCount >= ROCK_GRID_THRESHOLD;
+    const epochActive = Boolean(this._epoch && this._epoch.active);
+    const useGrid = !epochActive && initialRockCount >= ROCK_GRID_THRESHOLD;
     if (useGrid) {
       if (pool.overflow === null && pool.maxSize <= 64) {
         this._activeCellMask.fill(0);
@@ -1858,6 +2006,7 @@ export class YaacEngine {
         // Player bullet vs rocks (seg3:176e..18ea).
         const rIdx = this._findFirstHitRockIdx(b, useGrid, initialRockCount);
         if (rIdx !== -1) {
+          if (epochActive) materializeSingleEpochRock(pool, this._epoch, rIdx, false);
           b.life = 0;
           const postVx = (pool.vx[rIdx] + b.vx) * 0.5;
           const postVy = (pool.vy[rIdx] + b.vy) * 0.5;
@@ -1884,6 +2033,7 @@ export class YaacEngine {
         // Enemy bullet / mine vs rocks: splits & explodes without score (seg3:1a1f..1e37).
         const rIdx = this._findFirstHitRockIdx(b, useGrid, initialRockCount);
         if (rIdx !== -1) {
+          if (epochActive) materializeSingleEpochRock(pool, this._epoch, rIdx, false);
           b.life = 0;
           this._destroyRock(pool.scratchView(rIdx), false, b);
           rocksKilled = true;
@@ -1912,7 +2062,7 @@ export class YaacEngine {
       } else {
         this._rocksHasDead = false;
         this._rockGridValid = false;
-        pool.compact();
+        this._compactRocksIfNeeded(false);
       }
     }
   }
@@ -2265,42 +2415,7 @@ export class YaacEngine {
             }
           }
           if (!allCovered) {
-            const ws = pool._wasmScratch;
-            if (ws && noOverflow && pool.maxSize <= 64 && pool._wasmInst?.exports.scanActiveRockGrid && isWasmSimdEnabled()) {
-              const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
-              ws.activeMask.fill(0);
-              let ayMask = 0;
-              for (let gy = gy0; gy <= gy1; gy++) {
-                ws.activeMask[gy] = rowBits;
-                ayMask |= 1 << (gy + 4);
-              }
-              const so = pool._wasmScratchOffsets;
-              const o = pool._wasmOffsets;
-              const pairs = ws.gridPairs;
-              const visMeta = ws.visMeta;
-              const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
-              let cursor = rockCount - 1;
-              let multiChunk = false;
-              while (cursor >= 0) {
-                const nHits = scanFn(
-                  o.packed, o.x, o.y, cursor, rowBits >>> 0, ayMask >>> 0, so.activeMask, so.gridPairs, WASM_GRID_PAIR_CAP, so.visMeta
-                );
-                cursor = visMeta[0];
-                if (cursor >= 0) multiChunk = true;
-                for (let k = nHits - 1; k >= 0; k--) {
-                  const j = pairs[k * 2];
-                  if (packed[j] >= 0) {
-                    const sz = unpackRockSize(packed[j]);
-                    const dx = sx - (xArr[j] + sz * 0.5);
-                    const dy = sy - (yArr[j] - sz * 0.5);
-                    const r = sr + rockRadius(sz);
-                    if (dx * dx + dy * dy < r * r) hits.push(j);
-                  }
-                }
-              }
-              if (multiChunk && hits.length > 1) hits.sort((a, b) => a - b);
-              directWasmShipHits = true;
-            }
+            directWasmShipHits = this._collectShipRockHitsWasm(pool, rockCount, sx, sy, sr, gx0, gx1, gy0, gy1, hits);
             if (!directWasmShipHits) {
               this._buildRockGrid(rockCount, false);
             }
@@ -2348,37 +2463,92 @@ export class YaacEngine {
           }
         }
       } else if (noOverflow && pool.maxSize <= 64) {
-        // Read-only X+Y AABB-prefiltered scan over SoA arrays when no bullets built the grid:
-        // avoids allocating or building _rockNext for idle frames while matching circlesOverlap identically.
-        const xLo = sx - sr - 61;
-        const xHi = sx + sr + 29;
-        const yLo = sy - sr - 17;
-        const yHi = sy + sr + 61;
-        for (let i = 0; i < rockCount; i++) {
-          const rx = xArr[i];
-          if (rx < xLo || rx > xHi) continue;
-          const ry = yArr[i];
-          if (ry < yLo || ry > yHi) continue;
-          const p = packed[i];
-          if (p < 0) continue;
-          const sz = unpackRockSize(p);
-          const dx = sx - (rx + sz * 0.5);
-          const dy = sy - (ry - sz * 0.5);
-          const r = sr + rockRadius(sz);
-          if (dx * dx + dy * dy >= r * r) continue;
-          if (shieldActive) {
-            s.vx = clampSpeed(s.vx + vxArr[i], MAX_SHIP_SPEED);
-            s.vy = clampSpeed(s.vy + vyArr[i], MAX_SHIP_SPEED);
-            if (this.repulsorShield) {
-              vxArr[i] = clampSpeed(vxArr[i] - s.vx, MAX_SHIELD_IMPULSE_VEL);
-              vyArr[i] = clampSpeed(vyArr[i] - s.vy, MAX_SHIELD_IMPULSE_VEL);
+        const margin = 28 + sr + 1;
+        const xMin = sx - margin;
+        const xMax = sx + margin;
+        const yMin = sy - margin;
+        const yMax = sy + margin;
+        const gx0 = xMin < 0 ? 0 : (xMin >= 512 ? 31 : ((xMin | 0) >> 4));
+        const gx1 = xMax < 0 ? 0 : (xMax >= 512 ? 31 : ((xMax | 0) >> 4));
+        const gy0 = yMin < 0 ? 0 : (yMin >= 416 ? 25 : ((yMin | 0) >> 4));
+        const gy1 = yMax < 0 ? 0 : (yMax >= 416 ? 25 : ((yMax | 0) >> 4));
+        const hits = this._shipRockHits;
+        hits.length = 0;
+        if (this._epoch && this._epoch.active) {
+          queryEpochAllHits(pool, this._epoch, this._epoch.dt, sx, sy, sr, hits);
+          for (let k = 0; k < hits.length; k++) {
+            const rIdx = hits[k];
+            if (packed[rIdx] < 0) continue;
+            if (shieldActive) {
+              materializeSingleEpochRock(pool, this._epoch, rIdx, !this.destructoShield);
+              s.vx = clampSpeed(s.vx + vxArr[rIdx], MAX_SHIP_SPEED);
+              s.vy = clampSpeed(s.vy + vyArr[rIdx], MAX_SHIP_SPEED);
+              if (this.repulsorShield) {
+                vxArr[rIdx] = clampSpeed(vxArr[rIdx] - s.vx, MAX_SHIELD_IMPULSE_VEL);
+                vyArr[rIdx] = clampSpeed(vyArr[rIdx] - s.vy, MAX_SHIELD_IMPULSE_VEL);
+              }
+              if (this.destructoShield) {
+                this._destroyRock(pool.scratchView(rIdx), true, null);
+                shipKilledRock = true;
+              }
+            } else {
+              s.hp = 0;
             }
-            if (this.destructoShield) {
-              this._destroyRock(pool.scratchView(i), true, null);
-              shipKilledRock = true;
+          }
+        } else if (
+          rockCount >= ROCK_GRID_THRESHOLD &&
+          this._collectShipRockHitsWasm(pool, rockCount, sx, sy, sr, gx0, gx1, gy0, gy1, hits)
+        ) {
+          for (let k = 0; k < hits.length; k++) {
+            const rIdx = hits[k];
+            if (packed[rIdx] < 0) continue;
+            if (shieldActive) {
+              s.vx = clampSpeed(s.vx + vxArr[rIdx], MAX_SHIP_SPEED);
+              s.vy = clampSpeed(s.vy + vyArr[rIdx], MAX_SHIP_SPEED);
+              if (this.repulsorShield) {
+                vxArr[rIdx] = clampSpeed(vxArr[rIdx] - s.vx, MAX_SHIELD_IMPULSE_VEL);
+                vyArr[rIdx] = clampSpeed(vyArr[rIdx] - s.vy, MAX_SHIELD_IMPULSE_VEL);
+              }
+              if (this.destructoShield) {
+                this._destroyRock(pool.scratchView(rIdx), true, null);
+                shipKilledRock = true;
+              }
+            } else {
+              s.hp = 0;
             }
-          } else {
-            s.hp = 0;
+          }
+        } else {
+          // Read-only X+Y AABB-prefiltered scan over SoA arrays when WASM is unavailable or count is small.
+          const xLo = sx - sr - 61;
+          const xHi = sx + sr + 29;
+          const yLo = sy - sr - 17;
+          const yHi = sy + sr + 61;
+          for (let i = 0; i < rockCount; i++) {
+            const rx = xArr[i];
+            if (rx < xLo || rx > xHi) continue;
+            const ry = yArr[i];
+            if (ry < yLo || ry > yHi) continue;
+            const p = packed[i];
+            if (p < 0) continue;
+            const sz = unpackRockSize(p);
+            const dx = sx - (rx + sz * 0.5);
+            const dy = sy - (ry - sz * 0.5);
+            const r = sr + rockRadius(sz);
+            if (dx * dx + dy * dy >= r * r) continue;
+            if (shieldActive) {
+              s.vx = clampSpeed(s.vx + vxArr[i], MAX_SHIP_SPEED);
+              s.vy = clampSpeed(s.vy + vyArr[i], MAX_SHIP_SPEED);
+              if (this.repulsorShield) {
+                vxArr[i] = clampSpeed(vxArr[i] - s.vx, MAX_SHIELD_IMPULSE_VEL);
+                vyArr[i] = clampSpeed(vyArr[i] - s.vy, MAX_SHIELD_IMPULSE_VEL);
+              }
+              if (this.destructoShield) {
+                this._destroyRock(pool.scratchView(i), true, null);
+                shipKilledRock = true;
+              }
+            } else {
+              s.hp = 0;
+            }
           }
         }
       } else {
@@ -2408,7 +2578,7 @@ export class YaacEngine {
       if (shipKilledRock || this._rocksHasDead) {
         this._rocksHasDead = false;
         this._rockGridValid = false;
-        pool.compact();
+        this._compactRocksIfNeeded(false);
       }
 
       for (let i = 0; i < this.bonuses.length; i++) {
@@ -2634,7 +2804,7 @@ export class YaacEngine {
     if (pool.length > OCCLUDED_ROCK_THRESHOLD) {
       fb.beginOccludedBatch();
       seenCleared = true;
-      fb.drawRocksSoAFrontToBack(pool, rockSet);
+      fb.drawRocksSoAFrontToBack(pool, rockSet, this._epoch);
       if (this.config.drawStarfield) {
         for (let i = 0; i < this.stars.length; i++) {
           const st = this.stars[i];

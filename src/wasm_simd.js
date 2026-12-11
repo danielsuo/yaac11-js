@@ -45,6 +45,12 @@ function asciiStr(s) {
   return [...lebU32(bytes.length), ...bytes];
 }
 
+function f32Bytes(val) {
+  const buf = new ArrayBuffer(4);
+  new DataView(buf).setFloat32(0, val, true);
+  return [...new Uint8Array(buf)];
+}
+
 function f64Bytes(val) {
   const buf = new ArrayBuffer(8);
   new DataView(buf).setFloat64(0, val, true);
@@ -65,6 +71,7 @@ const lg = (idx) => [0x20, ...lebU32(idx)];
 const ls = (idx) => [0x21, ...lebU32(idx)];
 const lt = (idx) => [0x22, ...lebU32(idx)];
 const ic = (val) => [0x41, ...slebI32(val)];
+const fc32 = (val) => [0x43, ...f32Bytes(val)];
 const fc = (val) => [0x44, ...f64Bytes(val)];
 const vc64 = (a, b) => [0xfd, 0x0c, ...f64Bytes(a), ...f64Bytes(b)];
 const vc32 = (a, b, c, d) => [0xfd, 0x0c, ...i32x4Bytes(a, b, c, d)];
@@ -93,10 +100,14 @@ function buildRockSimdWasmBytes() {
   // Type 0: (xPtr, yPtr, vxPtr, vyPtr, pPtr, len) -> i32
   // Type 1: (xPtr, yPtr, vxPtr, vyPtr, pPtr, idx) -> i32 (1 if dead, 0 if alive)
   // Type 2: 10 x i32 -> i32 (used by scanActiveRockGrid & scanVisibleRocks)
+  // Type 3: 7 x i32 -> i32 (used by stepOneEpochScalar & scanVisibleRocksEpoch)
+  // Type 4: 8 x i32 -> i32 (used by stepRocksEpochSimd & buildEpochBucketsWasm)
   const types = [
     [0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
     [0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
     [0x60, 10, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
+    [0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
+    [0x60, 8, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
   ];
 
   // Function 1 (internal helper): stepOneScalar(xPtr, yPtr, vxPtr, vyPtr, pPtr, idx) -> isDead
@@ -474,23 +485,639 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
+  // Function 4 (internal helper): stepOneEpochScalar(xPtr, yPtr, vxPtr, vyPtr, pPtr, idx, dt) -> isDead
+  // Locals: 7=off4, 8=off8, 9=p, 10=ixB, 11=iyB, 12=h, 13=f (i32); 14=x, 15=y, 16=fdt (f64)
+  const stepOneEpochScalarBody = [
+    2,
+    7, 0x7f,
+    3, 0x7c,
+    ...lg(5), ...ic(2), 0x74, ...lt(7),
+    ...lg(4), 0x6a, 0x28, 0x02, 0x00, ...lt(9),
+    ...ic(0), 0x48,
+    0x04, 0x40,
+      ...ic(1), 0x0f,
+    0x0b,
+    ...lg(5), ...ic(3), 0x74, ...ls(8),
+    ...lg(6), 0xb7, ...ls(16),
+    // x = x + vx*dt; x = x - floor((x + 0.5) / 500) * 500
+    ...lg(0), ...lg(8), 0x6a, 0x2b, 0x03, 0x00,
+    ...lg(2), ...lg(8), 0x6a, 0x2b, 0x03, 0x00,
+    ...lg(16), 0xa2, 0xa0, ...ls(14),
+    ...lg(14),
+    ...lg(14), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9c, ...fc(500.0), 0xa2,
+    0xa1, ...ls(14),
+    ...lg(0), ...lg(8), 0x6a, ...lg(14), 0x39, 0x03, 0x00,
+    ...lg(14), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ls(10),
+
+    // h = (0x40302018 >>> (((p >>> 20) & 3) << 3)) & 255
+    ...ic(0x40302018),
+    ...lg(9), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74,
+    0x76, ...ic(255), 0x71, ...ls(12),
+
+    // y = y - vy*dt; y = y - floor((y - h + 0.5) / 400) * 400
+    ...lg(1), ...lg(8), 0x6a, 0x2b, 0x03, 0x00,
+    ...lg(3), ...lg(8), 0x6a, 0x2b, 0x03, 0x00,
+    ...lg(16), 0xa2, 0xa1, ...ls(15),
+    ...lg(15),
+    ...lg(15), ...lg(12), 0xb7, 0xa1, ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9c, ...fc(400.0), 0xa2,
+    0xa1, ...ls(15),
+    ...lg(1), ...lg(8), 0x6a, ...lg(15), 0x39, 0x03, 0x00,
+    ...lg(15), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ls(11),
+
+    // f = (((p >>> 22) & 31) + (((p >>> 27) & 3) - 1) * dt) & 31
+    ...lg(9), ...ic(22), 0x76, ...ic(31), 0x71,
+    ...lg(9), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(6), 0x6c,
+    0x6a, ...ic(31), 0x71, ...ic(22), 0x74, ...ls(13),
+
+    ...lg(4), ...lg(7), 0x6a,
+    ...lg(9), ...ic(-131072000), 0x71,
+    ...lg(13), 0x72,
+    ...lg(10), ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+    ...lg(11), ...ic(1023), 0x71, 0x72,
+    0x36, 0x02, 0x00,
+    ...ic(0),
+    0x0b,
+  ];
+
+  // Function 5 (exported): stepRocksEpochSimd(xPtr, yPtr, vxPtr, vyPtr, pPtr, epCount, hotBitsPtr, dt) -> 0
+  // Locals:
+  //   i32 (11): 8=i, 9=limit2, 10=off8, 11=off4, 12=p0, 13=p1, 14=pairHot, 15=ix0, 16=ix1, 17=iy0, 18=iy1
+  //   v128 (10): 19=vx, 20=vy, 21=vh, 22=vdt, 23=vix, 24=viy, 25=c05, 26=c500, 27=c400, 28=c1285
+  const stepRocksEpochSimdBody = [
+    2,
+    11, 0x7f,
+    10, 0x7b,
+    // if (dt <= 0) return 0
+    ...lg(7), ...ic(0), 0x4c,
+    0x04, 0x40,
+      ...ic(0), 0x0f,
+    0x0b,
+    ...lg(5), ...ic(-2), 0x71, ...ls(9),
+    ...lg(7), 0xb7, 0xfd, 0x14, ...ls(22),
+    ...vc64(0.5, 0.5), ...ls(25),
+    ...vc64(500.0, 500.0), ...ls(26),
+    ...vc64(400.0, 400.0), ...ls(27),
+    ...vc64(128.5, 128.5), ...ls(28),
+
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...lg(9), 0x48, 0x45, 0x0d, 1,
+
+    ...lg(8), ...ic(2), 0x74, ...lt(11),
+    ...lg(4), 0x6a, 0x28, 0x02, 0x00, ...ls(12),
+    ...lg(4), ...lg(11), 0x6a, 0x28, 0x02, 0x04, ...ls(13),
+    ...lg(6), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+    ...lg(8), ...ic(31), 0x71, 0x76, ...ic(3), 0x71, ...lt(14),
+
+    // if (pairHot == 0 && (p0 | p1) >= 0) -> SIMD
+    0x45,
+    ...lg(12), ...lg(13), 0x72, ...ic(0), 0x4e,
+    0x71,
+    0x04, 0x40,
+      ...lg(8), ...ic(3), 0x74, ...ls(10),
+      // vx = x + vx*vdt; vx = vx - floor((vx + 0.5) / 500) * 500
+      ...lg(0), ...lg(10), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+      ...lg(2), ...lg(10), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+      ...lg(22), 0xfd, 0xf2, 0x01, 0xfd, 0xf0, 0x01, ...ls(19),
+      ...lg(19),
+      ...lg(19), ...lg(25), 0xfd, 0xf0, 0x01, ...lg(26), 0xfd, 0xf3, 0x01, 0xfd, 0x75, ...lg(26), 0xfd, 0xf2, 0x01,
+      0xfd, 0xf1, 0x01, ...ls(19),
+      // store x[off8]; vix = trunc_sat(vx + 128.5)
+      ...lg(0), ...lg(10), 0x6a, ...lg(19), 0xfd, 0x0b, 0x03, 0x00,
+      ...lg(19), ...lg(28), 0xfd, 0xf0, 0x01, 0xfd, 0xfc, 0x01, ...ls(23),
+
+      // vh = f64x2(h0, h1)
+      ...vc64(0.0, 0.0),
+      ...ic(0x40302018), ...lg(12), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+      0xfd, 0x22, 0x00,
+      ...ic(0x40302018), ...lg(13), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+      0xfd, 0x22, 0x01, ...ls(21),
+
+      // vy = y - vy*vdt; vy = vy - floor((vy - vh + 0.5) / 400) * 400
+      ...lg(1), ...lg(10), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+      ...lg(3), ...lg(10), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+      ...lg(22), 0xfd, 0xf2, 0x01, 0xfd, 0xf1, 0x01, ...ls(20),
+      ...lg(20),
+      ...lg(20), ...lg(21), 0xfd, 0xf1, 0x01, ...lg(25), 0xfd, 0xf0, 0x01, ...lg(27), 0xfd, 0xf3, 0x01, 0xfd, 0x75, ...lg(27), 0xfd, 0xf2, 0x01,
+      0xfd, 0xf1, 0x01, ...ls(20),
+      // store y[off8]; viy = trunc_sat(vy + 128.5)
+      ...lg(1), ...lg(10), 0x6a, ...lg(20), 0xfd, 0x0b, 0x03, 0x00,
+      ...lg(20), ...lg(28), 0xfd, 0xf0, 0x01, 0xfd, 0xfc, 0x01, ...ls(24),
+
+      ...lg(23), 0xfd, 0x1b, 0, ...ls(15),
+      ...lg(23), 0xfd, 0x1b, 1, ...ls(16),
+      ...lg(24), 0xfd, 0x1b, 0, ...ls(17),
+      ...lg(24), 0xfd, 0x1b, 1, ...ls(18),
+
+      // packed[i]
+      ...lg(4), ...lg(11), 0x6a,
+      ...lg(12), ...ic(-131072000), 0x71,
+      ...lg(12), ...ic(22), 0x76, ...ic(31), 0x71,
+      ...lg(12), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(7), 0x6c,
+      0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+      ...lg(15), ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+      ...lg(17), ...ic(1023), 0x71, 0x72,
+      0x36, 0x02, 0x00,
+
+      // packed[i + 1]
+      ...lg(4), ...lg(11), 0x6a,
+      ...lg(13), ...ic(-131072000), 0x71,
+      ...lg(13), ...ic(22), 0x76, ...ic(31), 0x71,
+      ...lg(13), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(7), 0x6c,
+      0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+      ...lg(16), ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+      ...lg(18), ...ic(1023), 0x71, 0x72,
+      0x36, 0x02, 0x04,
+    0x05,
+      // Scalar fallback when either rock in pair is hot or dead
+      ...lg(14), ...ic(1), 0x71, 0x45,
+      ...lg(12), ...ic(0), 0x4e,
+      0x71,
+      0x04, 0x40,
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...lg(7), 0x10, 4, 0x1a,
+      0x0b,
+      ...lg(14), ...ic(2), 0x71, 0x45,
+      ...lg(13), ...ic(0), 0x4e,
+      0x71,
+      0x04, 0x40,
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...ic(1), 0x6a, ...lg(7), 0x10, 4, 0x1a,
+      0x0b,
+    0x0b,
+
+    ...lg(8), ...ic(2), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    // Tail rock
+    ...lg(8), ...lg(5), 0x48,
+    0x04, 0x40,
+      ...lg(6), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+      ...lg(8), ...ic(31), 0x71, 0x76, ...ic(1), 0x71, 0x45,
+      0x04, 0x40,
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...lg(7), 0x10, 4, 0x1a,
+      0x0b,
+    0x0b,
+
+    ...ic(0),
+    0x0b,
+  ];
+
+  // Function 6 (exported): scanVisibleRocksEpoch(pPtr, xPtr, yPtr, vxPtr, vyPtr, hotBitsPtr, metaPtr) -> visCount
+  // metaPtr[0..11]: startIdx, epCount, dt, outCap, hasHot, m8LoPtr, m8HiPtr, t8or0Ptr, t8or1Ptr,
+  //                 seenPtr, visOutPtr, visPackedOutPtr
+  // Locals:
+  //   i32 (23): 7=i, 8=visCount, 9=p1, 10=epCount, 11=dt, 12=outCap, 13=hasHot,
+  //             14=m8LoPtr, 15=m8HiPtr, 16=t8or0Ptr, 17=t8or1Ptr, 18=seenPtr, 19=visOutPtr,
+  //             20=visPackedOutPtr, 21=pVis1, 22=xKey, 23=ty4, 24=key, 25=slotPtr, 26=off8, 27=h,
+  //             28=p0, 29=pVis0
+  //   f64 (3):  30=fdt, 31=x, 32=y
+  //   v128 (10): 33=vdt, 34=c05, 35=c500, 36=c400, 37=c1285, 38=vx, 39=vy, 40=vh, 41=vix, 42=viy
+  const emitVisCheck = (pVisLocal, idxBytes, checkCapAfter) => [
+    // xKey = ((pVis >>> 10) & 4095) << 2
+    ...lg(pVisLocal), ...ic(10), 0x76, ...ic(4095), 0x71, ...ic(2), 0x74, ...ls(22),
+    // ty4 = (((pVis & 1023) >> 3) | ((pVis >>> 13) & 0x180)) << 2
+    ...lg(pVisLocal), ...ic(1023), 0x71, ...ic(3), 0x75,
+    ...lg(pVisLocal), ...ic(13), 0x76, ...ic(0x180), 0x71,
+    0x72, ...ic(2), 0x74, ...ls(23),
+    ...lg(16), ...lg(23), 0x6a, 0x28, 0x02, 0x00,
+    ...lg(14), ...lg(22), 0x6a, 0x28, 0x02, 0x00, 0x71,
+    ...lg(17), ...lg(23), 0x6a, 0x28, 0x02, 0x00,
+    ...lg(15), ...lg(22), 0x6a, 0x28, 0x02, 0x00, 0x71,
+    0x72,
+    0x04, 0x40,
+      ...lg(pVisLocal), ...ic(0x07ffffff), 0x71, ...ic(0x08000000), 0x72, ...ls(24),
+      ...lg(18),
+      ...lg(24), ...ic(-1640531535), 0x6c, ...ic(15), 0x76, ...ic(2), 0x74,
+      0x6a, ...lt(25),
+      0x28, 0x02, 0x00, ...lg(24), 0x47,
+      0x04, 0x40,
+        ...lg(25), ...lg(24), 0x36, 0x02, 0x00,
+        ...lg(19), ...lg(8), ...ic(2), 0x74, 0x6a, ...idxBytes, 0x36, 0x02, 0x00,
+        ...lg(20), ...lg(8), ...ic(2), 0x74, 0x6a, ...lg(pVisLocal), 0x36, 0x02, 0x00,
+        ...lg(8), ...ic(1), 0x6a, ...lt(8),
+        ...(checkCapAfter ? [
+          ...lg(12), 0x4e,
+          0x04, 0x40,
+            ...lg(6), ...idxBytes, ...ic(1), 0x6b, 0x36, 0x02, 0x00,
+            ...lg(8), 0x0f,
+          0x0b,
+        ] : [0x1a]),
+      0x0b,
+    0x0b,
+  ];
+
+  const scanVisibleRocksEpochBody = [
+    3,
+    23, 0x7f,
+    3, 0x7c,
+    14, 0x7b,
+    ...lg(6), 0x28, 0x02, 0x00, ...ls(7),
+    ...lg(6), 0x28, 0x02, 0x04, ...ls(10),
+    ...lg(6), 0x28, 0x02, 0x08, ...lt(11),
+    0xb7, ...lt(30), 0xfd, 0x14, ...ls(33),
+    ...lg(6), 0x28, 0x02, 0x0c, ...ls(12),
+    ...lg(6), 0x28, 0x02, 0x10, ...ic(1), 0x71, ...ls(13),
+    ...lg(6), 0x28, 0x02, 0x14, ...ls(14),
+    ...lg(6), 0x28, 0x02, 0x18, ...ls(15),
+    ...lg(6), 0x28, 0x02, 0x1c, ...ls(16),
+    ...lg(6), 0x28, 0x02, 0x20, ...ls(17),
+    ...lg(6), 0x28, 0x02, 0x24, ...ls(18),
+    ...lg(6), 0x28, 0x02, 0x28, ...ls(19),
+    ...lg(6), 0x28, 0x02, 0x2c, ...ls(20),
+    ...vc64(-0.5, -0.5), ...ls(34),
+    ...vc64(500.0, 500.0), ...ls(35),
+    ...vc64(400.0, 400.0), ...ls(36),
+    ...vc64(128.5, 128.5), ...ls(37),
+    ...vc64(499.5, 499.5), ...ls(43),
+    ...vc64(-500.0, -500.0), ...ls(44),
+    ...vc64(-400.0, -400.0), ...ls(45),
+    ...vc64(0.0, 0.0), ...ls(46),
+
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(7), ...ic(0), 0x48, 0x0d, 1,
+
+    // 4-rock dead skip when i >= 3
+    ...lg(7), ...ic(3), 0x4e,
+    0x04, 0x40,
+      ...lg(0), ...lg(7), ...ic(3), 0x6b, ...ic(2), 0x74, 0x6a,
+      0xfd, 0x00, 0x02, 0x00,
+      0xfd, 0xa4, 0x01,
+      ...ic(15), 0x46,
+      0x04, 0x40,
+        ...lg(7), ...ic(4), 0x6b, ...ls(7),
+        0x0c, 2,
+      0x0b,
+    0x0b,
+
+    // SIMD pair fast path when (i & 1) == 1 && dt > 0 && i < epCount && visCount + 2 <= outCap
+    ...lg(7), ...ic(1), 0x71,
+    ...lg(11), ...ic(0), 0x4a, 0x71,
+    ...lg(7), ...lg(10), 0x48, 0x71,
+    ...lg(8), ...ic(2), 0x6a, ...lg(12), 0x4c, 0x71,
+    0x04, 0x40,
+      // off4Prev = (i - 1) << 2; p0 = packed[i - 1]; p1 = packed[i]
+      ...lg(7), ...ic(1), 0x6b, ...ic(2), 0x74, ...ls(26),
+      ...lg(0), ...lg(26), 0x6a, 0x28, 0x02, 0x00, ...ls(28),
+      ...lg(0), ...lg(26), 0x6a, 0x28, 0x02, 0x04, ...ls(9),
+      // Check both alive ((p0 | p1) >= 0) and neither hot
+      ...lg(28), ...lg(9), 0x72, ...ic(0), 0x4e,
+      ...lg(13), 0x45,
+      0x04, 0x7f,
+        ...ic(1),
+      0x05,
+        ...lg(5), ...lg(7), ...ic(1), 0x6b, ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+        ...lg(7), ...ic(1), 0x6b, ...ic(31), 0x71, 0x76, ...ic(3), 0x71, 0x45,
+      0x0b,
+      0x71,
+      0x04, 0x40,
+        // off8 = (i - 1) << 3 (16-byte aligned because i - 1 is even)
+        ...lg(7), ...ic(1), 0x6b, ...ic(3), 0x74, ...ls(26),
+        // vx = x + vx * vdt; wx = bitselect(500, bitselect(-500, 0, vx >= 499.5), vx < -0.5); vix = trunc_sat(vx + wx + 128.5)
+        ...lg(1), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...lg(3), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...lg(33), 0xfd, 0xf2, 0x01, 0xfd, 0xf0, 0x01, ...lt(38),
+        ...lg(35),
+        ...lg(44), ...lg(46), ...lg(38), ...lg(43), 0xfd, 0x4c, 0xfd, 0x52,
+        ...lg(38), ...lg(34), 0xfd, 0x49,
+        0xfd, 0x52,
+        ...lg(38), 0xfd, 0xf0, 0x01, ...lg(37), 0xfd, 0xf0, 0x01, 0xfd, 0xfc, 0x01, ...ls(41),
+
+        // vh = f64x2(h0 - 0.5, h1 - 0.5)
+        ...lg(46),
+        ...ic(0x40302018), ...lg(28), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+        0xfd, 0x22, 0x00,
+        ...ic(0x40302018), ...lg(9), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+        0xfd, 0x22, 0x01, ...lg(34), 0xfd, 0xf0, 0x01, ...ls(40),
+
+        // vy = y - vy * vdt; wy = bitselect(400, bitselect(-400, 0, vy >= vh + 400), vy < vh); viy = trunc_sat(vy + wy + 128.5)
+        ...lg(2), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...lg(4), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...lg(33), 0xfd, 0xf2, 0x01, 0xfd, 0xf1, 0x01, ...lt(39),
+        ...lg(36),
+        ...lg(45), ...lg(46), ...lg(39), ...lg(40), ...lg(36), 0xfd, 0xf0, 0x01, 0xfd, 0x4c, 0xfd, 0x52,
+        ...lg(39), ...lg(40), 0xfd, 0x49,
+        0xfd, 0x52,
+        ...lg(39), 0xfd, 0xf0, 0x01, ...lg(37), 0xfd, 0xf0, 0x01, 0xfd, 0xfc, 0x01, ...ls(42),
+
+        // pVis1 (rock i, lane 1)
+        ...lg(9), ...ic(-131072000), 0x71,
+        ...lg(9), ...ic(22), 0x76, ...ic(31), 0x71,
+        ...lg(9), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(11), 0x6c,
+        0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+        ...lg(41), 0xfd, 0x1b, 1, ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+        ...lg(42), 0xfd, 0x1b, 1, ...ic(1023), 0x71, 0x72,
+        ...ls(21),
+
+        // pVis0 (rock i - 1, lane 0)
+        ...lg(28), ...ic(-131072000), 0x71,
+        ...lg(28), ...ic(22), 0x76, ...ic(31), 0x71,
+        ...lg(28), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(11), 0x6c,
+        0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+        ...lg(41), 0xfd, 0x1b, 0, ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+        ...lg(42), 0xfd, 0x1b, 0, ...ic(1023), 0x71, 0x72,
+        ...ls(29),
+
+        // Emit rock i first (front-to-back), then rock i - 1 (cap already guaranteed: visCount + 2 <= outCap)
+        ...emitVisCheck(21, lg(7), false),
+        ...emitVisCheck(29, [...lg(7), ...ic(1), 0x6b], false),
+        ...lg(8), ...lg(12), 0x4e,
+        0x04, 0x40,
+          ...lg(6), ...lg(7), ...ic(2), 0x6b, 0x36, 0x02, 0x00,
+          ...lg(8), 0x0f,
+        0x0b,
+        ...lg(7), ...ic(2), 0x6b, ...ls(7),
+        0x0c, 2,
+      0x0b,
+    0x0b,
+
+    // Scalar single-rock path (tail, odd alignment, hot/dead pair, dt == 0, or near outCap)
+    ...lg(0), ...lg(7), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(9),
+    ...ic(0), 0x4e,
+    0x04, 0x40,
+      ...lg(7), ...lg(10), 0x48,
+      ...lg(11), ...ic(0), 0x4a, 0x71,
+      0x04, 0x7f,
+        ...lg(13), 0x45,
+        0x04, 0x7f,
+          ...ic(1),
+        0x05,
+          ...lg(5), ...lg(7), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+          ...lg(7), ...ic(31), 0x71, 0x76, ...ic(1), 0x71, 0x45,
+        0x0b,
+      0x05,
+        ...ic(0),
+      0x0b,
+      0x04, 0x40,
+        ...lg(7), ...ic(3), 0x74, ...ls(26),
+        ...ic(0x40302018), ...lg(9), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(27),
+        ...lg(1), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...lg(3), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...lg(30), 0xa2, 0xa0, ...lt(31),
+        ...lg(31), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9c, ...fc(500.0), 0xa2, 0xa1, ...ls(31),
+        ...lg(2), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...lg(4), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...lg(30), 0xa2, 0xa1, ...lt(32),
+        ...lg(32), ...lg(27), 0xb7, 0xa1, ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9c, ...fc(400.0), 0xa2, 0xa1, ...ls(32),
+        ...lg(9), ...ic(-131072000), 0x71,
+        ...lg(9), ...ic(22), 0x76, ...ic(31), 0x71,
+        ...lg(9), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(11), 0x6c,
+        0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+        ...lg(31), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+        ...lg(32), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(1023), 0x71, 0x72,
+        ...ls(21),
+      0x05,
+        ...lg(9), ...ls(21),
+      0x0b,
+      ...emitVisCheck(21, lg(7), true),
+    0x0b,
+
+    ...lg(7), ...ic(1), 0x6b, ...ls(7),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    ...lg(6), ...ic(-1), 0x36, 0x02, 0x00,
+    ...lg(8),
+    0x0b,
+  ];
+
+  // Function 7 (exported): buildEpochBucketsWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, n, hotListCap, metaPtr) -> hotCount
+  // metaPtr layout:
+  //   0..36 (i32[0..9]): cellOfPtr, subCellOfPtr, bucketPtr, hotBitsPtr, subCountPtr, subStartPtr, subWritePtr, subBoundsPtr, hotOutPtr, overflowFlag
+  //   40 (f64): maxSpeed (in), 48 (f64): obsMaxVx (out), 56 (f64): obsMaxVy (out)
+  // Locals:
+  //   i32 (22): 8=i, 9=p, 10=hotCount, 11=cellOfPtr, 12=subCellOfPtr, 13=bucketPtr, 14=hotBitsPtr,
+  //             15=subCountPtr, 16=subStartPtr, 17=subWritePtr, 18=subBoundsPtr, 19=hotOutPtr, 20=bitWords,
+  //             21=sc, 22=sx, 23=sy, 24=cell, 25=sub, 26=off8, 27=subOff4, 28=offset, 29=pos
+  //   f64 (7): 30=maxSpeed, 31=obsMaxVx, 32=obsMaxVy, 33=vx, 34=vy, 35=cx0, 36=cy0
+  //   f32 (4): 37=fcx0, 38=fcy0, 39=fvx, 40=fvy
+  const sbStride = 3328 * 4; // 13312
+  const buildEpochBucketsWasmBody = [
+    3,
+    22, 0x7f,
+    7, 0x7c,
+    4, 0x7d,
+    ...lg(7), 0x28, 0x02, 0x00, ...ls(11),
+    ...lg(7), 0x28, 0x02, 0x04, ...ls(12),
+    ...lg(7), 0x28, 0x02, 0x08, ...ls(13),
+    ...lg(7), 0x28, 0x02, 0x0c, ...ls(14),
+    ...lg(7), 0x28, 0x02, 0x10, ...ls(15),
+    ...lg(7), 0x28, 0x02, 0x14, ...ls(16),
+    ...lg(7), 0x28, 0x02, 0x18, ...ls(17),
+    ...lg(7), 0x28, 0x02, 0x1c, ...ls(18),
+    ...lg(7), 0x28, 0x02, 0x20, ...ls(19),
+    ...lg(7), ...ic(0), 0x36, 0x02, 0x24, // overflowFlag = 0
+    ...lg(7), 0x2b, 0x03, 0x28, ...ls(30), // maxSpeed
+
+    // Clear hotBits[0..bitWords-1]
+    ...lg(5), ...ic(31), 0x6a, ...ic(5), 0x76, ...ls(20),
+    ...ic(0), ...ls(8),
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...lg(20), 0x48, 0x45, 0x0d, 1,
+    ...lg(14), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+    ...lg(8), ...ic(1), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    // Clear subCount[0..3327] & init subBounds
+    ...ic(0), ...ls(8),
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...ic(3328), 0x48, 0x45, 0x0d, 1,
+    ...lg(8), ...ic(2), 0x74, ...ls(27),
+    ...lg(15), ...lg(27), 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+    ...lg(18), ...lg(27), 0x6a, ...lt(29), ...fc32(1e9), 0x38, 0x02, 0x00,
+    ...lg(29), ...fc32(-1e9), 0x38, 0x02, ...lebU32(sbStride),
+    ...lg(29), ...fc32(1e9), 0x38, 0x02, ...lebU32(sbStride * 2),
+    ...lg(29), ...fc32(-1e9), 0x38, 0x02, ...lebU32(sbStride * 3),
+    ...lg(29), ...fc32(1e9), 0x38, 0x02, ...lebU32(sbStride * 4),
+    ...lg(29), ...fc32(-1e9), 0x38, 0x02, ...lebU32(sbStride * 5),
+    ...lg(29), ...fc32(1e9), 0x38, 0x02, ...lebU32(sbStride * 6),
+    ...lg(29), ...fc32(-1e9), 0x38, 0x02, ...lebU32(sbStride * 7),
+    ...lg(29), ...fc32(0.0), 0x38, 0x02, ...lebU32(sbStride * 8),
+    ...lg(29), ...fc32(0.0), 0x38, 0x02, ...lebU32(sbStride * 9),
+    ...lg(8), ...ic(1), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    // Pass 1: classify rocks + update subCounts + subBounds
+    ...ic(0), ...ls(8),
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...lg(5), 0x48, 0x45, 0x0d, 1,
+    0x02, 0x40, // continue target
+      ...lg(0), ...lg(8), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(9),
+      ...ic(0), 0x48,
+      0x04, 0x40,
+        // hotBits[i>>>5] |= 1<<(i&31)
+        ...lg(14), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(29), ...lg(29),
+        0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
+        0x36, 0x02, 0x00,
+        0x0c, 1,
+      0x0b,
+
+      ...lg(8), ...ic(3), 0x74, ...ls(26),
+      ...lg(3), ...lg(26), 0x6a, 0x2b, 0x03, 0x00, ...ls(33),
+      ...lg(4), ...lg(26), 0x6a, 0x2b, 0x03, 0x00, ...ls(34),
+
+      // !((vx >= -maxSpeed) & (vx <= maxSpeed) & (vy >= -maxSpeed) & (vy <= maxSpeed))
+      ...lg(33), ...lg(30), 0x9a, 0x66,
+      ...lg(33), ...lg(30), 0x65, 0x71,
+      ...lg(34), ...lg(30), 0x9a, 0x66, 0x71,
+      ...lg(34), ...lg(30), 0x65, 0x71,
+      0x45,
+      0x04, 0x40,
+        ...lg(14), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(29), ...lg(29),
+        0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
+        0x36, 0x02, 0x00,
+        ...lg(10), ...lg(6), 0x48,
+        0x04, 0x40,
+          ...lg(19), ...lg(10), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+        0x05,
+          ...lg(7), ...ic(1), 0x36, 0x02, 0x24,
+        0x0b,
+        ...lg(10), ...ic(1), 0x6a, ...ls(10),
+        0x0c, 1,
+      0x0b,
+
+      ...lg(31), ...lg(33), 0x99, 0xa5, ...ls(31),
+      ...lg(32), ...lg(34), 0x99, 0xa5, ...ls(32),
+
+      ...lg(9), ...ic(20), 0x76, ...ic(3), 0x71, ...ls(21),
+      // cx0 = x[i] + half; cy0 = y[i] - half
+      ...lg(1), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+      ...ic(0x2018100c), ...lg(21), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+      0xa0, ...ls(35),
+      ...lg(2), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+      ...ic(0x2018100c), ...lg(21), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7,
+      0xa1, ...ls(36),
+
+      // sx = cx0 < 0 ? 0 : (cx0 >= 512 ? 63 : (i32.trunc_sat_f64_s(cx0) >> 3))
+      ...lg(35), ...fc(0.0), 0x63,
+      0x04, 0x7f, ...ic(0),
+      0x05,
+        ...lg(35), ...fc(512.0), 0x66,
+        0x04, 0x7f, ...ic(63),
+        0x05, ...lg(35), 0xfc, 0x02, ...ic(3), 0x75, 0x0b,
+      0x0b, ...ls(22),
+
+      // sy = cy0 < 0 ? 0 : (cy0 >= 416 ? 51 : (i32.trunc_sat_f64_s(cy0) >> 3))
+      ...lg(36), ...fc(0.0), 0x63,
+      0x04, 0x7f, ...ic(0),
+      0x05,
+        ...lg(36), ...fc(416.0), 0x66,
+        0x04, 0x7f, ...ic(51),
+        0x05, ...lg(36), 0xfc, 0x02, ...ic(3), 0x75, 0x0b,
+      0x0b, ...ls(23),
+
+      // cell = ((sy >> 2) << 4) | (sx >> 2); sub = (cell << 4) | ((sy & 3) << 2) | (sx & 3)
+      ...lg(23), ...ic(2), 0x75, ...ic(4), 0x74, ...lg(22), ...ic(2), 0x75, 0x72, ...lt(24),
+      ...ic(4), 0x74,
+      ...lg(23), ...ic(3), 0x71, ...ic(2), 0x74, 0x72,
+      ...lg(22), ...ic(3), 0x71, 0x72, ...ls(25),
+
+      ...lg(11), ...lg(8), 0x6a, ...lg(24), 0x3a, 0x00, 0x00,
+      ...lg(12), ...lg(8), ...ic(1), 0x74, 0x6a, ...lg(25), 0x3b, 0x01, 0x00,
+
+      ...lg(25), ...ic(2), 0x74, ...ls(27),
+      ...lg(15), ...lg(27), 0x6a, ...lt(29),
+      ...lg(29), 0x28, 0x02, 0x00, ...ic(1), 0x6a, 0x36, 0x02, 0x00,
+
+      // Update 10 f32 subBounds
+      ...lg(35), 0xb6, ...ls(37),
+      ...lg(36), 0xb6, ...ls(38),
+      ...lg(33), 0xb6, ...ls(39),
+      ...lg(34), 0xb6, ...ls(40),
+      ...lg(18), ...lg(27), 0x6a, ...ls(29),
+
+      ...lg(29), ...lg(29), 0x2a, 0x02, 0x00, ...lg(37), 0x96, 0x38, 0x02, 0x00,
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride), ...lg(37), 0x97, 0x38, 0x02, ...lebU32(sbStride),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 2), ...lg(38), 0x96, 0x38, 0x02, ...lebU32(sbStride * 2),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 3), ...lg(38), 0x97, 0x38, 0x02, ...lebU32(sbStride * 3),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 4), ...lg(39), 0x96, 0x38, 0x02, ...lebU32(sbStride * 4),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 5), ...lg(39), 0x97, 0x38, 0x02, ...lebU32(sbStride * 5),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 6), ...lg(40), 0x96, 0x38, 0x02, ...lebU32(sbStride * 6),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 7), ...lg(40), 0x97, 0x38, 0x02, ...lebU32(sbStride * 7),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 8),
+      ...ic(0x1c150e0a), ...lg(21), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb2, 0x97, 0x38, 0x02, ...lebU32(sbStride * 8),
+      ...lg(29), ...lg(29), 0x2a, 0x02, ...lebU32(sbStride * 9),
+      ...ic(0x2018100c), ...lg(21), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb2, 0x97, 0x38, 0x02, ...lebU32(sbStride * 9),
+    0x0b,
+    ...lg(8), ...ic(1), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    // Prefix sum subStart & subWrite
+    ...ic(0), ...ls(8),
+    ...ic(0), ...ls(28),
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...ic(3328), 0x48, 0x45, 0x0d, 1,
+    ...lg(8), ...ic(2), 0x74, ...ls(27),
+    ...lg(16), ...lg(27), 0x6a, ...lg(28), 0x36, 0x02, 0x00,
+    ...lg(17), ...lg(27), 0x6a, ...lg(28), 0x36, 0x02, 0x00,
+    ...lg(28), ...lg(15), ...lg(27), 0x6a, 0x28, 0x02, 0x00, 0x6a, ...ls(28),
+    ...lg(8), ...ic(1), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+    ...lg(16), ...ic(sbStride), 0x6a, ...lg(28), 0x36, 0x02, 0x00,
+
+    // Pass 2: scatter bucketRockIdx
+    ...ic(0), ...ls(8),
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(8), ...lg(5), 0x48, 0x45, 0x0d, 1,
+    ...lg(14), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+    ...lg(8), ...ic(31), 0x71, 0x76, ...ic(1), 0x71, 0x45,
+    0x04, 0x40,
+      ...lg(12), ...lg(8), ...ic(1), 0x74, 0x6a, 0x2f, 0x01, 0x00, ...ic(2), 0x74, ...ls(27),
+      ...lg(17), ...lg(27), 0x6a, ...ls(29), ...lg(29),
+      0x28, 0x02, 0x00, ...ls(28),
+      ...lg(29), ...lg(28), ...ic(1), 0x6a, 0x36, 0x02, 0x00,
+      ...lg(13), ...lg(28), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+    0x0b,
+    ...lg(8), ...ic(1), 0x6a, ...ls(8),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    ...lg(7), ...lg(31), 0x39, 0x03, 0x30,
+    ...lg(7), ...lg(32), 0x39, 0x03, 0x38,
+    ...lg(10),
+    0x0b,
+  ];
+
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...section(1, [types.length, ...types.flat()]),
     ...section(2, [1, ...asciiStr('env'), ...asciiStr('mem'), 0x02, 0x00, 0x01]),
-    ...section(3, [4, 0, 1, 2, 2]),
+    ...section(3, [8, 0, 1, 2, 2, 3, 4, 3, 4]),
     ...section(7, [
-      3,
+      6,
       ...asciiStr('stepRocksSimd'), 0x00, 0,
       ...asciiStr('scanActiveRockGrid'), 0x00, 2,
       ...asciiStr('scanVisibleRocks'), 0x00, 3,
+      ...asciiStr('stepRocksEpochSimd'), 0x00, 5,
+      ...asciiStr('scanVisibleRocksEpoch'), 0x00, 6,
+      ...asciiStr('buildEpochBucketsWasm'), 0x00, 7,
     ]),
     ...section(10, [
-      4,
+      8,
       ...lebU32(simdStepBody.length), ...simdStepBody,
       ...lebU32(scalarStepBody.length), ...scalarStepBody,
       ...lebU32(scanActiveRockGridBody.length), ...scanActiveRockGridBody,
       ...lebU32(scanVisibleRocksBody.length), ...scanVisibleRocksBody,
+      ...lebU32(stepOneEpochScalarBody.length), ...stepOneEpochScalarBody,
+      ...lebU32(stepRocksEpochSimdBody.length), ...stepRocksEpochSimdBody,
+      ...lebU32(scanVisibleRocksEpochBody.length), ...scanVisibleRocksEpochBody,
+      ...lebU32(buildEpochBucketsWasmBody.length), ...buildEpochBucketsWasmBody,
     ]),
   ]);
 }
@@ -529,7 +1156,7 @@ function getCompiledRockModule() {
 }
 
 export const WASM_GRID_PAIR_CAP = 16384;
-export const WASM_VIS_OUT_CAP = 512;
+export const WASM_VIS_OUT_CAP = 2048;
 
 // Allocate 16-byte-aligned SoA buffers inside a dedicated WebAssembly.Memory for zero-copy
 // SIMD stepping and (for cap >= 1024) WASM scratch buffers for grid collision + occlusion scans.
@@ -550,6 +1177,7 @@ export function allocRockPoolMemory(cap) {
   };
   let totalBytes = offsets.packed + pBytesLen;
   let scratchOffsets = null;
+  let epochOffsets = null;
   if (cap >= 1024) {
     const base = align16(totalBytes);
     scratchOffsets = {
@@ -558,19 +1186,44 @@ export function allocRockPoolMemory(cap) {
       t8or0: base + 32768,                         // 512 * 4 = 2048
       t8or1: base + 34816,                         // 512 * 4 = 2048
       seen: base + 36864,                          // 131072 * 4 = 524288
-      visOut: base + 561152,                       // 1024 * 4 = 4096
-      visMeta: base + 565248,                      // 16
-      activeMask: base + 565264,                   // 32 * 4 = 128
-      gridPairs: base + 565392,                    // WASM_GRID_PAIR_CAP * 2 * 4 = 131072
+      visOut: base + 561152,                       // 2048 * 4 = 8192
+      visPackedOut: base + 569344,                 // 2048 * 4 = 8192
+      visMeta: base + 577536,                      // 16 * 4 = 64
+      activeMask: base + 577600,                   // 32 * 4 = 128
+      gridPairs: base + 577728,                    // WASM_GRID_PAIR_CAP * 2 * 4 = 131072
     };
     totalBytes = scratchOffsets.gridPairs + WASM_GRID_PAIR_CAP * 8;
+  }
+  if (cap >= 4096) {
+    let p = align16(totalBytes);
+    const cellOfLen = align16(cap);
+    const subCellOfLen = align16(cap * 2);
+    const bucketLen = align16(cap * 4);
+    const hotWordsLen = align16(((cap + 31) >>> 5) * 4);
+    const subCntLen = 3328 * 4;
+    const subStartLen = align16(3329 * 4);
+    const subBoundsLen = 3328 * 10 * 4;
+    const hotListOutLen = 4096 * 4;
+    epochOffsets = {
+      cellOf: p,
+      subCellOf: (p += cellOfLen),
+      bucketRockIdx: (p += subCellOfLen),
+      hotBits: (p += bucketLen),
+      subCount: (p += hotWordsLen),
+      subStart: (p += subCntLen),
+      subWrite: (p += subStartLen),
+      subBounds: (p += subCntLen),
+      hotListOut: (p += subBoundsLen),
+      epochMeta: (p += hotListOutLen),
+    };
+    totalBytes = epochOffsets.epochMeta + 64;
   }
   const pages = Math.max(1, (totalBytes + 65535) >>> 16);
 
   try {
     const memory = new WebAssembly.Memory({ initial: pages });
     const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
-    return { memory, inst, offsets, scratchOffsets };
+    return { memory, inst, offsets, scratchOffsets, epochOffsets };
   } catch {
     return null;
   }

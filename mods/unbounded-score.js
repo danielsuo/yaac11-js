@@ -128,7 +128,7 @@ export const ROCK_REMAINING_KILLS = Object.freeze({
 });
 
 function isRockListLike(list) {
-  return Boolean(list && (Array.isArray(list) || (list.isRockPool && list._pool)));
+  return Boolean(list && (Array.isArray(list) || list.isRockPool));
 }
 
 export function computeRocksLeft(engine) {
@@ -277,6 +277,7 @@ function cloneRocks(list) {
     const out = new Array(len);
     let w = 0;
     for (let i = 0; i < len; i++) {
+      if (pool.isDead(i)) continue;
       const size = intRange(pool.getSize(i), 24, 64, 64);
       const tier = ROCK_TIERS[size];
       if (!tier) continue;
@@ -935,6 +936,25 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   let cachedRocksWave = -1;
   let cachedRocksLeft = { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
 
+  const initCachedRocksFromWaveStart = (pool) => {
+    const lenAfter = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : 0);
+    if (pool && pool.deadCount === 0 && lenAfter > 0 && !engine?._gpuEasyBridge?.isActive?.()) {
+      const sz = engine.babyRocks ? 24 : 64;
+      const rem = ROCK_REMAINING_KILLS[sz] || 1;
+      cachedRocksLeft = {
+        live: lenAfter,
+        total: lenAfter * rem,
+        bySize: { 64: sz === 64 ? lenAfter : 0, 48: 0, 32: 0, 24: sz === 24 ? lenAfter : 0 },
+      };
+      cachedRocksLen = lenAfter;
+      cachedRocksWave = Number(engine?.wave) || 0;
+      rocksLeftDirty = false;
+    } else {
+      rocksLeftDirty = true;
+    }
+    return lenAfter;
+  };
+
   const getCachedRocksLeft = () => {
     if (engine?._gpuEasyBridge?.isActive?.()) {
       const liveGpu = Math.max(0, Math.trunc(Number(engine._gpuEasyBridge.getRocksAlive?.()) || 0));
@@ -945,7 +965,8 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         gpuMode: true,
       };
     }
-    const len = isRockListLike(engine?.rocks) ? engine.rocks.length : 0;
+    const pool = engine?._rockPool;
+    const len = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : 0);
     const wave = Number(engine?.wave) || 0;
     if (rocksLeftDirty || len !== cachedRocksLen || wave !== cachedRocksWave) {
       cachedRocksLeft = computeRocksLeft(engine);
@@ -962,8 +983,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
 
   const syncRocksLen = () => {
     if (!rocksLeftDirty && isRockListLike(engine?.rocks)) {
-      const len = engine.rocks.length;
-      if (len === cachedRocksLeft.live || len === cachedRocksLen) {
+      const pool = engine?._rockPool;
+      const len = pool ? pool.length : engine.rocks.length;
+      const alive = pool ? pool.aliveCount : len;
+      if (alive === cachedRocksLeft.live || len === cachedRocksLen) {
         cachedRocksLen = len;
       } else {
         rocksLeftDirty = true;
@@ -1197,7 +1220,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
             if (typeof engine.renderPlayfield === 'function') {
               engine.renderPlayfield();
             }
-            expectedPeakRocks = engine?.rocks?.length || 0;
+            expectedPeakRocks = initCachedRocksFromWaveStart(engine?._rockPool);
           }
           counters = createEmptyRunCounters();
           counters.wavesCleared = baseline.wavesCleared;
@@ -1314,9 +1337,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       stepDepth++;
       let res;
       try {
+        const pool = engine?._rockPool;
         res = origInitWave(...args);
-        rocksLeftDirty = true;
-        counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+        const lenAfter = initCachedRocksFromWaveStart(pool);
+        counters.peakRocks = Math.max(counters.peakRocks, lenAfter);
       } finally {
         stepDepth--;
       }
@@ -1344,9 +1368,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
 
   if (origSpawnRock) {
     engine.spawnRock = function wrappedSpawnRock(...args) {
-      const lenBefore = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
+      const pool = engine?._rockPool;
+      const lenBefore = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : -1);
       const rock = origSpawnRock(...args);
-      const lenAfter = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
+      const lenAfter = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : -1);
       if (!rocksLeftDirty && rock && lenBefore === cachedRocksLen && lenAfter === lenBefore + 1) {
         if (!rock.dead) {
           const sz = rock.size;
@@ -1361,19 +1386,20 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } else {
         rocksLeftDirty = true;
       }
-      counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
-      emit();
+      if (lenAfter > counters.peakRocks) counters.peakRocks = lenAfter;
+      if (stepDepth === 0) emit();
       return rock;
     };
   }
 
   if (origDestroyRock) {
     engine._destroyRock = function wrappedDestroyRock(rock, awardScore, impactSource = null) {
-      const lenBefore = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
+      const pool = engine?._rockPool;
+      const lenBefore = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : -1);
       const wasAlive = Boolean(rock && !rock.dead);
       const eligible = Boolean(wasAlive && awardScore);
-      const size = rock?.size;
-      const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && isRockListLike(engine?.rocks);
+      const size = rock ? rock.size : 0;
+      const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && lenBefore >= 0;
       if (canDecrementEarly) {
         const rem = ROCK_REMAINING_KILLS[size] || 0;
         if (size === 64 || size === 48 || size === 32 || size === 24) {
@@ -1384,17 +1410,11 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } else if (wasAlive) {
         rocksLeftDirty = true;
       }
-      let res;
-      try {
-        res = origDestroyRock(rock, awardScore, impactSource);
-      } catch (err) {
-        if (canDecrementEarly) rocksLeftDirty = true;
-        throw err;
-      }
-      if (canDecrementEarly && !rock?.dead) {
+      const res = origDestroyRock(rock, awardScore, impactSource);
+      if (canDecrementEarly && (!rock || !rock.dead)) {
         rocksLeftDirty = true;
       }
-      if (eligible && rock?.dead) {
+      if (eligible && rock && rock.dead) {
         counters.rocks.total++;
         if (size === 64 || size === 48 || size === 32 || size === 24) {
           counters.rocks[size]++;
@@ -1404,9 +1424,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         } else {
           counters.combat.shieldRamKills++;
         }
-        emit();
-      } else if (wasAlive && rock?.dead) {
-        emit();
+        if (stepDepth === 0) emit();
+      } else if (wasAlive && rock && rock.dead) {
+        if (stepDepth === 0) emit();
       }
       return res;
     };
