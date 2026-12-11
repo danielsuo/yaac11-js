@@ -12,6 +12,10 @@ import {
   FADE_STEPS,
   DEFAULTS,
 } from './constants.js';
+import { ROCK_PACK_BIAS } from './rocks.js';
+
+const TILE8_SPAN_ROWS = [4, 5, 7, 9];
+const ROCK_SIZES = [24, 32, 48, 64];
 
 // Decode ZSoft PCX v5 8-bit single-plane file.
 export function decodePcx(buffer) {
@@ -241,17 +245,61 @@ export class IndexedFramebuffer {
       }
     }
     this._covMask = new Uint32Array(this._covInit.length);
-    this._bandsY = Math.ceil(height / 4);
-    this._blockInit = new Uint8Array(this._wordsPerRow * this._bandsY);
-    for (let by = 0; by < this._bandsY; by++) {
-      const bh = Math.min(4, height - by * 4);
-      for (let w = 0; w < this._wordsPerRow; w++) {
-        this._blockInit[by * this._wordsPerRow + w] = bh;
+    this._tile8Cols = Math.ceil(width / 8);
+    this._tile8Rows = Math.ceil(height / 8);
+    this._tile8Words = Math.ceil(this._tile8Cols / 32);
+    this._tile8Init = new Uint8Array(this._tile8Cols * this._tile8Rows);
+    this._tile8MaskInit = new Uint32Array(this._tile8Rows * this._tile8Words);
+    for (let ty = 0; ty < this._tile8Rows; ty++) {
+      const th = Math.min(8, height - ty * 8);
+      for (let tx = 0; tx < this._tile8Cols; tx++) {
+        const tw = Math.min(8, width - tx * 8);
+        this._tile8Init[ty * this._tile8Cols + tx] = tw * th;
+        this._tile8MaskInit[ty * this._tile8Words + (tx >> 5)] |= 1 << (tx & 31);
       }
     }
-    this._blockRowsLeft = new Uint8Array(this._blockInit.length);
-    this._seenRocks = new Uint32Array(65536);
+    this._tile8Left = new Uint8Array(this._tile8Init.length);
+    this._tile8Mask = new Uint32Array(this._tile8MaskInit.length);
+    this._seenRocks = new Uint32Array(131072);
     this._uncovered = width * height;
+    this._t8orActive = false;
+    if (this._tile8Words === 2 && width <= 512 && height <= 512) {
+      this._m8Lo = new Uint32Array(4096);
+      this._m8Hi = new Uint32Array(4096);
+      for (let sc = 0; sc < 4; sc++) {
+        const sz = ROCK_SIZES[sc];
+        const base = sc << 10;
+        for (let off = 0; off < 1024; off++) {
+          const ix = off - ROCK_PACK_BIAS;
+          if (ix < width && ix + sz > 0) {
+            const x0 = ix < 0 ? 0 : ix;
+            const x1 = ix + sz > width ? width : ix + sz;
+            const tx0 = x0 >> 3;
+            const tx1 = (x1 - 1) >> 3;
+            const k = base | off;
+            if (tx1 < 32) {
+              this._m8Lo[k] = ((-1 >>> (31 - (tx1 - tx0))) << tx0) >>> 0;
+            } else if (tx0 >= 32) {
+              this._m8Hi[k] = ((-1 >>> (31 - (tx1 - tx0))) << (tx0 - 32)) >>> 0;
+            } else {
+              this._m8Lo[k] = (0xffffffff << tx0) >>> 0;
+              this._m8Hi[k] = (0xffffffff >>> (63 - tx1)) >>> 0;
+            }
+          }
+        }
+      }
+      this._t8p0 = new Uint32Array(96);
+      this._t8p1 = new Uint32Array(96);
+      this._t8or0 = new Uint32Array(512);
+      this._t8or1 = new Uint32Array(512);
+    } else {
+      this._m8Lo = null;
+      this._m8Hi = null;
+      this._t8p0 = null;
+      this._t8p1 = null;
+      this._t8or0 = null;
+      this._t8or1 = null;
+    }
     this.setFade(FADE_STEPS);
   }
 
@@ -292,14 +340,16 @@ export class IndexedFramebuffer {
 
   beginOccludedBatch() {
     this._covMask.set(this._covInit);
-    this._blockRowsLeft.set(this._blockInit);
+    this._tile8Left.set(this._tile8Init);
+    this._tile8Mask.set(this._tile8MaskInit);
     this._seenRocks.fill(0);
     this._uncovered = this.width * this.height;
   }
 
   resetOcclusion() {
     this._covMask.set(this._covInit);
-    this._blockRowsLeft.set(this._blockInit);
+    this._tile8Left.set(this._tile8Init);
+    this._tile8Mask.set(this._tile8MaskInit);
     this._uncovered = this.width * this.height;
   }
 
@@ -359,17 +409,46 @@ export class IndexedFramebuffer {
     }
   }
 
+  _anyTile8Uncovered(x0, y0, x1, y1) {
+    const tx0 = x0 >> 3;
+    const tx1 = (x1 - 1) >> 3;
+    const ty0 = y0 >> 3;
+    const ty1 = (y1 - 1) >> 3;
+    const tile8Mask = this._tile8Mask;
+    if (this._tile8Words === 2) {
+      let m0;
+      let m1;
+      if (tx1 < 32) {
+        m0 = ((-1 >>> (31 - (tx1 - tx0))) << tx0) >>> 0;
+        m1 = 0;
+      } else if (tx0 >= 32) {
+        m0 = 0;
+        m1 = ((-1 >>> (31 - (tx1 - tx0))) << (tx0 - 32)) >>> 0;
+      } else {
+        m0 = (0xffffffff << tx0) >>> 0;
+        m1 = (0xffffffff >>> (63 - tx1)) >>> 0;
+      }
+      for (let ty = ty0; ty <= ty1; ty++) {
+        const mo = ty * 2;
+        if (((tile8Mask[mo] & m0) | (tile8Mask[mo + 1] & m1)) !== 0) return true;
+      }
+      return false;
+    }
+    const tile8Cols = this._tile8Cols;
+    const tile8Left = this._tile8Left;
+    for (let ty = ty0; ty <= ty1; ty++) {
+      const tRow = ty * tile8Cols;
+      for (let tx = tx0; tx <= tx1; tx++) {
+        if (tile8Left[tRow + tx] !== 0) return true;
+      }
+    }
+    return false;
+  }
+
   // Front-to-back occluded sprite draw on an initially cleared buffer:
-  // writes only empty (0) pixels via 1-bit/px L1 coverage mask, 32x4 block occlusion, and dedup tag.
+  // writes only empty (0) pixels via 1-bit/px L1 coverage mask, 8x8 tile occlusion bitmask, and dedup tag.
   drawSpriteFrontToBack(sprite, ix, iy, dedupKey = 0) {
     if (!sprite || this._uncovered === 0) return;
-    if (dedupKey !== 0) {
-      const seen = this._seenRocks;
-      const slot = (Math.imul(dedupKey, 2654435761) >>> 16) & 65535;
-      if (seen[slot] === dedupKey) return;
-      seen[slot] = dedupKey;
-    }
-
     const sw = sprite.width;
     const sh = sprite.height;
     const top = iy - sh + 1;
@@ -379,50 +458,195 @@ export class IndexedFramebuffer {
     const y1 = top + sh > this.height ? this.height : top + sh;
     if (x0 >= x1 || y0 >= y1) return;
 
-    const wordsPerRow = this._wordsPerRow;
-    const blockRows = this._blockRowsLeft;
+    if (!this._anyTile8Uncovered(x0, y0, x1, y1)) return;
+
+    if (dedupKey !== 0) {
+      const seen = this._seenRocks;
+      const slot = Math.imul(dedupKey, 2654435761) >>> 15;
+      if (seen[slot] === dedupKey) return;
+      seen[slot] = dedupKey;
+    }
+
     const w0 = x0 >> 5;
     const wMax = (x1 - 1) >> 5;
-    const by0 = y0 >> 2;
-    const by1 = (y1 - 1) >> 2;
+    this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, w0, wMax);
+  }
 
-    let anyBlockEmpty = false;
-    for (let by = by0; by <= by1 && !anyBlockEmpty; by++) {
-      const bRow = by * wordsPerRow;
-      for (let w = w0; w <= wMax; w++) {
-        if (blockRows[bRow + w] !== 0) {
-          anyBlockEmpty = true;
-          break;
+  _syncT8OrAll() {
+    const tile8Mask = this._tile8Mask;
+    const tile8Rows = this._tile8Rows;
+    const t8p0 = this._t8p0;
+    const t8p1 = this._t8p1;
+    t8p0.fill(0);
+    t8p1.fill(0);
+    for (let ty = 0; ty < tile8Rows; ty++) {
+      t8p0[ty + 16] = tile8Mask[ty * 2];
+      t8p1[ty + 16] = tile8Mask[ty * 2 + 1];
+    }
+    const t8or0 = this._t8or0;
+    const t8or1 = this._t8or1;
+    const maxR = tile8Rows + 16 + 8;
+    for (let sc = 0; sc < 4; sc++) {
+      const sr = TILE8_SPAN_ROWS[sc];
+      const scBase = sc << 7;
+      for (let r = 16; r <= maxR; r++) {
+        let v0 = 0;
+        let v1 = 0;
+        for (let d = 0; d < sr; d++) {
+          v0 |= t8p0[r - d];
+          v1 |= t8p1[r - d];
         }
+        t8or0[scBase + r] = v0 >>> 0;
+        t8or1[scBase + r] = v1 >>> 0;
       }
     }
-    if (!anyBlockEmpty) return;
+  }
 
+  _onTile8Cleared(ty8, wordIdx) {
+    const rBase = ty8 + 16;
+    const t8p = wordIdx === 0 ? this._t8p0 : this._t8p1;
+    t8p[rBase] = this._tile8Mask[ty8 * 2 + wordIdx];
+    const out = wordIdx === 0 ? this._t8or0 : this._t8or1;
+    const maxR = this._tile8Rows + 16 + 8;
+    for (let sc = 0; sc < 4; sc++) {
+      const sr = TILE8_SPAN_ROWS[sc];
+      const scBase = sc << 7;
+      const rEnd = Math.min(maxR + 1, rBase + sr);
+      for (let r = rBase; r < rEnd; r++) {
+        let v = 0;
+        for (let d = 0; d < sr; d++) v |= t8p[r - d];
+        out[scBase + r] = v >>> 0;
+      }
+    }
+  }
+
+  // Tight SoA front-to-back rock loop: skips dead/off-screen/fully-covered-tile rocks
+  // in a few scalar instructions without allocating RockView wrappers.
+  drawRocksSoAFrontToBack(pool, rockSet) {
+    const count = pool.length;
+    if (count === 0 || this._uncovered === 0) return;
+
+    const fbW = this.width;
+    const fbH = this.height;
+    const seen = this._seenRocks;
+    const set24 = rockSet[24];
+    const set32 = rockSet[32];
+    const set48 = rockSet[48];
+    const set64 = rockSet[64];
+
+    if (this._t8or0 && pool.overflow === null) {
+      this._syncT8OrAll();
+      this._t8orActive = true;
+      const packed = pool.packed;
+      const m8Lo = this._m8Lo;
+      const m8Hi = this._m8Hi;
+      const t8or0 = this._t8or0;
+      const t8or1 = this._t8or1;
+      for (let i = count - 1; i >= 0; i--) {
+        const p = packed[i];
+        if (p < 0) continue;
+        const xKey = (p >>> 10) & 4095;
+        const ty = ((p & 1023) >> 3) | ((p >>> 13) & 0x180);
+        if (((t8or0[ty] & m8Lo[xKey]) | (t8or1[ty] & m8Hi[xKey])) === 0) continue;
+
+        const key = ((p & 0x07ffffff) | 0x08000000) >>> 0;
+        const slot = Math.imul(key, 2654435761) >>> 15;
+        if (seen[slot] === key) continue;
+        seen[slot] = key;
+
+        const ix = ((p >>> 10) & 1023) - ROCK_PACK_BIAS;
+        const iy = (p & 1023) - ROCK_PACK_BIAS;
+        const sc = (p >>> 20) & 3;
+        const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+        const top = iy - sz + 1;
+        if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+        const x0 = ix < 0 ? 0 : ix;
+        const y0 = top < 0 ? 0 : top;
+        const x1 = ix + sz > fbW ? fbW : ix + sz;
+        const y1 = iy + 1 > fbH ? fbH : iy + 1;
+        if (!this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+
+        const f = ((p >>> 22) & 31) + 1;
+        const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
+        const sprite = sheet ? sheet[f] : null;
+        if (!sprite) continue;
+        this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+        if (this._uncovered === 0) break;
+      }
+      this._t8orActive = false;
+      return;
+    }
+
+    for (let i = count - 1; i >= 0 && this._uncovered > 0; i--) {
+      if (pool.isDead(i)) continue;
+      const ix = pool.getIx(i);
+      const iy = pool.getIy(i);
+      const sz = pool.getSize(i);
+      const top = iy - sz + 1;
+      if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+
+      const x0 = ix < 0 ? 0 : ix;
+      const y0 = top < 0 ? 0 : top;
+      const x1 = ix + sz > fbW ? fbW : ix + sz;
+      const y1 = iy + 1 > fbH ? fbH : iy + 1;
+      if (!this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+
+      const f = pool.getFrame(i);
+      if (ix >= -64 && ix < 960 && iy >= -64 && iy < 960) {
+        const szBits = sz === 24 ? 0 : (sz === 32 ? 1 : (sz === 48 ? 2 : 3));
+        const key = ((1 << 28) | (szBits << 26) | (f << 20) | ((ix + 64) << 10) | (iy + 64)) >>> 0;
+        const slot = Math.imul(key, 2654435761) >>> 15;
+        if (seen[slot] === key) continue;
+        seen[slot] = key;
+      }
+
+      const sheet = sz === 24 ? set24 : (sz === 32 ? set32 : (sz === 48 ? set48 : (sz === 64 ? set64 : rockSet[sz])));
+      const sprite = sheet ? sheet[f] : null;
+      if (!sprite) continue;
+      this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+    }
+  }
+
+  _blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, w0, wMax) {
+    const sw = sprite.width;
+    const wordsPerRow = this._wordsPerRow;
+    const tile8Cols = this._tile8Cols;
+    const tile8Words = this._tile8Words;
+    const tile8Left = this._tile8Left;
+    const tile8Mask = this._tile8Mask;
+    const t8orActive = this._t8orActive;
     const spans = (sprite._spans && sprite._spansPixels === sprite.pixels)
       ? sprite._spans
       : ensureSpriteSpans(sprite);
     const rowMasks = spans.rowMasks;
     const words = spans.words;
+    const sp = sprite.pixels;
+    const dst = this.indices;
+    const fbW = this.width;
+    const cov = this._covMask;
+
     if (sw > 64) {
-      // Fallback for arbitrary >64px synthetic sprites
-      const sp = sprite.pixels;
-      const dst = this.indices;
-      const fbW = this.width;
-      const cov = this._covMask;
       for (let y = y0; y < y1; y++) {
         const dBase = y * fbW;
         const sBase = (y - top) * sw - ix;
         const cBase = y * wordsPerRow;
+        const ty8 = y >> 3;
+        const ty8Row = ty8 * tile8Cols;
+        const ty8MaskRow = ty8 * tile8Words;
         for (let x = x0; x < x1; x++) {
           const c = sp[sBase + x];
-          const wIdx = cBase + (x >> 5);
+          const wx = x >> 5;
+          const wIdx = cBase + wx;
           const bit = 1 << (x & 31);
           if (c !== 0 && (cov[wIdx] & bit) === 0) {
             dst[dBase + x] = c;
-            const oldW = cov[wIdx];
-            const newW = (oldW | bit) >>> 0;
-            cov[wIdx] = newW;
-            if (oldW !== 0xffffffff && newW === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + (x >> 5)]--;
+            cov[wIdx] = (cov[wIdx] | bit) >>> 0;
+            const tx = x >> 3;
+            if (--tile8Left[ty8Row + tx] === 0) {
+              const wordIdx = tx >> 5;
+              tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+              if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+            }
             this._uncovered--;
           }
         }
@@ -430,15 +654,12 @@ export class IndexedFramebuffer {
       return;
     }
 
-    const sp = sprite.pixels;
-    const dst = this.indices;
-    const fbW = this.width;
-    const cov = this._covMask;
-
     if (words === 1 && ix >= 0) {
       const bitOff = ix & 31;
       const invBitOff = 32 - bitOff;
       const twoWords = wMax > w0;
+      const txBase0 = w0 << 2;
+      const txBase1 = (w0 + 1) << 2;
       for (let y = y0; y < y1; y++) {
         const rm = rowMasks[y - top];
         if (rm === 0) continue;
@@ -447,18 +668,27 @@ export class IndexedFramebuffer {
         const old0 = cov[cBase];
         let diff0 = m0 & ~old0;
         if (diff0 !== 0) {
-          const new0 = (old0 | diff0) >>> 0;
-          cov[cBase] = new0;
-          if (new0 === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + w0]--;
+          cov[cBase] = (old0 | diff0) >>> 0;
+          const ty8 = y >> 3;
+          const ty8Row = ty8 * tile8Cols;
+          const ty8MaskRow = ty8 * tile8Words;
           const dBase = y * fbW + (w0 << 5);
           const sBase = (y - top) * sw + ((w0 << 5) - ix);
+          let n0 = 0;
           while (diff0 !== 0) {
             const lsb = diff0 & -diff0;
             const b = 31 - Math.clz32(lsb);
             dst[dBase + b] = sp[sBase + b];
-            this._uncovered--;
+            const tx = txBase0 + (b >> 3);
+            if (--tile8Left[ty8Row + tx] === 0) {
+              const wordIdx = tx >> 5;
+              tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+              if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+            }
+            n0++;
             diff0 ^= lsb;
           }
+          this._uncovered -= n0;
         }
         if (twoWords && bitOff !== 0) {
           const m1 = rm >>> invBitOff;
@@ -467,18 +697,27 @@ export class IndexedFramebuffer {
             const old1 = cov[cBase1];
             let diff1 = m1 & ~old1;
             if (diff1 !== 0) {
-              const new1 = (old1 | diff1) >>> 0;
-              cov[cBase1] = new1;
-              if (new1 === 0xffffffff) blockRows[(y >> 2) * wordsPerRow + w0 + 1]--;
+              cov[cBase1] = (old1 | diff1) >>> 0;
+              const ty8 = y >> 3;
+              const ty8Row = ty8 * tile8Cols;
+              const ty8MaskRow = ty8 * tile8Words;
               const dBase = y * fbW + ((w0 + 1) << 5);
               const sBase = (y - top) * sw + (((w0 + 1) << 5) - ix);
+              let n1 = 0;
               while (diff1 !== 0) {
                 const lsb = diff1 & -diff1;
                 const b = 31 - Math.clz32(lsb);
                 dst[dBase + b] = sp[sBase + b];
-                this._uncovered--;
+                const tx = txBase1 + (b >> 3);
+                if (--tile8Left[ty8Row + tx] === 0) {
+                  const wordIdx = tx >> 5;
+                  tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+                  if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+                }
+                n1++;
                 diff1 ^= lsb;
               }
+              this._uncovered -= n1;
             }
           }
         }
@@ -493,7 +732,6 @@ export class IndexedFramebuffer {
       const hi = words === 1 ? 0 : rowMasks[ry * 2 + 1];
       if ((lo | hi) === 0) continue;
       const cRow = y * wordsPerRow;
-      const bRow = (y >> 2) * wordsPerRow;
       const dRow = y * fbW;
       const sRow = ry * sw;
       for (let w = w0; w <= wMax; w++) {
@@ -517,18 +755,28 @@ export class IndexedFramebuffer {
         const oldW = cov[cIdx];
         let diff = mw & ~oldW;
         if (diff !== 0) {
-          const newW = (oldW | diff) >>> 0;
-          cov[cIdx] = newW;
-          if (newW === 0xffffffff) blockRows[bRow + w]--;
+          cov[cIdx] = (oldW | diff) >>> 0;
+          const ty8 = y >> 3;
+          const ty8Row = ty8 * tile8Cols;
+          const ty8MaskRow = ty8 * tile8Words;
           const dBase = dRow + (w << 5);
           const sBase = sRow + shift;
+          const txBase = w << 2;
+          let nw = 0;
           while (diff !== 0) {
             const lsb = diff & -diff;
             const b = 31 - Math.clz32(lsb);
             dst[dBase + b] = sp[sBase + b];
-            this._uncovered--;
+            const tx = txBase + (b >> 3);
+            if (--tile8Left[ty8Row + tx] === 0) {
+              const wordIdx = tx >> 5;
+              tile8Mask[ty8MaskRow + wordIdx] &= ~(1 << (tx & 31));
+              if (t8orActive) this._onTile8Cleared(ty8, wordIdx);
+            }
+            nw++;
             diff ^= lsb;
           }
+          this._uncovered -= nw;
         }
       }
     }

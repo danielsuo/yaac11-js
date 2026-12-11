@@ -2347,3 +2347,78 @@ test('SCORE+ tracks live rolling rendered FPS across 500ms window, slow frames, 
   mod.destroy();
   assert.equal(engine.renderPlayfield, origRenderPlayfield, 'destroy() must restore engine.renderPlayfield');
 });
+
+test('perf & memory regression: Wave 100,000 (250k rocks <= 15 ms/tick) & Wave 500,000 (1.25M rocks <= 45 ms/tick, <= 80 MB) + Save/Load RockPool parity', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+  const backingStore = new Map();
+  const fakeStorage = {
+    getItem: (k) => (backingStore.has(k) ? backingStore.get(k) : null),
+    setItem: (k, v) => { backingStore.set(k, String(v)); },
+  };
+  const scoreCtrl = createUnboundedScoreController({ engine, storage: fakeStorage });
+  const easyCtrl = createEasyController({ engine });
+
+  // 1. Wave 100,000 (250,015 rocks) <= 15 ms/tick + SCORE+ Save/Load RockPool round-trip
+  scoreCtrl.startAtWave(100000);
+  easyCtrl.toggle();
+  engine.setAction('fire', true);
+  engine.setAction('shield', true);
+  for (let i = 0; i < 8; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+  const t100 = performance.now();
+  for (let i = 0; i < 10; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+  const avg100Ms = (performance.now() - t100) / 10;
+  assert.ok(avg100Ms <= 15, `Wave 100,000 avg ${avg100Ms.toFixed(2)}ms exceeded 15ms budget`);
+
+  const preSaveLen = engine.rocks.length;
+  const preSaveR0 = engine.rocks[0].toJSON();
+  const saved = scoreCtrl.saveSlot(0);
+  assert.equal(saved.ok, true);
+  scoreCtrl.startAtWave(1);
+  assert.equal(engine.rocks.length, 3);
+  const loaded = scoreCtrl.loadSlot(0);
+  assert.equal(loaded.ok, true);
+  assert.equal(engine.rocks.isRockPool, true);
+  assert.equal(engine.rocks.length, preSaveLen);
+  assert.deepEqual(engine.rocks[0].toJSON(), preSaveR0);
+
+  // 2. Wave 500,000 (1,250,015 rocks) <= 45 ms/tick & <= 80 MB rock TypedArray memory
+  scoreCtrl.startAtWave(500000);
+  assert.equal(engine.rocks.length, 1250015);
+  const pool = engine._rockPool;
+  const rockBytes =
+    pool.x.byteLength +
+    pool.y.byteLength +
+    pool.vx.byteLength +
+    pool.vy.byteLength +
+    pool.packed.byteLength +
+    engine._rockNext.byteLength +
+    engine._rockGridHead.byteLength;
+  const rockMemMB = rockBytes / (1024 * 1024);
+  assert.ok(rockMemMB <= 80, `Wave 500,000 rock TypedArray memory ${rockMemMB.toFixed(2)} MB exceeded 80 MB`);
+
+  for (let i = 0; i < 12; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+  const t500 = performance.now();
+  for (let i = 0; i < 12; i++) {
+    engine.stepTick();
+    engine.getFrameRgba();
+    scoreCtrl.getStats();
+  }
+  const avg500Ms = (performance.now() - t500) / 12;
+  assert.ok(avg500Ms <= 45, `Wave 500,000 avg ${avg500Ms.toFixed(2)}ms exceeded 45ms budget`);
+
+  easyCtrl.destroy();
+  scoreCtrl.destroy();
+});

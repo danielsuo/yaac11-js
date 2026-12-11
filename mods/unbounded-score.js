@@ -24,6 +24,7 @@ import {
   VIRTUAL_WIDTH,
   wrapDir,
 } from '../src/constants.js';
+import { unpackRockSize } from '../src/rocks.js';
 import { sanitizeEntityMotion } from '../src/engine.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 import { computeWaveRockCount } from './gpu-easy-shaders.js';
@@ -126,16 +127,49 @@ export const ROCK_REMAINING_KILLS = Object.freeze({
   24: 1,
 });
 
+function isRockListLike(list) {
+  return Boolean(list && (Array.isArray(list) || (list.isRockPool && list._pool)));
+}
+
 export function computeRocksLeft(engine) {
   const bySize = { 64: 0, 48: 0, 32: 0, 24: 0 };
-  const list = Array.isArray(engine?.rocks) ? engine.rocks : null;
-  if (!list || list.length === 0) {
+  const raw = engine?.rocks;
+  if (!isRockListLike(raw) || raw.length === 0) {
     return { live: 0, total: 0, bySize };
   }
   let live = 0;
   let total = 0;
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i];
+  if (raw.isRockPool && raw._pool) {
+    const pool = raw._pool;
+    const len = pool.length;
+    const packed = pool.packed;
+    const noOverflow = pool.overflow === null;
+    for (let i = 0; i < len; i++) {
+      if (noOverflow) {
+        const p = packed[i];
+        if (p < 0) continue;
+        live++;
+        const sz = unpackRockSize(p);
+        if (sz === 64) { bySize[64]++; total += 10; }
+        else if (sz === 48) { bySize[48]++; total += 5; }
+        else if (sz === 32) { bySize[32]++; total += 3; }
+        else if (sz === 24) { bySize[24]++; total += 1; }
+        else { total += 1; }
+      } else {
+        if (pool.isDead(i)) continue;
+        live++;
+        const sz = pool.getSize(i);
+        if (sz === 64) { bySize[64]++; total += 10; }
+        else if (sz === 48) { bySize[48]++; total += 5; }
+        else if (sz === 32) { bySize[32]++; total += 3; }
+        else if (sz === 24) { bySize[24]++; total += 1; }
+        else { total += 1; }
+      }
+    }
+    return { live, total, bySize };
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i];
     if (!r || r.dead) continue;
     live++;
     const sz = r.size;
@@ -236,7 +270,40 @@ function cloneShip(ship) {
 }
 
 function cloneRocks(list) {
-  if (!Array.isArray(list)) return [];
+  if (!isRockListLike(list)) return [];
+  if (list.isRockPool && list._pool) {
+    const pool = list._pool;
+    const len = pool.length;
+    const out = new Array(len);
+    let w = 0;
+    for (let i = 0; i < len; i++) {
+      const size = intRange(pool.getSize(i), 24, 64, 64);
+      const tier = ROCK_TIERS[size];
+      if (!tier) continue;
+      const x = finiteNum(pool.x[i], 0);
+      const y = finiteNum(pool.y[i], 0);
+      out[w++] = sanitizeEntityMotion({
+        kind: 'rock',
+        size,
+        x,
+        y,
+        ix: Math.round(x),
+        iy: Math.round(y),
+        vx: finiteNum(pool.vx[i], 0),
+        vy: finiteNum(pool.vy[i], 0),
+        width: size,
+        height: size,
+        radius: tier.radius,
+        mass: tier.mass,
+        hasFriction: false,
+        frame: wrapDir(intRange(pool.getFrame(i), 1, DIR_COUNT, 1)),
+        spin: pool.getSpin(i) === -1 ? -1 : 1,
+        dead: pool.isDead(i),
+      });
+    }
+    out.length = w;
+    return out;
+  }
   const out = [];
   for (const r of list) {
     if (!r || typeof r !== 'object') continue;
@@ -878,7 +945,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         gpuMode: true,
       };
     }
-    const len = Array.isArray(engine?.rocks) ? engine.rocks.length : 0;
+    const len = isRockListLike(engine?.rocks) ? engine.rocks.length : 0;
     const wave = Number(engine?.wave) || 0;
     if (rocksLeftDirty || len !== cachedRocksLen || wave !== cachedRocksWave) {
       cachedRocksLeft = computeRocksLeft(engine);
@@ -894,7 +961,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   };
 
   const syncRocksLen = () => {
-    if (!rocksLeftDirty && Array.isArray(engine?.rocks)) {
+    if (!rocksLeftDirty && isRockListLike(engine?.rocks)) {
       const len = engine.rocks.length;
       if (len === cachedRocksLeft.live || len === cachedRocksLen) {
         cachedRocksLen = len;
@@ -1268,9 +1335,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
 
   if (origSpawnRock) {
     engine.spawnRock = function wrappedSpawnRock(...args) {
-      const lenBefore = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
+      const lenBefore = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
       const rock = origSpawnRock(...args);
-      const lenAfter = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
+      const lenAfter = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
       if (!rocksLeftDirty && rock && lenBefore === cachedRocksLen && lenAfter === lenBefore + 1) {
         if (!rock.dead) {
           const sz = rock.size;
@@ -1293,11 +1360,11 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
 
   if (origDestroyRock) {
     engine._destroyRock = function wrappedDestroyRock(rock, awardScore, impactSource = null) {
-      const lenBefore = Array.isArray(engine?.rocks) ? engine.rocks.length : -1;
+      const lenBefore = isRockListLike(engine?.rocks) ? engine.rocks.length : -1;
       const wasAlive = Boolean(rock && !rock.dead);
       const eligible = Boolean(wasAlive && awardScore);
       const size = rock?.size;
-      const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && Array.isArray(engine?.rocks);
+      const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && isRockListLike(engine?.rocks);
       if (canDecrementEarly) {
         const rem = ROCK_REMAINING_KILLS[size] || 0;
         if (size === 64 || size === 48 || size === 32 || size === 24) {
@@ -1531,7 +1598,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (!canSave) {
       return { ok: false, error: 'Start a game to save' };
     }
-    if (engine?._gpuEasyBridge?.isActive?.() && Array.isArray(engine.rocks) && engine.rocks.length === 0
+    if (engine?._gpuEasyBridge?.isActive?.() && isRockListLike(engine.rocks) && engine.rocks.length === 0
       && (engine._gpuEasyBridge.getRocksAlive?.() || 0) > 0) {
       return { ok: false, error: 'Read back GPU rocks before saving' };
     }

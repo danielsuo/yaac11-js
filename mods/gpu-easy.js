@@ -13,6 +13,7 @@
  */
 
 import { DEFAULTS, ROCK_TIERS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from '../src/constants.js';
+import { unpackRockFrame, unpackRockSize, unpackRockSpin } from '../src/rocks.js';
 import {
   BULLET_DEAD_TABLE_LEN,
   COUNTERS_BYTES,
@@ -492,13 +493,25 @@ export class WebGPUEasyEngine {
 
   uploadFromRocks(rocks, waveNum) {
     if (!this.ready || this.lost || this.destroyed) return false;
-    const list = Array.isArray(rocks) ? rocks : [];
-    const alive = [];
-    for (let i = 0; i < list.length; i++) {
-      const r = list[i];
-      if (r && !r.dead) alive.push(r);
+    const pool = (rocks && rocks.isRockPool && rocks._pool) ? rocks._pool : null;
+    let count = 0;
+    let alive = null;
+    if (pool) {
+      const len = pool.length;
+      const packed = pool.packed;
+      const noOverflow = pool.overflow === null;
+      for (let i = 0; i < len; i++) {
+        if (noOverflow ? packed[i] >= 0 : !pool.isDead(i)) count++;
+      }
+    } else {
+      const list = Array.isArray(rocks) ? rocks : [];
+      alive = [];
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        if (r && !r.dead) alive.push(r);
+      }
+      count = alive.length;
     }
-    const count = alive.length;
     const headroom = Math.min(Math.max(16384, Math.floor(count * 0.25)), 262144);
     const desiredCap = Math.min(this.maxRockCapacity, count + headroom);
     if (count > this.maxRockCapacity || !this._ensureRockCapacity(desiredCap)) {
@@ -513,17 +526,56 @@ export class WebGPUEasyEngine {
       const f32 = new Float32Array(buf);
       const u32 = new Uint32Array(buf);
       const i32 = new Int32Array(buf);
-      for (let i = 0; i < count; i++) {
-        const r = alive[i];
-        const off = i * 8;
-        f32[off] = r.x;
-        f32[off + 1] = r.y;
-        f32[off + 2] = r.vx;
-        f32[off + 3] = r.vy;
-        u32[off + 4] = r.size >>> 0;
-        u32[off + 5] = r.frame >>> 0;
-        i32[off + 6] = (r.spin | 0) >= 0 ? 1 : -1;
-        u32[off + 7] = 0;
+      if (pool) {
+        const len = pool.length;
+        const xArr = pool.x;
+        const yArr = pool.y;
+        const vxArr = pool.vx;
+        const vyArr = pool.vy;
+        const packed = pool.packed;
+        const noOverflow = pool.overflow === null;
+        let w = 0;
+        for (let i = 0; i < len; i++) {
+          if (noOverflow) {
+            const p = packed[i];
+            if (p < 0) continue;
+            const off = w * 8;
+            f32[off] = xArr[i];
+            f32[off + 1] = yArr[i];
+            f32[off + 2] = vxArr[i];
+            f32[off + 3] = vyArr[i];
+            u32[off + 4] = unpackRockSize(p) >>> 0;
+            u32[off + 5] = unpackRockFrame(p) >>> 0;
+            i32[off + 6] = unpackRockSpin(p) >= 0 ? 1 : -1;
+            u32[off + 7] = 0;
+            w++;
+          } else {
+            if (pool.isDead(i)) continue;
+            const off = w * 8;
+            f32[off] = xArr[i];
+            f32[off + 1] = yArr[i];
+            f32[off + 2] = vxArr[i];
+            f32[off + 3] = vyArr[i];
+            u32[off + 4] = pool.getSize(i) >>> 0;
+            u32[off + 5] = pool.getFrame(i) >>> 0;
+            i32[off + 6] = pool.getSpin(i) >= 0 ? 1 : -1;
+            u32[off + 7] = 0;
+            w++;
+          }
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const r = alive[i];
+          const off = i * 8;
+          f32[off] = r.x;
+          f32[off + 1] = r.y;
+          f32[off + 2] = r.vx;
+          f32[off + 3] = r.vy;
+          u32[off + 4] = r.size >>> 0;
+          u32[off + 5] = r.frame >>> 0;
+          i32[off + 6] = (r.spin | 0) >= 0 ? 1 : -1;
+          u32[off + 7] = 0;
+        }
       }
       this.device.queue.writeBuffer(this.rockBufs[0], 0, buf);
     }

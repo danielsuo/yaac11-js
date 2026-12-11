@@ -1252,5 +1252,146 @@ test('WebGL2 particle backend rejects SwiftShader/llvmpipe/null and packs sprite
   assert.equal(atlas[(26 * 512 + 0) * 4 + 3], 255);
 });
 
+test('RockPool SoA + _updateShip grid parity + pixel-identical drawRocksSoAFrontToBack across Wave 1/2015/50k', async () => {
+  const assets = await getAssets();
+
+  // 1. Pixel-exact parity: drawRocksSoAFrontToBack vs naive painter order across Wave 1, 2015, and 50,000
+  for (const [wave, count] of [[1, 3], [2015, 1010], [50000, 125015]]) {
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0xabc + wave) });
+    engine.startNewGame();
+    engine.rocks.length = 0;
+    const pool = engine._rockPool;
+    pool.reserve(count);
+    for (let i = 0; i < count; i++) {
+      const sz = [24, 32, 48, 64][i & 3];
+      const x = ((i * 73) % 520) - 10;
+      const y = (((i * 97) % 430) + sz) - 10;
+      pool.add(sz, x, y, ((i % 7) - 3) * 0.5, ((i % 5) - 2) * 0.5, (i % 32) + 1, (i % 3) - 1);
+    }
+    for (let t = 0; t < 4; t++) engine.stepTick();
+
+    const rockSet = engine.assets.rockSets[engine.rockSetIndex] || engine.assets.rockSets[0];
+    const soaFb = new IndexedFramebuffer(engine.assets.palette);
+    soaFb.clear(0);
+    soaFb.beginOccludedBatch();
+    soaFb.drawRocksSoAFrontToBack(pool, rockSet);
+
+    const painterFb = new IndexedFramebuffer(engine.assets.palette);
+    painterFb.clear(0);
+    for (let i = 0; i < pool.length; i++) {
+      if (pool.isDead(i)) continue;
+      const sp = rockSet[pool.getSize(i)]?.[pool.getFrame(i)];
+      if (sp) painterFb.drawSprite(sp, pool.getIx(i), pool.getIy(i));
+    }
+    assert.equal(
+      Buffer.compare(Buffer.from(soaFb.indices), Buffer.from(painterFb.indices)),
+      0,
+      `Wave ${wave} SoA occluded render must be pixel-identical to painter order`
+    );
+  }
+
+  // 2. _updateShip spatial grid collision order matches lowest-index ascending order above ROCK_GRID_THRESHOLD
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x5078) });
+  engine.startNewGame();
+  engine.rocks.length = 0;
+  engine.aliens.length = 0;
+  engine.bonuses.length = 0;
+  engine.tick = engine.respawnEndTick + 20;
+  engine.respawnEndTick = 0;
+  engine.destructoShield = true;
+  engine.shlCur = engine.shlMax;
+  engine.setAction('shield', true);
+  // Fire a bullet far away so _updateBullets builds the active spatial grid before _updateShip runs.
+  engine._spawnPlayerBullet(480, 400, 0, 0);
+
+  // Populate 1,200 background rocks + 2 overlapping rocks at indices 400 (64px) and 900 (48px) overlapping ship.
+  for (let i = 0; i < 1200; i++) {
+    if (i === 400) {
+      engine.spawnRock(64, engine.ship.x - 16, engine.ship.y + 16, 1, 0);
+    } else if (i === 900) {
+      engine.spawnRock(48, engine.ship.x - 8, engine.ship.y + 8, 2, 0);
+    } else {
+      engine.spawnRock(24, 10 + (i % 80), 30 + (i % 60), 0, 0);
+    }
+  }
+  const destroyedOrder = [];
+  const origDestroy = engine._destroyRock.bind(engine);
+  engine._destroyRock = (rock, awardScore, src) => {
+    destroyedOrder.push(rock.size);
+    return origDestroy(rock, awardScore, src);
+  };
+  const beforeLen = engine.rocks.length;
+  engine.stepTick();
+  // Grid path must process overlapping rocks in ascending index order: 400 (64px -> +3) then 900 (48px -> +2) => +3 net!
+  assert.deepEqual(destroyedOrder, [64, 48]);
+  assert.equal(engine.rocks.length, beforeLen + 3);
+  assert.equal(engine.score, 25 + 75);
+
+  // 3. Overflow / unbounded fallback parity: multi-screen x (>= 564) and custom size (overflow) both wrap/step cleanly.
+  const eFallback = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x9999) });
+  eFallback.startNewGame();
+  eFallback.rocks.length = 0;
+  eFallback.rocks.push({ kind: 'rock', size: 32, x: 1200, y: 200, vx: 5, vy: 0, frame: 1, spin: 0 });
+  assert.equal(eFallback._rockPool.hasUnboundedMotion, true);
+  eFallback.rocks.push({ kind: 'rock', size: 40, x: 10, y: 200, vx: 2, vy: 0, frame: 1, spin: 0 });
+  assert.ok(eFallback._rockPool.overflow !== null);
+  eFallback.stepTick();
+  assert.equal(eFallback.rocks[0].ix, 205); // 1200 + 5 = 1205 -> multi-screen wrapped to 205
+  assert.equal(eFallback.rocks[1].ix, 12);  // overflow custom size=40 stepped cleanly
+
+  // 4. Regression: diagonal corner-wrap bullet & fast bullet (vx=72) above ROCK_GRID_THRESHOLD must hit rocks cleanly.
+  const eCorner = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x1111) });
+  eCorner.startNewGame();
+  eCorner.rocks.length = 0;
+  eCorner.aliens.length = 0;
+  eCorner.bonuses.length = 0;
+  eCorner.tick = eCorner.respawnEndTick + 20;
+  eCorner.respawnEndTick = 0;
+  for (let i = 0; i < 60; i++) eCorner.spawnRock(24, 200, 200, 0, 0);
+  eCorner.spawnRock(64, 460, 400, 0, 0); // center (492, 368), r=28; wrapped bullet lands at (490, 395) -> dist 27.1 < 31
+  eCorner._spawnPlayerBullet(9, 6, -15, 15);
+  eCorner.stepTick();
+  assert.equal(eCorner.shotsHit, 1, 'diagonal corner wrap bullet must hit rock at opposite corner');
+
+  const eFast = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x2222) });
+  eFast.startNewGame();
+  eFast.rocks.length = 0;
+  eFast.aliens.length = 0;
+  eFast.bonuses.length = 0;
+  eFast.tick = eFast.respawnEndTick + 20;
+  eFast.respawnEndTick = 0;
+  for (let i = 0; i < 60; i++) eFast.spawnRock(24, 50, 50, 0, 0);
+  eFast.spawnRock(24, 250, 150, 0, 0);
+  eFast._spawnPlayerBullet(194, 138, 72, 0); // lands at (266, 138), dist 4px < 14px
+  eFast.stepTick();
+  assert.equal(eFast.shotsHit, 1, 'fast bullet (vx=72 > MAX_ENTITY_SPEED) must hit rock cleanly');
+
+  // 5. Regression: RockPool overflow cleanup on pop()/length truncation & length expansion dead-zeroing.
+  const ePool = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x3333) });
+  ePool.startNewGame();
+  ePool.rocks.length = 0;
+  ePool.rocks.push({ size: 40, x: 10, y: 20, frame: 1 });
+  const popped = ePool.rocks.pop();
+  assert.equal(popped.size, 40);
+  assert.equal(ePool._rockPool.overflow, null);
+  ePool.rocks.push({ size: 64, x: 100, y: 200, frame: 5 });
+  assert.equal(ePool.rocks[0].size, 64);
+  assert.equal(ePool.rocks[0].ix, 100);
+  assert.equal(ePool.rocks[0].frame, 5);
+
+  ePool.rocks.push({ size: 40, x: 15, y: 25, frame: 2 });
+  ePool.rocks.length = 1;
+  assert.equal(ePool._rockPool.overflow, null);
+  ePool.rocks.push({ size: 32, x: 50, y: 60, frame: 3 });
+  assert.equal(ePool.rocks[1].size, 32);
+  assert.equal(ePool.rocks[1].ix, 50);
+
+  ePool.rocks.length = 0;
+  ePool.rocks.length = 1;
+  assert.equal(ePool.rocks[0].dead, true);
+  assert.equal(ePool.rocks[0].x, 0);
+});
+
+
 
 
