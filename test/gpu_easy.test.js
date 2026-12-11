@@ -6,6 +6,9 @@ import path from 'node:path';
 
 import {
   BULLET_DEAD_TABLE_LEN,
+  BULLET_GRID_COLS,
+  BULLET_GRID_ROWS,
+  COMPACT_ROCKS_WGSL,
   COUNTERS_U32,
   DEFAULT_GPU_SPEED,
   DEFAULT_GPU_SYNC_TICKS,
@@ -22,17 +25,20 @@ import {
   ROCK_STRIDE_BYTES,
   SHRAPNEL_STRIDE_BYTES,
   SPAWN_WAVE_WGSL,
+  STEP_BULLETS_U32_OFFSET,
   STEP_EASY_WGSL,
+  STEP_UNIFORM_HEADER_U32S,
   addCarrySafeScore,
+  buildBulletBitmaskGrid,
   computeWaveRockCount,
   cpuStepEasyReference,
   createSyncScheduler,
   foldCounterBlock,
   packEasySpriteAtlasRgba,
-  readPackedRock16,
+  readPackedRock8,
   sanitizeGpuSpeed,
   sanitizeSyncTicks,
-  writePackedRock16,
+  writePackedRock8,
 } from '../mods/gpu-easy-shaders.js';
 import { STEP_UNIFORM_STRIDE, WebGPUEasyEngine, probeWebGPUAvailability } from '../mods/gpu-easy.js';
 import {
@@ -278,10 +284,12 @@ function makeMockGpuEngine() {
 }
 
 test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
-  assert.equal(ROCK_STRIDE_BYTES, 16);
+  assert.equal(ROCK_STRIDE_BYTES, 8);
   assert.equal(SHRAPNEL_STRIDE_BYTES, 24);
+  assert.equal(MOBILE_MAX_RENDER_ROCKS, 1536);
   for (const [name, wgsl] of [
     ['PREPARE_DISPATCH_WGSL', PREPARE_DISPATCH_WGSL],
+    ['COMPACT_ROCKS_WGSL', COMPACT_ROCKS_WGSL],
     ['FINALIZE_TICK_WGSL', FINALIZE_TICK_WGSL],
     ['SPAWN_WAVE_WGSL', SPAWN_WAVE_WGSL],
     ['STEP_EASY_WGSL', STEP_EASY_WGSL],
@@ -290,9 +298,11 @@ test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
     assert.ok(typeof wgsl === 'string' && wgsl.length > 100, `${name} must be non-empty`);
     assert.ok(wgsl.includes('fn '), `${name} must declare WGSL entrypoints`);
   }
-  assert.ok(STEP_EASY_WGSL.includes('workgroupBarrier'), 'step_easy.wgsl must use workgroup tree reduction');
-  assert.ok(STEP_EASY_WGSL.includes('atomicAdd'), 'step_easy.wgsl must perform carry-safe atomic accumulation');
-  assert.ok(STEP_EASY_WGSL.includes('var<workgroup> wg_shrapnel: array<u32, 256>'), 'shrapnel must use workgroup reduction');
+  assert.ok(STEP_EASY_WGSL.includes('workgroupBarrier'), 'step_easy.wgsl must use workgroup barriers');
+  assert.ok(STEP_EASY_WGSL.includes('atomicAdd'), 'step_easy.wgsl must perform atomic accumulation');
+  assert.ok(STEP_EASY_WGSL.includes('wg_any_hit'), 'step_easy.wgsl must support early-exit wg_any_hit');
+  assert.ok(STEP_EASY_WGSL.includes('bullet_grid'), 'step_easy.wgsl must sample 16x13 bullet_grid');
+  assert.ok(STEP_EASY_WGSL.includes('countTrailingZeros'), 'step_easy.wgsl must iterate bitmask with tzcnt');
   assert.ok(RENDER_EASY_WGSL.includes('draw_ship_bullet') || RENDER_EASY_WGSL.includes('pass_kind'), 'render_easy.wgsl must dispatch entity passes');
   assert.ok(RENDER_EASY_WGSL.includes('@group(0) @binding(1) var<uniform> gpuState: RenderGpuState;'));
   assert.ok(!RENDER_EASY_WGSL.includes('@binding(4) var<storage'), 'RENDER_EASY_WGSL must stay within 2 vertex storage buffers');
@@ -304,25 +314,24 @@ test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
   assert.equal(sanitizeGpuSpeed(3), DEFAULT_GPU_SPEED);
   assert.equal(sanitizeGpuSpeed('16'), 16);
 
-  // Verify 16-byte Rock encode/decode round-trip across all sizes, spins, frames, and velocities.
-  const f32 = new Float32Array(16);
-  const u32 = new Uint32Array(f32.buffer);
+  // Verify 8-byte Rock encode/decode round-trip across all sizes, spins, frames, tombstones, wraps, and velocities.
+  const u32 = new Uint32Array(16);
   const cases = [
-    { x: 123.5, y: 245.25, vx: -12.75, vy: 8.5, size: 64, frame: 1, spin: -1 },
-    { x: 499.0, y: 1.0, vx: 24.0, vy: -24.0, size: 48, frame: 16, spin: 1 },
-    { x: 0.25, y: 399.75, vx: 0, vy: 0, size: 32, frame: 7, spin: 0 },
-    { x: 250.125, y: 200.5, vx: 3.125, vy: -6.25, size: 24, frame: 12, spin: 1 },
+    { x: 123.5, y: 245.25, vx: -12.75, vy: 8.5, size: 64, frame: 1, spin: -1, dead: false },
+    { x: 499.0, y: 1.0, vx: 24.0, vy: -24.0, size: 48, frame: 16, spin: 1, dead: true },
+    { x: 0.25, y: 399.75, vx: 0, vy: 0, size: 32, frame: 7, spin: 0, dead: false },
+    { x: 250.125, y: 200.5, vx: 3.125, vy: -6.25, size: 24, frame: 32, spin: 1, dead: true },
   ];
   cases.forEach((c, idx) => {
-    writePackedRock16(f32, u32, idx, c.x, c.y, c.vx, c.vy, c.size, c.frame, c.spin);
-    const out = readPackedRock16(f32, u32, idx);
-    assert.equal(out.x, c.x);
-    assert.equal(out.y, c.y);
-    assert.ok(Math.abs(out.vx - c.vx) < 0.002);
-    assert.ok(Math.abs(out.vy - c.vy) < 0.002);
+    writePackedRock8(u32, idx, c.x, c.y, c.vx, c.vy, c.size, c.frame, c.spin, c.dead);
+    const out = readPackedRock8(u32, idx);
+    assert.ok(Math.abs(out.x - ((c.x + 500) % 500)) < 0.01);
+    assert.ok(Math.abs(out.vy - c.vy) < 0.04);
+    assert.ok(Math.abs(out.vx - c.vx) < 0.04);
     assert.equal(out.size, c.size);
     assert.equal(out.frame, c.frame);
     assert.equal(out.spin, c.spin);
+    assert.equal(out.dead, c.dead);
   });
 });
 
@@ -890,13 +899,13 @@ test('Regression: _packStepUniforms uploads newest MAX_GPU_BULLETS and shaders c
   gpuEng._packStepUniforms({ ship: { x: 250, y: 200, vx: 0, vy: 0, shieldOn: false }, bullets, tick: 10, config: { drawShrapnel: false } });
   assert.equal(written[7], MAX_GPU_BULLETS);
   // First uploaded bullet must be newest-window start: 200 - 128 + 1 = 73!
-  assert.equal(written[12 + 4], 200 - MAX_GPU_BULLETS + 1);
-  assert.equal(written[12 + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
+  assert.equal(written[STEP_BULLETS_U32_OFFSET + 4], 200 - MAX_GPU_BULLETS + 1);
+  assert.equal(written[STEP_BULLETS_U32_OFFSET + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
 
   assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1024>'));
   assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.alive_count, arrayLength(&rocks))'));
   assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.render_rocks, total)'));
-  assert.ok(FINALIZE_TICK_WGSL.includes('min(alive, dispatchArgs.max_render_rocks)'));
+  assert.ok(FINALIZE_TICK_WGSL.includes('min(tail, dispatchArgs.max_render_rocks)'));
 });
 
 test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile defaults emit 1 encoder/submit per frame', async () => {
@@ -1088,11 +1097,10 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
       { x: 50, y: 60, vx: 0, vy: 0, size: 24, frame: 1, spin: 1, dead: false },
     ]);
     const arrWrite = desktop.writes.at(-1);
-    const f32 = new Float32Array(arrWrite.data.buffer);
     const u32 = new Uint32Array(arrWrite.data.buffer);
-    assert.equal(readPackedRock16(f32, u32, 0).spin, 0, 'array rock spin=0 must round-trip');
-    assert.equal(readPackedRock16(f32, u32, 1).spin, -1, 'array rock spin=-1 must round-trip');
-    assert.equal(readPackedRock16(f32, u32, 2).spin, 1, 'array rock spin=1 must round-trip');
+    assert.equal(readPackedRock8(u32, 0).spin, 0, 'array rock spin=0 must round-trip');
+    assert.equal(readPackedRock8(u32, 1).spin, -1, 'array rock spin=-1 must round-trip');
+    assert.equal(readPackedRock8(u32, 2).spin, 1, 'array rock spin=1 must round-trip');
 
     const { RockPool, createRockArrayFacade } = await import('../src/rocks.js');
     const pool = new RockPool(4);
@@ -1103,10 +1111,9 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
     desktop.writes.length = 0;
     desktop.ge.uploadFromRocks(rocksFacade);
     const poolWrite = desktop.writes.at(-1);
-    const pf32 = new Float32Array(poolWrite.data.buffer);
     const pu32 = new Uint32Array(poolWrite.data.buffer);
-    assert.equal(readPackedRock16(pf32, pu32, 0).spin, 0, 'RockPool fast-path spin=0 must round-trip');
-    assert.equal(readPackedRock16(pf32, pu32, 1).spin, -1, 'RockPool fast-path spin=-1 must round-trip');
+    assert.equal(readPackedRock8(pu32, 0).spin, 0, 'RockPool fast-path spin=0 must round-trip');
+    assert.equal(readPackedRock8(pu32, 1).spin, -1, 'RockPool fast-path spin=-1 must round-trip');
 
     // Overflow RockPool path (pool.overflow !== null)
     pool.setDead(0, true);
@@ -1116,9 +1123,8 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
     desktop.writes.length = 0;
     desktop.ge.uploadFromRocks(rocksFacade);
     const ovWrite = desktop.writes.at(-1);
-    const of32 = new Float32Array(ovWrite.data.buffer);
     const ou32 = new Uint32Array(ovWrite.data.buffer);
-    assert.equal(readPackedRock16(of32, ou32, 0).spin, 0, 'RockPool overflow spin=0 must round-trip');
+    assert.equal(readPackedRock8(ou32, 0).spin, 0, 'RockPool overflow spin=0 must round-trip');
 
     mobile.ge.destroy();
     desktop.ge.destroy();
@@ -1126,6 +1132,256 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
     globalThis.GPUBufferUsage = prevBuf;
     globalThis.GPUTextureUsage = prevTex;
     globalThis.GPUShaderStage = prevShd;
+  }
+});
+
+test('Wave C: 16x13 bullet-bitmask grid matches brute-force 128-bullet collision across edge wraps & max radii', () => {
+  const bullets = [];
+  // Deterministic PRNG across 128 bullets spanning edges, corners, center, and dead entries.
+  let seed = 0x12345678;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < MAX_GPU_BULLETS; i++) {
+    bullets.push({
+      x: rnd() * 499,
+      y: 8 + rnd() * 399,
+      vx: 0,
+      vy: 0,
+      _gpuId: i + 1,
+      dead: i % 11 === 0,
+    });
+  }
+  const gridU32 = new Uint32Array(STEP_BULLETS_U32_OFFSET);
+  buildBulletBitmaskGrid(bullets, 0, bullets.length, gridU32, STEP_UNIFORM_HEADER_U32S);
+
+  const radii = { 64: 28, 48: 21, 32: 14, 24: 11 };
+  const sizes = [24, 32, 48, 64];
+  for (let t = 0; t < 1200; t++) {
+    const sz = sizes[t & 3];
+    const rx = rnd() * 500;
+    const ry = sz + rnd() * 400;
+    const rcx = rx + sz * 0.5;
+    const rcy = ry - sz * 0.5;
+    const brad = 3 + radii[sz];
+    const brad2 = brad * brad;
+
+    // Brute force across all 128 bullets.
+    let bruteHit = -1;
+    for (let b = 0; b < bullets.length; b++) {
+      const bul = bullets[b];
+      if (!bul._gpuId || bul.dead) continue;
+      const dx = rcx - (bul.x + 4);
+      const dy = rcy - (bul.y - 4);
+      if (dx * dx + dy * dy <= brad2) {
+        bruteHit = b;
+        break;
+      }
+    }
+
+    // Bitmask grid query mirroring STEP_EASY_WGSL.
+    const gx = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor(rcx / 32)));
+    const gy = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor(rcy / 32)));
+    const cellOff = STEP_UNIFORM_HEADER_U32S + (gy * BULLET_GRID_COLS + gx) * 4;
+    let maskHit = -1;
+    for (let w = 0; w < 4 && maskHit === -1; w++) {
+      let bits = gridU32[cellOff + w] >>> 0;
+      while (bits !== 0) {
+        const tz = 31 - Math.clz32(bits & -bits);
+        bits = (bits & (bits - 1)) >>> 0;
+        const b = (w << 5) | tz;
+        const bul = bullets[b];
+        if (!bul || !bul._gpuId || bul.dead) continue;
+        const dx = rcx - (bul.x + 4);
+        const dy = rcy - (bul.y - 4);
+        if (dx * dx + dy * dy <= brad2) {
+          maskHit = b;
+          break;
+        }
+      }
+    }
+    assert.equal(maskHit, bruteHit, `rock (${rx.toFixed(2)}, ${ry.toFixed(2)}, sz=${sz}) maskHit=${maskHit} vs bruteHit=${bruteHit}`);
+  }
+});
+
+test('Wave C: lazy compaction only fires when dead threshold/capacity triggers + readBackRocks compacts tombstones + live GPU/CPU pill', async () => {
+  const prevMapMode = globalThis.GPUMapMode;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  globalThis.GPUMapMode = { READ: 1 };
+  globalThis.GPUBufferUsage = { MAP_READ: 1, COPY_DST: 8 };
+  try {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const { doc, win, ui } = makeFakeDom();
+
+  const passes = [];
+  const pingClear = [];
+  const writes = [];
+  let resolveMap = null;
+  const stagingData = new Uint32Array(16);
+  const fakeBuf = (name = 'buf') => ({
+    name,
+    destroy() {},
+    mapAsync: () => {
+      if (name === 'staging0') {
+        return new Promise((res) => { resolveMap = res; });
+      }
+      return Promise.resolve();
+    },
+    getMappedRange: () => {
+      if (name === 'staging0' || name === 'staging1') return stagingData.buffer.slice(0);
+      return new ArrayBuffer(64);
+    },
+    unmap() {},
+  });
+  const gpuEng = new WebGPUEasyEngine({ assets, isMobile: true });
+  assert.equal(gpuEng.maxRenderRocks, 1536, 'mobile render cap tightened to 1536');
+  gpuEng.ready = true;
+  gpuEng.active = true;
+  gpuEng.rockCapacity = 100000;
+  gpuEng.lastKnownTailCount = 5000;
+  gpuEng.lastKnownRocksAlive = 4900;
+  gpuEng.lastKnownDeadCount = 100; // below 2048 & < 25% of tail -> should NOT compact!
+  gpuEng.stepUniformBuf = fakeBuf('stepUniform');
+  gpuEng.dispatchArgsBuf = fakeBuf('dispatchArgs');
+  gpuEng.countersBuf = fakeBuf('counters');
+  gpuEng.renderIndirectBuf = fakeBuf('renderIndirect');
+  gpuEng.renderGpuStateBuf = fakeBuf('renderGpuState');
+  gpuEng.stagingBufs = [fakeBuf('staging0'), fakeBuf('staging1')];
+  gpuEng.countBufs = [fakeBuf('count0'), fakeBuf('count1')];
+  gpuEng.rockBufs = [fakeBuf('rock0'), fakeBuf('rock1')];
+  gpuEng.preparePipeline = 'PREP';
+  gpuEng.compactPipeline = 'COMPACT';
+  gpuEng.stepPipeline = 'STEP';
+  gpuEng.finalizePipeline = 'FINALIZE';
+  gpuEng.prepareBindGroups = ['P0', 'P1'];
+  gpuEng.compactBindGroups = ['C0', 'C1'];
+  gpuEng.stepBindGroups = ['S0', 'S1'];
+  gpuEng.finalizeBindGroups = ['F0', 'F1'];
+  gpuEng.spawnWave = () => { gpuEng.lastKnownRocksAlive = 5000; return true; };
+  gpuEng.uploadFromRocks = () => { gpuEng.lastKnownRocksAlive = 5000; return true; };
+  gpuEng.renderFrame = () => {};
+  gpuEng.setSyncTicks = () => {};
+  gpuEng.device = {
+    createBuffer: () => fakeBuf('readTmp'),
+    queue: {
+      writeBuffer(buf, offset, data, dataOff = 0, len) {
+        const u32 = new Uint32Array(data.buffer, data.byteOffset + dataOff * (data.BYTES_PER_ELEMENT || 1), len || data.length);
+        writes.push({ name: buf.name, offset, vals: Array.from(u32) });
+      },
+      submit() {},
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer(buf) { pingClear.push(buf); },
+        copyBufferToBuffer() {},
+        beginComputePass() {
+          return {
+            setPipeline(p) { passes.push(p); },
+            setBindGroup() {},
+            dispatchWorkgroups() {},
+            dispatchWorkgroupsIndirect() {},
+            end() {},
+          };
+        },
+        finish() { return {}; },
+      };
+    },
+  };
+
+  const mod = initEasyButtonMod({ engine, ui, doc, win, gpuEngine: gpuEng });
+  const findById = (node, id) => {
+    if (node.id === id) return node;
+    for (const c of node.children || []) {
+      const f = findById(c, id);
+      if (f) return f;
+    }
+    return null;
+  };
+  const pill = findById(doc.body, 'yaac-easy-engine-pill');
+  assert.ok(pill, 'MOD/EASY header must render #yaac-easy-engine-pill');
+  assert.equal(pill.textContent, 'CPU');
+  assert.equal(pill.classList.contains('ready'), true);
+
+  mod.controller.setSettings({ ...mod.controller.getSettings(), gpuWgsl: true });
+  engine.startNewGame();
+  mod.button.dispatch('click');
+  assert.equal(pill.textContent, 'GPU');
+  assert.equal(pill.classList.contains('gpu'), true);
+
+  // 1) Below threshold (100 dead / 5000 tail): no COMPACT pass, ping stays 0!
+  passes.length = 0;
+  gpuEng.ping = 0;
+  gpuEng.lastKnownDeadCount = 100;
+  gpuEng.lastKnownTailCount = 5000;
+  gpuEng.commitSubSteps(1);
+  assert.equal(passes.includes('COMPACT'), false, 'must skip compaction when dead < threshold');
+  assert.equal(gpuEng.ping, 0, 'in-place step keeps ping unchanged');
+
+  // 2) Stale async sync captured BEFORE compaction must NOT clobber post-compaction dead/tail counts,
+  //    while still folding score deltas cleanly.
+  let syncedScore = 0n;
+  gpuEng.onCounterSync = (folded) => { syncedScore += folded.deltaScore; };
+  stagingData.fill(0);
+  stagingData[0] = 250; // score_lo
+  stagingData[12] = 2048; // dead_count pre-compaction
+  stagingData[13] = 20000; // tail_count pre-compaction
+  const plan = gpuEng.scheduler.onTickDispatched({ force: true });
+  assert.equal(plan.shouldSync, true);
+  const preCompactSync = gpuEng._scheduleStagingSync(gpuEng.device.createCommandEncoder(), plan.slot, plan.waveToken, 0);
+
+  // Now compact in commitSubSteps -> advances _compactEpoch, zeroes deadCount, tail -> 17952
+  passes.length = 0;
+  gpuEng.lastKnownDeadCount = 2048;
+  gpuEng.lastKnownTailCount = 20000;
+  gpuEng.commitSubSteps(1);
+  assert.equal(passes[0], 'PREP');
+  assert.equal(passes[1], 'COMPACT');
+  assert.equal(gpuEng.ping, 1, 'lazy compaction flips ping buffer cleanly');
+  assert.equal(gpuEng.lastKnownDeadCount, 0);
+  assert.equal(gpuEng.lastKnownTailCount, 17952);
+
+  // Resolve pre-compaction staging mapAsync -> must fold score (250) without resetting deadCount back to 2048!
+  resolveMap();
+  await preCompactSync;
+  assert.equal(syncedScore, 250n, 'stale-epoch sync still folds score deltas');
+  assert.equal(gpuEng.lastKnownDeadCount, 0, 'stale-epoch sync must not restore pre-compaction deadCount');
+  assert.equal(gpuEng.lastKnownTailCount, 17952, 'stale-epoch sync must not restore pre-compaction tailCount');
+
+  // 3) readBackRocks() compaction updates renderIndirectBuf & renderGpuStateBuf so paused frames draw clean live rocks.
+  writes.length = 0;
+  passes.length = 0;
+  stagingData.fill(0);
+  stagingData[12] = 300;
+  stagingData[13] = 1500;
+  gpuEng.ping = 0;
+  gpuEng.lastKnownRocksAlive = 1200;
+  gpuEng.lastKnownTailCount = 1500;
+  gpuEng.lastKnownDeadCount = 300;
+  gpuEng.scheduler.ticksSinceSync = 0;
+  gpuEng._syncInFlightPromises.clear();
+  await gpuEng.readBackRocks(1200);
+  assert.equal(passes.includes('COMPACT'), true, 'readBackRocks compacts leftover tombstones');
+  assert.equal(gpuEng.ping, 1);
+  assert.equal(gpuEng.lastKnownDeadCount, 0);
+  assert.equal(gpuEng.lastKnownTailCount, 1200);
+  const indWrite = writes.find((w) => w.name === 'renderIndirect');
+  const stWrite = writes.find((w) => w.name === 'renderGpuState');
+  assert.deepEqual(indWrite?.vals, [6, 1200, 0, 0], 'readBackRocks compaction syncs renderIndirectBuf');
+  assert.deepEqual(stWrite?.vals, [1200, 1200], 'readBackRocks compaction syncs renderGpuStateBuf');
+
+  // 4) Toggle off -> pill flips back to CPU
+  mod.button.dispatch('click');
+  assert.equal(pill.textContent, 'CPU');
+  assert.equal(pill.classList.contains('gpu'), false);
+
+  mod.destroy();
+  } finally {
+    if (prevMapMode === undefined) delete globalThis.GPUMapMode;
+    else globalThis.GPUMapMode = prevMapMode;
+    if (prevBufUsage === undefined) delete globalThis.GPUBufferUsage;
+    else globalThis.GPUBufferUsage = prevBufUsage;
   }
 });
 

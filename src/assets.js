@@ -13,6 +13,7 @@ import {
   DEFAULTS,
 } from './constants.js';
 import { ROCK_PACK_BIAS } from './rocks.js';
+import { isWasmSimdEnabled, WASM_VIS_OUT_CAP } from './wasm_simd.js';
 
 const TILE8_SPAN_ROWS = [4, 5, 7, 9];
 const ROCK_SIZES = [24, 32, 48, 64];
@@ -263,6 +264,7 @@ export class IndexedFramebuffer {
     this._seenRocks = new Uint32Array(131072);
     this._uncovered = width * height;
     this._t8orActive = false;
+    this._t8orClearedCount = 0;
     if (this._tile8Words === 2 && width <= 512 && height <= 512) {
       this._m8Lo = new Uint32Array(4096);
       this._m8Hi = new Uint32Array(4096);
@@ -503,6 +505,7 @@ export class IndexedFramebuffer {
   }
 
   _onTile8Cleared(ty8, wordIdx) {
+    this._t8orClearedCount++;
     const rBase = ty8 + 16;
     const t8p = wordIdx === 0 ? this._t8p0 : this._t8p1;
     t8p[rBase] = this._tile8Mask[ty8 * 2 + wordIdx];
@@ -538,6 +541,58 @@ export class IndexedFramebuffer {
       this._syncT8OrAll();
       this._t8orActive = true;
       const packed = pool.packed;
+      const ws = pool._wasmScratch;
+      if (ws && pool._wasmInst && pool._wasmInst.exports.scanVisibleRocks && isWasmSimdEnabled()) {
+        if (ws.initFb !== this) {
+          ws.m8Lo.set(this._m8Lo);
+          ws.m8Hi.set(this._m8Hi);
+          ws.initFb = this;
+        }
+        ws.t8or0.set(this._t8or0);
+        ws.t8or1.set(this._t8or1);
+        ws.seen.fill(0);
+        const so = pool._wasmScratchOffsets;
+        const pPtr = pool._wasmOffsets.packed;
+        const visOut = ws.visOut;
+        const visMeta = ws.visMeta;
+        const scanFn = pool._wasmInst.exports.scanVisibleRocks;
+        let cursor = count - 1;
+        while (cursor >= 0 && this._uncovered > 0) {
+          const prevCleared = this._t8orClearedCount;
+          const visCount = scanFn(
+            pPtr, cursor, so.m8Lo, so.m8Hi, so.t8or0, so.t8or1, so.seen, so.visOut, WASM_VIS_OUT_CAP, so.visMeta
+          );
+          cursor = visMeta[0];
+          for (let k = 0; k < visCount; k++) {
+            const p = packed[visOut[k]];
+            const ix = ((p >>> 10) & 1023) - ROCK_PACK_BIAS;
+            const iy = (p & 1023) - ROCK_PACK_BIAS;
+            const sc = (p >>> 20) & 3;
+            const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+            const top = iy - sz + 1;
+            if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+            const x0 = ix < 0 ? 0 : ix;
+            const y0 = top < 0 ? 0 : top;
+            const x1 = ix + sz > fbW ? fbW : ix + sz;
+            const y1 = iy + 1 > fbH ? fbH : iy + 1;
+            if (!this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+
+            const f = ((p >>> 22) & 31) + 1;
+            const sheet = sc === 0 ? set24 : (sc === 1 ? set32 : (sc === 2 ? set48 : set64));
+            const sprite = sheet ? sheet[f] : null;
+            if (!sprite) continue;
+            this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+            if (this._uncovered === 0) break;
+          }
+          if (cursor >= 0 && this._uncovered > 0 && this._t8orClearedCount !== prevCleared) {
+            ws.t8or0.set(this._t8or0);
+            ws.t8or1.set(this._t8or1);
+          }
+        }
+        this._t8orActive = false;
+        return;
+      }
+
       const m8Lo = this._m8Lo;
       const m8Hi = this._m8Hi;
       const t8or0 = this._t8or0;

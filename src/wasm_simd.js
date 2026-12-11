@@ -86,13 +86,17 @@ const SIMD_PROBE_BYTES = new Uint8Array([
 ]);
 
 // Build static WASM module importing `env.mem` (min 1 page) and exporting:
-// `stepRocksSimd(xPtr, yPtr, vxPtr, vyPtr, pPtr, len) -> anyDead (0|1)`
+// - `stepRocksSimd(xPtr, yPtr, vxPtr, vyPtr, pPtr, len) -> anyDead (0|1)`
+// - `scanActiveRockGrid(pPtr, xPtr, yPtr, startIdx, activeXMask, activeYMask, activeMaskPtr, outPairsPtr, outCap, outMetaPtr) -> hits`
+// - `scanVisibleRocks(pPtr, startIdx, m8LoPtr, m8HiPtr, t8or0Ptr, t8or1Ptr, seenPtr, outIdxPtr, outCap, outMetaPtr) -> visCount`
 function buildRockSimdWasmBytes() {
   // Type 0: (xPtr, yPtr, vxPtr, vyPtr, pPtr, len) -> i32
   // Type 1: (xPtr, yPtr, vxPtr, vyPtr, pPtr, idx) -> i32 (1 if dead, 0 if alive)
+  // Type 2: 10 x i32 -> i32 (used by scanActiveRockGrid & scanVisibleRocks)
   const types = [
     [0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
     [0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
+    [0x60, 10, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
   ];
 
   // Function 1 (internal helper): stepOneScalar(xPtr, yPtr, vxPtr, vyPtr, pPtr, idx) -> isDead
@@ -281,16 +285,212 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
+  // Function 2 (exported): scanActiveRockGrid(pPtr, xPtr, yPtr, startIdx, axMask, ayMask, aMaskPtr, outPairsPtr, outCap, outMetaPtr) -> hits
+  // Locals: 10=j, 11=hits, 12=p, 13=ix128, 14=iy128, 15=gx, 16=gy, 17=outPtr (i32)
+  //         18=half, 19=cx, 20=cy (f64)
+  const scanActiveRockGridBody = [
+    2,
+    8, 0x7f, // locals 10..17: i32
+    3, 0x7c, // locals 18..20: f64
+    // j = startIdx; hits = 0
+    ...lg(3), ...ls(10),
+    ...ic(0), ...ls(11),
+
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(10), ...ic(0), 0x48, 0x0d, 1, // if (j < 0) br outer
+
+    // 4-rock dead skip when j >= 3
+    ...lg(10), ...ic(3), 0x4e,
+    0x04, 0x40,
+      ...lg(0), ...lg(10), ...ic(3), 0x6b, ...ic(2), 0x74, 0x6a,
+      0xfd, 0x00, 0x02, 0x00, // v128.load align=2
+      0xfd, 0xa4, 0x01,       // i32x4.bitmask
+      ...ic(15), 0x46,        // == 15 (all 4 dead)
+      0x04, 0x40,
+        ...lg(10), ...ic(4), 0x6b, ...ls(10),
+        0x0c, 2, // br top
+      0x0b,
+    0x0b,
+
+    // p = pPtr[j]
+    ...lg(0), ...lg(10), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(12),
+    ...ic(0), 0x4e, // p >= 0
+    0x04, 0x40,
+      0x02, 0x40, // block skip
+        // ix128 = (p >>> 10) & 1023
+        ...lg(12), ...ic(10), 0x76, ...ic(1023), 0x71, ...lt(13),
+        ...ic(128), 0x4e,
+        ...lg(13), ...ic(640), 0x48,
+        0x71, // (ix128 >= 128) & (ix128 < 640)
+        0x04, 0x40,
+          ...lg(4), ...lg(13), ...ic(128), 0x6b, ...ic(4), 0x75, 0x76,
+          ...ic(7), 0x71, 0x45, 0x0d, 1,
+        0x0b,
+
+        // iy128 = p & 1023
+        ...lg(12), ...ic(1023), 0x71, ...lt(14),
+        ...ic(128), 0x4e,
+        ...lg(14), ...ic(640), 0x48,
+        0x71,
+        0x04, 0x40,
+          ...lg(5), ...lg(14), ...ic(128), 0x6b, ...ic(4), 0x75, 0x76,
+          ...ic(31), 0x71, 0x45, 0x0d, 1,
+        0x0b,
+
+        // half = f64((0x2018100c >>> (((p >>> 20) & 3) << 3)) & 255)
+        ...ic(0x2018100c),
+        ...lg(12), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74,
+        0x76, ...ic(255), 0x71, 0xb7, ...ls(18),
+
+        // cx = xArr[j] + half; cy = yArr[j] - half
+        ...lg(1), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00, ...lg(18), 0xa0, ...lt(19),
+        ...fc(0.0), 0x63,
+        0x04, 0x7f,
+          ...ic(0),
+        0x05,
+          ...lg(19), ...fc(512.0), 0x66,
+          0x04, 0x7f,
+            ...ic(31),
+          0x05,
+            ...lg(19), 0xfc, 0x02, ...ic(4), 0x75,
+          0x0b,
+        0x0b,
+        ...ls(15),
+
+        ...lg(2), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00, ...lg(18), 0xa1, ...lt(20),
+        ...fc(0.0), 0x63,
+        0x04, 0x7f,
+          ...ic(0),
+        0x05,
+          ...lg(20), ...fc(416.0), 0x66,
+          0x04, 0x7f,
+            ...ic(25),
+          0x05,
+            ...lg(20), 0xfc, 0x02, ...ic(4), 0x75,
+          0x0b,
+        0x0b,
+        ...ls(16),
+
+        // if (((aMaskPtr[gy] >>> gx) & 1) == 0) br skip
+        ...lg(6), ...lg(16), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+        ...lg(15), 0x76, ...ic(1), 0x71, 0x45, 0x0d, 0,
+
+        // if (hits >= outCap) { outMeta[0] = j; return hits; }
+        ...lg(11), ...lg(8), 0x4e,
+        0x04, 0x40,
+          ...lg(9), ...lg(10), 0x36, 0x02, 0x00,
+          ...lg(11), 0x0f,
+        0x0b,
+
+        // outPairs[hits*2] = j; outPairs[hits*2+1] = (gy << 5) + gx; hits++
+        ...lg(7), ...lg(11), ...ic(3), 0x74, 0x6a, ...lt(17),
+        ...lg(10), 0x36, 0x02, 0x00,
+        ...lg(17), ...lg(16), ...ic(5), 0x74, ...lg(15), 0x6a, 0x36, 0x02, 0x04,
+        ...lg(11), ...ic(1), 0x6a, ...ls(11),
+      0x0b,
+    0x0b,
+
+    ...lg(10), ...ic(1), 0x6b, ...ls(10),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    ...lg(9), ...ic(-1), 0x36, 0x02, 0x00,
+    ...lg(11),
+    0x0b,
+  ];
+
+  // Function 3 (exported): scanVisibleRocks(pPtr, startIdx, m8LoPtr, m8HiPtr, t8or0Ptr, t8or1Ptr, seenPtr, outIdxPtr, outCap, outMetaPtr) -> visCount
+  // Locals: 10=i, 11=visCount, 12=p, 13=xKey, 14=off4, 15=key, 16=slotPtr (i32)
+  const scanVisibleRocksBody = [
+    1,
+    7, 0x7f, // locals 10..16: i32
+    ...lg(1), ...ls(10),
+    ...ic(0), ...ls(11),
+
+    0x02, 0x40,
+    0x03, 0x40,
+    ...lg(10), ...ic(0), 0x48, 0x0d, 1, // if (i < 0) br outer
+
+    // 4-rock dead skip when i >= 3
+    ...lg(10), ...ic(3), 0x4e,
+    0x04, 0x40,
+      ...lg(0), ...lg(10), ...ic(3), 0x6b, ...ic(2), 0x74, 0x6a,
+      0xfd, 0x00, 0x02, 0x00, // v128.load align=2
+      0xfd, 0xa4, 0x01,       // i32x4.bitmask
+      ...ic(15), 0x46,
+      0x04, 0x40,
+        ...lg(10), ...ic(4), 0x6b, ...ls(10),
+        0x0c, 2,
+      0x0b,
+    0x0b,
+
+    // p = pPtr[i]
+    ...lg(0), ...lg(10), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(12),
+    ...ic(0), 0x4e, // p >= 0
+    0x04, 0x40,
+      // xKey = ((p >>> 10) & 4095) << 2
+      ...lg(12), ...ic(10), 0x76, ...ic(4095), 0x71, ...ic(2), 0x74, ...ls(13),
+      // off4 = (((p & 1023) >> 3) | ((p >>> 13) & 0x180)) << 2
+      ...lg(12), ...ic(1023), 0x71, ...ic(3), 0x75,
+      ...lg(12), ...ic(13), 0x76, ...ic(0x180), 0x71,
+      0x72, ...ic(2), 0x74, ...lt(14),
+
+      // ((t8or0[ty] & m8Lo[xKey]) | (t8or1[ty] & m8Hi[xKey])) != 0
+      ...lg(4), 0x6a, 0x28, 0x02, 0x00,
+      ...lg(2), ...lg(13), 0x6a, 0x28, 0x02, 0x00, 0x71,
+      ...lg(5), ...lg(14), 0x6a, 0x28, 0x02, 0x00,
+      ...lg(3), ...lg(13), 0x6a, 0x28, 0x02, 0x00, 0x71,
+      0x72,
+      0x04, 0x40,
+        // key = (p & 0x07ffffff) | 0x08000000
+        ...lg(12), ...ic(0x07ffffff), 0x71, ...ic(0x08000000), 0x72, ...ls(15),
+        // slotPtr = seenPtr + (((key * 2654435761) >>> 15) << 2)
+        ...lg(6),
+        ...lg(15), ...ic(-1640531535), 0x6c, ...ic(15), 0x76, ...ic(2), 0x74,
+        0x6a, ...lt(16),
+        0x28, 0x02, 0x00, ...lg(15), 0x47, // seen[slot] != key
+        0x04, 0x40,
+          ...lg(16), ...lg(15), 0x36, 0x02, 0x00,
+          ...lg(7), ...lg(11), ...ic(2), 0x74, 0x6a, ...lg(10), 0x36, 0x02, 0x00,
+          ...lg(11), ...ic(1), 0x6a, ...lt(11),
+          ...lg(8), 0x4e, // visCount >= outCap
+          0x04, 0x40,
+            ...lg(9), ...lg(10), ...ic(1), 0x6b, 0x36, 0x02, 0x00, // outMeta[0] = i - 1
+            ...lg(11), 0x0f,
+          0x0b,
+        0x0b,
+      0x0b,
+    0x0b,
+
+    ...lg(10), ...ic(1), 0x6b, ...ls(10),
+    0x0c, 0,
+    0x0b,
+    0x0b,
+
+    ...lg(9), ...ic(-1), 0x36, 0x02, 0x00, // outMeta[0] = -1
+    ...lg(11),
+    0x0b,
+  ];
+
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...section(1, [types.length, ...types.flat()]),
     ...section(2, [1, ...asciiStr('env'), ...asciiStr('mem'), 0x02, 0x00, 0x01]),
-    ...section(3, [2, 0, 1]),
-    ...section(7, [1, ...asciiStr('stepRocksSimd'), 0x00, 0]),
+    ...section(3, [4, 0, 1, 2, 2]),
+    ...section(7, [
+      3,
+      ...asciiStr('stepRocksSimd'), 0x00, 0,
+      ...asciiStr('scanActiveRockGrid'), 0x00, 2,
+      ...asciiStr('scanVisibleRocks'), 0x00, 3,
+    ]),
     ...section(10, [
-      2,
+      4,
       ...lebU32(simdStepBody.length), ...simdStepBody,
       ...lebU32(scalarStepBody.length), ...scalarStepBody,
+      ...lebU32(scanActiveRockGridBody.length), ...scanActiveRockGridBody,
+      ...lebU32(scanVisibleRocksBody.length), ...scanVisibleRocksBody,
     ]),
   ]);
 }
@@ -328,8 +528,11 @@ function getCompiledRockModule() {
   return cachedModule;
 }
 
+export const WASM_GRID_PAIR_CAP = 16384;
+export const WASM_VIS_OUT_CAP = 512;
+
 // Allocate 16-byte-aligned SoA buffers inside a dedicated WebAssembly.Memory for zero-copy
-// SIMD stepping. Returns null if WASM SIMD is disabled/unsupported or memory allocation fails.
+// SIMD stepping and (for cap >= 1024) WASM scratch buffers for grid collision + occlusion scans.
 export function allocRockPoolMemory(cap) {
   if (!isWasmSimdEnabled()) return null;
   const mod = getCompiledRockModule();
@@ -345,13 +548,29 @@ export function allocRockPoolMemory(cap) {
     vy: f64BytesLen * 3,
     packed: f64BytesLen * 4,
   };
-  const totalBytes = offsets.packed + pBytesLen;
+  let totalBytes = offsets.packed + pBytesLen;
+  let scratchOffsets = null;
+  if (cap >= 1024) {
+    const base = align16(totalBytes);
+    scratchOffsets = {
+      m8Lo: base,                                  // 4096 * 4 = 16384
+      m8Hi: base + 16384,                          // 4096 * 4 = 16384
+      t8or0: base + 32768,                         // 512 * 4 = 2048
+      t8or1: base + 34816,                         // 512 * 4 = 2048
+      seen: base + 36864,                          // 131072 * 4 = 524288
+      visOut: base + 561152,                       // 1024 * 4 = 4096
+      visMeta: base + 565248,                      // 16
+      activeMask: base + 565264,                   // 32 * 4 = 128
+      gridPairs: base + 565392,                    // WASM_GRID_PAIR_CAP * 2 * 4 = 131072
+    };
+    totalBytes = scratchOffsets.gridPairs + WASM_GRID_PAIR_CAP * 8;
+  }
   const pages = Math.max(1, (totalBytes + 65535) >>> 16);
 
   try {
     const memory = new WebAssembly.Memory({ initial: pages });
     const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
-    return { memory, inst, offsets };
+    return { memory, inst, offsets, scratchOffsets };
   } catch {
     return null;
   }

@@ -1024,6 +1024,32 @@ const EASY_CSS = `
   font-weight: 700;
   letter-spacing: 0.3px;
 }
+.yaac-easy-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.yaac-easy-engine-pill {
+  font-size: 7.5px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 2px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  background: #2b2b42;
+  color: #dcdcf0;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+}
+.yaac-easy-engine-pill.ready {
+  background: #1c3a5e;
+  color: #bfe0ff;
+  border-color: #6ab0ff;
+}
+.yaac-easy-engine-pill.gpu {
+  background: #005800;
+  color: #80ff98;
+  border-color: #30ff60;
+}
 .yaac-easy-dock.active .yaac-easy-header {
   background: #800000;
 }
@@ -1344,9 +1370,17 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
   header.className = 'yaac-easy-header';
   const title = d.createElement('span');
   title.textContent = 'MOD';
+  const hdrRight = d.createElement('span');
+  hdrRight.className = 'yaac-easy-header-right';
+  const enginePill = d.createElement('span');
+  enginePill.id = 'yaac-easy-engine-pill';
+  enginePill.className = 'yaac-easy-engine-pill';
+  enginePill.textContent = 'CPU';
+  enginePill.title = 'Active compute engine: CPU';
   const led = d.createElement('span');
   led.className = 'yaac-easy-led';
-  header.append(title, led);
+  hdrRight.append(enginePill, led);
+  header.append(title, hdrRight);
 
   const well = d.createElement('div');
   well.className = 'yaac-easy-well';
@@ -1535,6 +1569,14 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
     gpuStatusEl.classList.toggle('active', Boolean(info.active));
     gpuStatusEl.classList.toggle('fallback', Boolean(!info.ready && !info.active && /fallback|unavailable|lost|no webgpu/i.test(text)));
     gpuCheckbox.disabled = !info.ready && !info.active;
+    const isGpuActive = Boolean(info.active);
+    const simdReady = Boolean(engine?._rockPool?.wasmSimdReady);
+    enginePill.textContent = isGpuActive ? 'GPU' : 'CPU';
+    enginePill.classList.toggle('gpu', isGpuActive);
+    enginePill.classList.toggle('ready', !isGpuActive && Boolean(info.ready));
+    enginePill.title = isGpuActive
+      ? `Active compute engine: GPU (${text || 'WebGPU WGSL'})`
+      : `Active compute engine: CPU (${simdReady ? 'WASM SIMD' : 'JS'}${info.ready ? ' — WebGPU ready' : ''})`;
   };
 
   const ctrl = createEasyController({

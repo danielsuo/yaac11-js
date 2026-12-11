@@ -24,7 +24,7 @@ import {
 } from './constants.js';
 import { IndexedFramebuffer } from './assets.js';
 import { DEFAULT_PARTICLE_CAPS, VisualParticlePool } from './particles.js';
-import { isWasmSimdEnabled } from './wasm_simd.js';
+import { isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
 import {
   RockPool,
   ROCK_PACK_BIAS,
@@ -1502,6 +1502,34 @@ export class YaacEngine {
       activeXMask >>>= 0;
       activeYMask >>>= 0;
       if (activeXMask !== 0) {
+        const ws = pool._wasmScratch;
+        if (ws && pool._wasmInst && pool._wasmInst.exports.scanActiveRockGrid && isWasmSimdEnabled()) {
+          ws.activeMask.set(activeMask);
+          const so = pool._wasmScratchOffsets;
+          const o = pool._wasmOffsets;
+          const pairs = ws.gridPairs;
+          const visMeta = ws.visMeta;
+          const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
+          let cursor = count - 1;
+          while (cursor >= 0) {
+            const hits = scanFn(
+              o.packed, o.x, o.y, cursor, activeXMask, activeYMask, so.activeMask, so.gridPairs, WASM_GRID_PAIR_CAP, so.visMeta
+            );
+            cursor = visMeta[0];
+            for (let k = 0; k < hits; k++) {
+              const j = pairs[k * 2];
+              const cell = pairs[k * 2 + 1];
+              next[j] = head[cell];
+              head[cell] = j;
+            }
+          }
+          this._rockGridValid = true;
+          this._rockGridCount = count;
+          this._rockGridMaxR = 28;
+          this._rockGridHasActiveMask = true;
+          this._rockGridActiveMask.set(activeMask);
+          return;
+        }
         for (let j = count - 1; j >= 0; j--) {
           const p = packed[j];
           if (p < 0) continue;
@@ -2209,11 +2237,7 @@ export class YaacEngine {
       let shipKilledRock = false;
 
       if (rockCount >= ROCK_GRID_THRESHOLD && this._rockGridValid) {
-        if (this._rockGridCount > rockCount) {
-          this._buildRockGrid(rockCount, false);
-        } else if (this._rockGridCount < rockCount) {
-          this._appendRocksToGrid(this._rockGridCount, rockCount);
-        }
+        let directWasmShipHits = false;
         const margin = this._rockGridMaxR + sr + 1;
         const xMin = sx - margin;
         const xMax = sx + margin;
@@ -2223,39 +2247,88 @@ export class YaacEngine {
         const gx1 = xMax < 0 ? 0 : (xMax >= 512 ? 31 : ((xMax | 0) >> 4));
         const gy0 = yMin < 0 ? 0 : (yMin >= 416 ? 25 : ((yMin | 0) >> 4));
         const gy1 = yMax < 0 ? 0 : (yMax >= 416 ? 25 : ((yMax | 0) >> 4));
-        if (this._rockGridHasActiveMask) {
-          const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
-          const covered = this._rockGridActiveMask;
-          let allCovered = true;
-          for (let gy = gy0; gy <= gy1; gy++) {
-            if (((covered[gy] & rowBits) >>> 0) !== rowBits) {
-              allCovered = false;
-              break;
-            }
-          }
-          if (!allCovered) this._buildRockGrid(rockCount, false);
-        }
-        const head = this._rockGridHead;
-        const next = this._rockNext;
         const hits = this._shipRockHits;
         hits.length = 0;
-        for (let gy = gy0; gy <= gy1; gy++) {
-          const rowBase = gy * ROCK_GRID_COLS;
-          for (let gx = gx0; gx <= gx1; gx++) {
-            let j = head[rowBase + gx];
-            while (j !== -1) {
-              if (noOverflow ? packed[j] >= 0 : !pool.isDead(j)) {
-                const sz = noOverflow ? unpackRockSize(packed[j]) : pool.getSize(j);
-                const dx = sx - (xArr[j] + sz * 0.5);
-                const dy = sy - (yArr[j] - sz * 0.5);
-                const r = sr + rockRadius(sz);
-                if (dx * dx + dy * dy < r * r) hits.push(j);
+
+        if (this._rockGridCount > rockCount) {
+          this._buildRockGrid(rockCount, false);
+        } else {
+          let allCovered = true;
+          if (this._rockGridHasActiveMask) {
+            const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
+            const covered = this._rockGridActiveMask;
+            for (let gy = gy0; gy <= gy1; gy++) {
+              if (((covered[gy] & rowBits) >>> 0) !== rowBits) {
+                allCovered = false;
+                break;
               }
-              j = next[j];
             }
           }
+          if (!allCovered) {
+            const ws = pool._wasmScratch;
+            if (ws && noOverflow && pool.maxSize <= 64 && pool._wasmInst?.exports.scanActiveRockGrid && isWasmSimdEnabled()) {
+              const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
+              ws.activeMask.fill(0);
+              let ayMask = 0;
+              for (let gy = gy0; gy <= gy1; gy++) {
+                ws.activeMask[gy] = rowBits;
+                ayMask |= 1 << (gy + 4);
+              }
+              const so = pool._wasmScratchOffsets;
+              const o = pool._wasmOffsets;
+              const pairs = ws.gridPairs;
+              const visMeta = ws.visMeta;
+              const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
+              let cursor = rockCount - 1;
+              let multiChunk = false;
+              while (cursor >= 0) {
+                const nHits = scanFn(
+                  o.packed, o.x, o.y, cursor, rowBits >>> 0, ayMask >>> 0, so.activeMask, so.gridPairs, WASM_GRID_PAIR_CAP, so.visMeta
+                );
+                cursor = visMeta[0];
+                if (cursor >= 0) multiChunk = true;
+                for (let k = nHits - 1; k >= 0; k--) {
+                  const j = pairs[k * 2];
+                  if (packed[j] >= 0) {
+                    const sz = unpackRockSize(packed[j]);
+                    const dx = sx - (xArr[j] + sz * 0.5);
+                    const dy = sy - (yArr[j] - sz * 0.5);
+                    const r = sr + rockRadius(sz);
+                    if (dx * dx + dy * dy < r * r) hits.push(j);
+                  }
+                }
+              }
+              if (multiChunk && hits.length > 1) hits.sort((a, b) => a - b);
+              directWasmShipHits = true;
+            }
+            if (!directWasmShipHits) {
+              this._buildRockGrid(rockCount, false);
+            }
+          } else if (this._rockGridCount < rockCount) {
+            this._appendRocksToGrid(this._rockGridCount, rockCount);
+          }
         }
-        if (hits.length > 1) hits.sort((a, b) => a - b);
+        if (!directWasmShipHits) {
+          const head = this._rockGridHead;
+          const next = this._rockNext;
+          for (let gy = gy0; gy <= gy1; gy++) {
+            const rowBase = gy * ROCK_GRID_COLS;
+            for (let gx = gx0; gx <= gx1; gx++) {
+              let j = head[rowBase + gx];
+              while (j !== -1) {
+                if (noOverflow ? packed[j] >= 0 : !pool.isDead(j)) {
+                  const sz = noOverflow ? unpackRockSize(packed[j]) : pool.getSize(j);
+                  const dx = sx - (xArr[j] + sz * 0.5);
+                  const dy = sy - (yArr[j] - sz * 0.5);
+                  const r = sr + rockRadius(sz);
+                  if (dx * dx + dy * dy < r * r) hits.push(j);
+                }
+                j = next[j];
+              }
+            }
+          }
+          if (hits.length > 1) hits.sort((a, b) => a - b);
+        }
         for (let k = 0; k < hits.length; k++) {
           const rIdx = hits[k];
           if (noOverflow ? packed[rIdx] < 0 : pool.isDead(rIdx)) continue;

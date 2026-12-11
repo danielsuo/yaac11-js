@@ -6,7 +6,7 @@
 // while exposing an Array-compatible facade (`engine.rocks`) for mods and tests.
 
 import { ROCK_TIERS } from './constants.js';
-import { allocRockPoolMemory } from './wasm_simd.js';
+import { allocRockPoolMemory, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
 
 export const ROCK_PACK_BIAS = 128;
 
@@ -127,23 +127,47 @@ export class RockPool {
     this._scratchView = new RockView(this, 0);
   }
 
+  get wasmSimdReady() {
+    return Boolean(this._wasmInst && isWasmSimdEnabled());
+  }
+
   _allocArrays(cap) {
     const wasmBacking = allocRockPoolMemory(cap);
     if (wasmBacking) {
       this._wasmMemory = wasmBacking.memory;
       this._wasmInst = wasmBacking.inst;
       this._wasmOffsets = wasmBacking.offsets;
+      this._wasmScratchOffsets = wasmBacking.scratchOffsets;
       const buf = wasmBacking.memory.buffer;
       this.x = new Float64Array(buf, wasmBacking.offsets.x, cap);
       this.y = new Float64Array(buf, wasmBacking.offsets.y, cap);
       this.vx = new Float64Array(buf, wasmBacking.offsets.vx, cap);
       this.vy = new Float64Array(buf, wasmBacking.offsets.vy, cap);
       this.packed = new Int32Array(buf, wasmBacking.offsets.packed, cap);
+      if (wasmBacking.scratchOffsets) {
+        const s = wasmBacking.scratchOffsets;
+        this._wasmScratch = {
+          m8Lo: new Uint32Array(buf, s.m8Lo, 4096),
+          m8Hi: new Uint32Array(buf, s.m8Hi, 4096),
+          t8or0: new Uint32Array(buf, s.t8or0, 512),
+          t8or1: new Uint32Array(buf, s.t8or1, 512),
+          seen: new Uint32Array(buf, s.seen, 131072),
+          visOut: new Int32Array(buf, s.visOut, 1024),
+          visMeta: new Int32Array(buf, s.visMeta, 4),
+          activeMask: new Uint32Array(buf, s.activeMask, 32),
+          gridPairs: new Int32Array(buf, s.gridPairs, WASM_GRID_PAIR_CAP * 2),
+          initFb: null,
+        };
+      } else {
+        this._wasmScratch = null;
+      }
       return;
     }
     this._wasmMemory = null;
     this._wasmInst = null;
     this._wasmOffsets = null;
+    this._wasmScratchOffsets = null;
+    this._wasmScratch = null;
     this.x = new Float64Array(cap);
     this.y = new Float64Array(cap);
     this.vx = new Float64Array(cap);

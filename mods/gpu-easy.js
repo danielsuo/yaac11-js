@@ -16,6 +16,7 @@ import { DEFAULTS, ROCK_TIERS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from '../src/cons
 import { unpackRockFrame, unpackRockSize, unpackRockSpin } from '../src/rocks.js';
 import {
   BULLET_DEAD_TABLE_LEN,
+  COMPACT_ROCKS_WGSL,
   COUNTERS_BYTES,
   DEFAULT_GPU_SPEED,
   DEFAULT_GPU_SYNC_TICKS,
@@ -33,31 +34,34 @@ import {
   RENDER_EASY_WGSL,
   RENDER_GPU_STATE_BYTES,
   ROCK_STRIDE_BYTES,
-  ROCK_STRIDE_U32,
   SHRAPNEL_STRIDE_BYTES,
   SPAWN_WAVE_WGSL,
+  STEP_BULLETS_U32_OFFSET,
   STEP_EASY_WGSL,
+  STEP_UNIFORM_BYTES,
+  STEP_UNIFORM_STRIDE,
+  buildBulletBitmaskGrid,
   computeWaveRockCount,
   createSyncScheduler,
   foldCounterBlock,
   packEasySpriteAtlasRgba,
-  readPackedRock16,
+  readPackedRock8,
   sanitizeGpuSpeed,
   sanitizeSyncTicks,
-  writePackedRock16,
+  writePackedRock8,
 } from './gpu-easy-shaders.js';
 
+export { STEP_UNIFORM_STRIDE };
+
 const SOFTWARE_ADAPTER_RE = /SwiftShader|llvmpipe|Software|Microsoft Basic Render/i;
-const INITIAL_ROCK_CAPACITY = 65536; // 1 MB per ping-pong buffer at 16 B/rock, grows on demand
-const STEP_UNIFORM_BYTES = 48 + MAX_GPU_BULLETS * 32; // 4144 bytes
-export const STEP_UNIFORM_STRIDE = Math.ceil(STEP_UNIFORM_BYTES / 256) * 256; // 4352 bytes (256 B aligned)
-const STEP_UNIFORM_BATCH_BYTES = MAX_GPU_SPEED * STEP_UNIFORM_STRIDE; // 68 KiB
+const INITIAL_ROCK_CAPACITY = 65536; // 512 KiB per ping-pong buffer at 8 B/rock, grows on demand
+const STEP_UNIFORM_BATCH_BYTES = MAX_GPU_SPEED * STEP_UNIFORM_STRIDE; // 120 KiB
 const RENDER_UNIFORM_BYTES = 48 + MAX_GPU_BULLETS * 32 + 100 * 32; // 7344 bytes
 const SPAWN_UNIFORM_BYTES = 32;
 const DISPATCH_ARGS_BYTES = 32;
 const PASS_PARAMS_STRIDE = 256;
 const COUNTERS_STORAGE_BYTES = 48; // 12 x u32
-const MOBILE_MAX_BIND_BYTES = 96 * 1024 * 1024; // 96 MiB/buffer cap (~6.29M rocks) to prevent Android LMK OOM
+const MOBILE_MAX_BIND_BYTES = 96 * 1024 * 1024; // 96 MiB/buffer cap (~12.58M rocks at 8 B/rock)
 const DESKTOP_MAX_BIND_BYTES = 256 * 1024 * 1024;
 const NEAR_WAVE_CLEAR_ROCKS = 16;
 
@@ -156,6 +160,8 @@ export class WebGPUEasyEngine {
     this.ping = 0;
     this.currentWave = 1;
     this.lastKnownRocksAlive = 0;
+    this.lastKnownTailCount = 0;
+    this.lastKnownDeadCount = 0;
     this.pendingSyncPromise = null;
     this._syncInFlightPromises = new Set();
 
@@ -172,10 +178,12 @@ export class WebGPUEasyEngine {
     this._renderF32 = new Float32Array(this._renderBuf);
     this._renderU32 = new Uint32Array(this._renderBuf);
     this._dispatchInitU32 = new Uint32Array([0, 0, 1, 0, this.maxRenderRocks >>> 0, 0, 0, 0]);
+    this._simStateZeroU32 = new Uint32Array([0, 0, 0, 0]);
+    this._simStateSpawnU32 = new Uint32Array([0, 0, 0, 0]);
     this._indirectZeroU32 = new Uint32Array([6, 0, 0, 0]);
-    this._indirectSpawnU32 = new Uint32Array([6, 0, 0, 0]);
     this._indirectRenderU32 = new Uint32Array([6, 0, 0, 0]);
     this._renderStateInitU32 = new Uint32Array(RENDER_GPU_STATE_BYTES / 4);
+    this._compactEpoch = 0;
   }
 
   setSyncTicks(n) {
@@ -340,14 +348,15 @@ export class WebGPUEasyEngine {
     ];
 
     // Pipelines (compiled asynchronously so Dawn/Tint validation errors abort init cleanly)
-    const [prepareMod, finalizeMod, spawnMod, stepMod, renderMod] = [
+    const [prepareMod, compactMod, finalizeMod, spawnMod, stepMod, renderMod] = [
       dev.createShaderModule({ code: PREPARE_DISPATCH_WGSL }),
+      dev.createShaderModule({ code: COMPACT_ROCKS_WGSL }),
       dev.createShaderModule({ code: FINALIZE_TICK_WGSL }),
       dev.createShaderModule({ code: SPAWN_WAVE_WGSL }),
       dev.createShaderModule({ code: STEP_EASY_WGSL }),
       dev.createShaderModule({ code: RENDER_EASY_WGSL }),
     ];
-    for (const mod of [prepareMod, finalizeMod, spawnMod, stepMod, renderMod]) {
+    for (const mod of [prepareMod, compactMod, finalizeMod, spawnMod, stepMod, renderMod]) {
       if (typeof mod.getCompilationInfo === 'function') {
         const info = await mod.getCompilationInfo();
         if (info?.messages?.some((m) => m.type === 'error')) {
@@ -365,6 +374,20 @@ export class WebGPUEasyEngine {
     this.preparePipeline = await dev.createComputePipelineAsync({
       layout: dev.createPipelineLayout({ bindGroupLayouts: [this.prepareLayout] }),
       compute: { module: prepareMod, entryPoint: 'main' },
+    });
+
+    this.compactLayout = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShd.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 2, visibility: GPUShd.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShd.COMPUTE, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+    this.compactPipeline = await dev.createComputePipelineAsync({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.compactLayout] }),
+      compute: { module: compactMod, entryPoint: 'main' },
     });
 
     this.finalizeLayout = dev.createBindGroupLayout({
@@ -398,13 +421,11 @@ export class WebGPUEasyEngine {
     this.stepLayout = dev.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShd.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: STEP_UNIFORM_BYTES } },
-        { binding: 1, visibility: GPUShd.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
         { binding: 2, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 3, visibility: GPUShd.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
         { binding: 4, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
         { binding: 5, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 6, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 7, visibility: GPUShd.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
     this.stepPipeline = await dev.createComputePipelineAsync({
@@ -492,6 +513,17 @@ export class WebGPUEasyEngine {
       ],
     }));
 
+    this.compactBindGroups = [0, 1].map((p) => dev.createBindGroup({
+      layout: this.compactLayout,
+      entries: [
+        { binding: 0, resource: { buffer: this.rockBufs[p] } },
+        { binding: 1, resource: { buffer: this.rockBufs[p ^ 1] } },
+        { binding: 2, resource: { buffer: this.countBufs[p] } },
+        { binding: 3, resource: { buffer: this.countBufs[p ^ 1] } },
+        { binding: 4, resource: { buffer: this.dispatchArgsBuf } },
+      ],
+    }));
+
     this.finalizeBindGroups = [0, 1].map((p) => dev.createBindGroup({
       layout: this.finalizeLayout,
       entries: [
@@ -519,12 +551,10 @@ export class WebGPUEasyEngine {
       entries: [
         { binding: 0, resource: { buffer: this.stepUniformBuf, offset: 0, size: STEP_UNIFORM_BYTES } },
         { binding: 1, resource: { buffer: this.rockBufs[p] } },
-        { binding: 2, resource: { buffer: this.rockBufs[p ^ 1] } },
-        { binding: 3, resource: { buffer: this.countBufs[p] } },
-        { binding: 4, resource: { buffer: this.countBufs[p ^ 1] } },
-        { binding: 5, resource: { buffer: this.countersBuf } },
-        { binding: 6, resource: { buffer: this.bulletDeadIdBuf } },
-        { binding: 7, resource: { buffer: this.shrapnelBuf } },
+        { binding: 2, resource: { buffer: this.countBufs[p] } },
+        { binding: 3, resource: { buffer: this.countersBuf } },
+        { binding: 4, resource: { buffer: this.bulletDeadIdBuf } },
+        { binding: 5, resource: { buffer: this.shrapnelBuf } },
       ],
     }));
 
@@ -546,17 +576,20 @@ export class WebGPUEasyEngine {
   _resetGpuBuffersForWave(count) {
     const dev = this.device;
     this.ping = 0;
+    this._compactEpoch = (this._compactEpoch + 1) >>> 0;
     this.scheduler.onWaveReset();
     const alive = count >>> 0;
     const renderCount = Math.min(alive, this.maxRenderRocks) >>> 0;
     this.lastKnownRocksAlive = alive;
+    this.lastKnownTailCount = alive;
+    this.lastKnownDeadCount = 0;
 
-    this._indirectSpawnU32[0] = 6;
-    this._indirectSpawnU32[1] = alive;
-    this._indirectSpawnU32[2] = 0;
-    this._indirectSpawnU32[3] = 0;
-    dev.queue.writeBuffer(this.countBufs[0], 0, this._indirectSpawnU32);
-    dev.queue.writeBuffer(this.countBufs[1], 0, this._indirectZeroU32);
+    this._simStateSpawnU32[0] = 0;
+    this._simStateSpawnU32[1] = alive;
+    this._simStateSpawnU32[2] = alive;
+    this._simStateSpawnU32[3] = 0;
+    dev.queue.writeBuffer(this.countBufs[0], 0, this._simStateSpawnU32);
+    dev.queue.writeBuffer(this.countBufs[1], 0, this._simStateZeroU32);
 
     this._indirectRenderU32[0] = 6;
     this._indirectRenderU32[1] = renderCount;
@@ -645,7 +678,6 @@ export class WebGPUEasyEngine {
 
     if (count > 0) {
       const buf = new ArrayBuffer(count * ROCK_STRIDE_BYTES);
-      const f32 = new Float32Array(buf);
       const u32 = new Uint32Array(buf);
       if (pool) {
         const len = pool.length;
@@ -660,8 +692,7 @@ export class WebGPUEasyEngine {
           if (noOverflow) {
             const p = packed[i];
             if (p < 0) continue;
-            writePackedRock16(
-              f32,
+            writePackedRock8(
               u32,
               w,
               xArr[i],
@@ -675,8 +706,7 @@ export class WebGPUEasyEngine {
             w++;
           } else {
             if (pool.isDead(i)) continue;
-            writePackedRock16(
-              f32,
+            writePackedRock8(
               u32,
               w,
               xArr[i],
@@ -693,8 +723,7 @@ export class WebGPUEasyEngine {
       } else {
         for (let i = 0; i < count; i++) {
           const r = alive[i];
-          writePackedRock16(
-            f32,
+          writePackedRock8(
             u32,
             i,
             r.x,
@@ -732,9 +761,11 @@ export class WebGPUEasyEngine {
     u[wordOff + 10] = engine.config?.drawShrapnel ? 1 : 0;
     u[wordOff + 11] = this.shrapnelCap >>> 0;
 
+    buildBulletBitmaskGrid(bullets, start, bcount, u, wordOff + 12);
+
     for (let b = 0; b < bcount; b++) {
       const bul = bullets[start + b];
-      const base = wordOff + 12 + b * 8;
+      const base = wordOff + STEP_BULLETS_U32_OFFSET + b * 8;
       f[base] = bul.x;
       f[base + 1] = bul.y;
       f[base + 2] = bul.vx;
@@ -813,6 +844,7 @@ export class WebGPUEasyEngine {
 
   _scheduleStagingSync(encoder, slot, waveToken, readRocksPing) {
     const dev = this.device;
+    const syncEpoch = this._compactEpoch;
     encoder.copyBufferToBuffer(this.countersBuf, 0, this.stagingBufs[slot], 0, 48);
     encoder.copyBufferToBuffer(this.countBufs[readRocksPing], 0, this.stagingBufs[slot], 48, 16);
     encoder.clearBuffer(this.countersBuf, 0, 36); // reset score_lo..bullets_hit, preserve shrapnel_head at 36
@@ -833,6 +865,10 @@ export class WebGPUEasyEngine {
 
       const folded = foldCounterBlock(view);
       this.lastKnownRocksAlive = folded.rocksAlive;
+      if (syncEpoch === this._compactEpoch) {
+        this.lastKnownTailCount = folded.tailCount;
+        this.lastKnownDeadCount = folded.deadCount;
+      }
       if (typeof this.onCounterSync === 'function') {
         this.onCounterSync(folded, this.currentWave);
       }
@@ -854,9 +890,10 @@ export class WebGPUEasyEngine {
     if (!this.ready || this.lost || this.destroyed || !this.active) return;
     const n = Math.max(1, Math.min(MAX_GPU_SPEED, Math.trunc(Number(batchCount) || 1)));
 
-    // Grow capacity proactively if last synced count is nearing ceiling (with split headroom)
-    if (this.lastKnownRocksAlive > this.rockCapacity * 0.65 && this.rockCapacity < this.maxRockCapacity) {
-      this._ensureRockCapacity(Math.min(this.maxRockCapacity, Math.max(this.rockCapacity * 2, this.lastKnownRocksAlive * 2)));
+    // Grow capacity proactively if live/tail count is nearing ceiling (with split headroom)
+    const highWater = Math.max(this.lastKnownRocksAlive, this.lastKnownTailCount);
+    if (highWater > this.rockCapacity * 0.65 && this.rockCapacity < this.maxRockCapacity) {
+      this._ensureRockCapacity(Math.min(this.maxRockCapacity, Math.max(this.rockCapacity * 2, highWater * 2)));
     }
 
     const dev = this.device;
@@ -870,7 +907,35 @@ export class WebGPUEasyEngine {
 
     const enc = dev.createCommandEncoder();
     let srcPing = this.ping;
-    let dstPing = srcPing ^ 1;
+    const dead = this.lastKnownDeadCount || 0;
+    const tail = this.lastKnownTailCount || 0;
+    const needCompact =
+      this.compactPipeline &&
+      this.compactBindGroups &&
+      dead > 0 &&
+      (dead >= 2048 || (dead >= 64 && dead * 4 >= tail) || tail >= Math.floor(this.rockCapacity * 0.85));
+
+    if (needCompact) {
+      const prepCompact = enc.beginComputePass();
+      prepCompact.setPipeline(this.preparePipeline);
+      prepCompact.setBindGroup(0, this.prepareBindGroups[srcPing]);
+      prepCompact.dispatchWorkgroups(1);
+      prepCompact.end();
+
+      const dstPing = srcPing ^ 1;
+      enc.clearBuffer(this.countBufs[dstPing], 0, 16);
+
+      const compactPass = enc.beginComputePass();
+      compactPass.setPipeline(this.compactPipeline);
+      compactPass.setBindGroup(0, this.compactBindGroups[srcPing]);
+      compactPass.dispatchWorkgroupsIndirect(this.dispatchArgsBuf, 0);
+      compactPass.end();
+
+      srcPing = dstPing;
+      this._compactEpoch = (this._compactEpoch + 1) >>> 0;
+      this.lastKnownDeadCount = 0;
+      this.lastKnownTailCount = Math.max(0, tail - dead);
+    }
 
     for (let s = 0; s < n; s++) {
       const uniformOffset = s * STEP_UNIFORM_STRIDE;
@@ -881,16 +946,11 @@ export class WebGPUEasyEngine {
       prepPass.dispatchWorkgroups(1);
       prepPass.end();
 
-      enc.clearBuffer(this.countBufs[dstPing], 4, 4); // reset outCount.instance_count = 0
-
       const stepPass = enc.beginComputePass();
       stepPass.setPipeline(this.stepPipeline);
       stepPass.setBindGroup(0, this.stepBindGroups[srcPing], [uniformOffset]);
       stepPass.dispatchWorkgroupsIndirect(this.dispatchArgsBuf, 0);
       stepPass.end();
-
-      srcPing = dstPing;
-      dstPing = srcPing ^ 1;
     }
 
     const finalPing = srcPing;
@@ -945,10 +1005,45 @@ export class WebGPUEasyEngine {
   async readBackRocks(maxRead = 250000) {
     if (!this.ready || this.lost || this.destroyed) return null;
     await this.flushSync();
-    const count = Math.min(this.lastKnownRocksAlive, maxRead);
-    if (count <= 0) return [];
+    const alive = this.lastKnownRocksAlive;
+    if (alive <= 0) return [];
 
     const dev = this.device;
+    if (this.lastKnownDeadCount > 0 && this.compactPipeline && this.compactBindGroups) {
+      const encCompact = dev.createCommandEncoder();
+      const prep = encCompact.beginComputePass();
+      prep.setPipeline(this.preparePipeline);
+      prep.setBindGroup(0, this.prepareBindGroups[this.ping]);
+      prep.dispatchWorkgroups(1);
+      prep.end();
+
+      const dstPing = this.ping ^ 1;
+      encCompact.clearBuffer(this.countBufs[dstPing], 0, 16);
+
+      const comp = encCompact.beginComputePass();
+      comp.setPipeline(this.compactPipeline);
+      comp.setBindGroup(0, this.compactBindGroups[this.ping]);
+      comp.dispatchWorkgroupsIndirect(this.dispatchArgsBuf, 0);
+      comp.end();
+      dev.queue.submit([encCompact.finish()]);
+
+      const renderCount = Math.min(alive, this.maxRenderRocks) >>> 0;
+      this._indirectRenderU32[0] = 6;
+      this._indirectRenderU32[1] = renderCount;
+      this._indirectRenderU32[2] = 0;
+      this._indirectRenderU32[3] = 0;
+      dev.queue.writeBuffer(this.renderIndirectBuf, 0, this._indirectRenderU32);
+      this._renderStateInitU32[0] = alive >>> 0;
+      this._renderStateInitU32[1] = renderCount;
+      dev.queue.writeBuffer(this.renderGpuStateBuf, 0, this._renderStateInitU32, 0, 2);
+
+      this.ping = dstPing;
+      this._compactEpoch = (this._compactEpoch + 1) >>> 0;
+      this.lastKnownDeadCount = 0;
+      this.lastKnownTailCount = alive;
+    }
+
+    const count = Math.min(alive, maxRead);
     const GPUBuf = globalThis.GPUBufferUsage;
     const bytes = count * ROCK_STRIDE_BYTES;
     const readBuf = dev.createBuffer({ size: bytes, usage: GPUBuf.MAP_READ | GPUBuf.COPY_DST });
@@ -961,13 +1056,13 @@ export class WebGPUEasyEngine {
     readBuf.unmap();
     readBuf.destroy();
 
-    const f32 = new Float32Array(copy);
     const u32 = new Uint32Array(copy);
-    const rocks = new Array(count);
+    const rocks = [];
     for (let i = 0; i < count; i++) {
-      const r = readPackedRock16(f32, u32, i);
+      const r = readPackedRock8(u32, i);
+      if (r.dead) continue;
       const tier = ROCK_TIERS[r.size] || ROCK_TIERS[24];
-      rocks[i] = {
+      rocks.push({
         kind: 'rock',
         size: r.size,
         x: r.x,
@@ -984,7 +1079,7 @@ export class WebGPUEasyEngine {
         frame: r.frame,
         spin: r.spin,
         dead: false,
-      };
+      });
     }
     return rocks;
   }

@@ -1693,6 +1693,79 @@ test('Wave B #7: WebGL2IndexedPresenter probes hardware GPU, uploads 200KB R8UI 
   assert.equal(presenter.active, false, 'webglcontextrestored after destroy() must not reactivate presenter');
 });
 
+test('Wave C: WASM scanActiveRockGrid (multi-chunk >16k hits + hyper) & scanVisibleRocks match JS bit-for-bit', async () => {
+  const { isWasmSimdEnabled, setWasmSimdEnabled } = await import('../src/wasm_simd.js');
+  const prevEnabled = isWasmSimdEnabled();
+  const assets = await getAssets();
+  const buildScenario = (simdOn) => {
+    setWasmSimdEnabled(simdOn);
+    try {
+      const engine = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x51a7d) });
+      engine.startNewGame();
+      engine.rocks.length = 0;
+      engine.aliens.length = 0;
+      engine.bonuses.length = 0;
+      engine.tick = engine.respawnEndTick + 20;
+      engine.respawnEndTick = 0;
+
+      // Spawn 25,000 rocks (> 1024 WASM scratch threshold AND > 16,384 single-chunk grid cap!)
+      // with deterministic LCG coordinates, sizes, frames, spins, and periodic dead tombstones.
+      let s = 0x9e3779b9;
+      const nxt = () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+      const sizes = [24, 32, 48, 64];
+      for (let i = 0; i < 25000; i++) {
+        const sz = sizes[i & 3];
+        const rx = -20 + nxt() * 520;
+        const ry = sz - 12 + nxt() * 420;
+        const vx = (nxt() - 0.5) * 6;
+        const vy = (nxt() - 0.5) * 6;
+        engine.spawnRock(sz, rx, ry, vx, vy);
+        if (i % 7 === 0) engine._rockPool.setDead(i, true);
+      }
+
+      // Add multiple player bullets across screen so activeMask hits > 16,384 rocks (multi-chunk!).
+      for (let b = 0; b < 12; b++) {
+        engine._spawnPlayerBullet(40 + b * 36, 40 + (b % 5) * 70, 3, -2);
+      }
+      engine.ship.shieldOn = true;
+      engine.destructoShield = true;
+
+      // Step 4 ticks including a Hyperspace jump (!allCovered path in _updateShip)
+      for (let t = 0; t < 4; t++) {
+        engine.setAction('fire', true);
+        engine.setAction('hyper', t === 2);
+        engine.stepTick();
+      }
+      engine.renderPlayfield();
+      return {
+        score: engine.score,
+        rocksAlive: engine.rocks.filter((r) => !r.dead).length,
+        shipX: engine.ship.x,
+        shipY: engine.ship.y,
+        fbBytes: Buffer.from(engine.fb.indices),
+        wasmReady: engine._rockPool.wasmSimdReady,
+        hasScratch: Boolean(engine._rockPool._wasmScratch),
+      };
+    } finally {
+      setWasmSimdEnabled(prevEnabled);
+    }
+  };
+
+  const wasmRes = buildScenario(true);
+  const jsRes = buildScenario(false);
+  assert.equal(wasmRes.wasmReady, true);
+  assert.equal(wasmRes.hasScratch, true);
+  assert.equal(jsRes.wasmReady, false);
+  assert.equal(wasmRes.score, jsRes.score, 'multi-chunk WASM scanActiveRockGrid + hyper must match JS score');
+  assert.equal(wasmRes.rocksAlive, jsRes.rocksAlive, 'multi-chunk WASM scanActiveRockGrid + hyper must match JS rocksAlive');
+  assert.equal(wasmRes.shipX, jsRes.shipX);
+  assert.equal(wasmRes.shipY, jsRes.shipY);
+  assert.equal(Buffer.compare(wasmRes.fbBytes, jsRes.fbBytes), 0, 'WASM scanVisibleRocks framebuffer must be bit-exact vs JS');
+});
+
 
 
 
