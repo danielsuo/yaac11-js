@@ -110,6 +110,8 @@ export class YaacUI {
     this.ctx.imageSmoothingEnabled = false;
     this.imageData = this.ctx.createImageData(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
     this.particleCanvas = document.getElementById('particle-canvas');
+    this.gpuEasyCanvas = document.getElementById('gpu-easy-canvas');
+    this._gpuEasyHook = null;
     this.particleOverlay = this.particleCanvas
       ? new WebGLParticleOverlay(this.particleCanvas, engine.assets)
       : null;
@@ -1376,8 +1378,20 @@ export class YaacUI {
     closeBtn.focus();
   }
 
+  setGpuEasyHook(hook) {
+    this._gpuEasyHook = hook || null;
+  }
+
   // Present 500x400 indexed framebuffer + synchronize RightPanel & BottomPanel HUD.
   render(forceHud = false) {
+    if (this._gpuEasyHook?.active) {
+      if (this.particleCanvas && !this.particleCanvas.hidden) {
+        this.particleCanvas.hidden = true;
+      }
+      this._gpuEasyHook.renderFrame();
+      if (forceHud) this.syncHud(true);
+      return;
+    }
     const rgba = this.engine.getFrameRgba();
     this.imageData.data.set(rgba);
     this.ctx.putImageData(this.imageData, 0, 0);

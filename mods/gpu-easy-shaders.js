@@ -1,0 +1,1122 @@
+/*
+ * WGSL compute/render shaders, packed sprite-atlas helpers, and deterministic CPU
+ * reference oracle for the opt-in WebGPU Easy-Mode compute engine.
+ *
+ * Pure ES module with zero DOM/WebGPU global dependencies so Node unit tests can
+ * verify shader bindings, carry-safe 64-bit counter reductions, rock-split math,
+ * and double-buffered mapAsync sync state transitions headlessly.
+ */
+
+import {
+  COS32,
+  DEFAULTS,
+  DIR_COUNT,
+  ROCK_TIERS,
+  ROCKSET_COUNT,
+  SIN32,
+  VIRTUAL_HEIGHT,
+  VIRTUAL_WIDTH,
+  wrapDir,
+} from '../src/constants.js';
+
+export const ROCK_STRIDE_F32 = 8;
+export const ROCK_STRIDE_BYTES = ROCK_STRIDE_F32 * 4; // 32 bytes
+export const SHRAPNEL_STRIDE_F32 = 6;
+export const SHRAPNEL_STRIDE_BYTES = SHRAPNEL_STRIDE_F32 * 4; // 24 bytes
+export const COUNTERS_U32 = 16;
+export const COUNTERS_BYTES = COUNTERS_U32 * 4; // 64 bytes
+export const MAX_GPU_BULLETS = 128;
+export const BULLET_DEAD_TABLE_LEN = 1024;
+export const GPU_SHRAPNEL_CAP = 16384;
+export const DEFAULT_GPU_SYNC_TICKS = 10;
+export const MIN_GPU_SYNC_TICKS = 1;
+export const MAX_GPU_SYNC_TICKS = 1000;
+
+export const EASY_ATLAS_W = 1024;
+export const EASY_ATLAS_H = 2320;
+const ROCKSET_STRIDE_H = 280; // 128 (64px) + 96 (48px) + 32 (32px) + 24 (24px)
+const SHIP_Y_OFFSET = ROCKSET_COUNT * ROCKSET_STRIDE_H; // 2240
+const SHIELD_Y_OFFSET = SHIP_Y_OFFSET + 32; // 2272
+const MISC_Y_OFFSET = SHIELD_Y_OFFSET + 32; // 2304
+
+export function sanitizeSyncTicks(value, fallback = DEFAULT_GPU_SYNC_TICKS) {
+  const n = Math.trunc(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_GPU_SYNC_TICKS, Math.min(MAX_GPU_SYNC_TICKS, n));
+}
+
+export function computeWaveRockCount(waveNum) {
+  const w = Math.max(1, Math.trunc(Number(waveNum) || 1));
+  let count = Math.trunc(w / 2) + 3;
+  if (w % 4 === 0) count *= 5;
+  return count;
+}
+
+function writeIndexedSprite(dst, atlasW, sprite, dstX, dstY, palette) {
+  if (!sprite) return;
+  const sw = sprite.width;
+  const sh = sprite.height;
+  const px = sprite.pixels;
+  for (let row = 0; row < sh; row++) {
+    const srcOff = row * sw;
+    const outRow = (dstY + row) * atlasW + dstX;
+    for (let col = 0; col < sw; col++) {
+      const idx = px[srcOff + col];
+      if (idx === 0) continue;
+      const pOff = idx * 4;
+      const dOff = (outRow + col) * 4;
+      dst[dOff] = palette[pOff];
+      dst[dOff + 1] = palette[pOff + 1];
+      dst[dOff + 2] = palette[pOff + 2];
+      dst[dOff + 3] = 255;
+    }
+  }
+}
+
+export function getRockAtlasRect(rockSetIndex, size, frame) {
+  const rs = ((rockSetIndex % ROCKSET_COUNT) + ROCKSET_COUNT) % ROCKSET_COUNT;
+  const f = (((frame - 1) % DIR_COUNT) + DIR_COUNT) % DIR_COUNT;
+  const base = rs * ROCKSET_STRIDE_H;
+  if (size === 64) {
+    return { x: (f & 15) * 64, y: base + (f >> 4) * 64, w: 64, h: 64 };
+  }
+  if (size === 48) {
+    return { x: (f & 15) * 48, y: base + 128 + (f >> 4) * 48, w: 48, h: 48 };
+  }
+  if (size === 32) {
+    return { x: f * 32, y: base + 224, w: 32, h: 32 };
+  }
+  return { x: f * 24, y: base + 256, w: 24, h: 24 };
+}
+
+export function packEasySpriteAtlasRgba(assets) {
+  const data = new Uint8Array(EASY_ATLAS_W * EASY_ATLAS_H * 4);
+  const palette = assets.palette;
+
+  for (let rs = 0; rs < ROCKSET_COUNT; rs++) {
+    const set = assets.rockSets[rs];
+    if (!set) continue;
+    for (const size of [64, 48, 32, 24]) {
+      const frames = set[size];
+      if (!frames) continue;
+      for (let f = 1; f <= DIR_COUNT; f++) {
+        const rect = getRockAtlasRect(rs, size, f);
+        writeIndexedSprite(data, EASY_ATLAS_W, frames[f], rect.x, rect.y, palette);
+      }
+    }
+  }
+
+  for (let d = 1; d <= DIR_COUNT; d++) {
+    writeIndexedSprite(data, EASY_ATLAS_W, assets.ship?.[d], (d - 1) * 32, SHIP_Y_OFFSET, palette);
+    writeIndexedSprite(data, EASY_ATLAS_W, assets.shipShield?.[d], (d - 1) * 32, SHIELD_Y_OFFSET, palette);
+  }
+
+  writeIndexedSprite(data, EASY_ATLAS_W, assets.bullets?.[1], 0, MISC_Y_OFFSET, palette);
+  for (let f = 1; f <= DEFAULTS.particleFrames; f++) {
+    writeIndexedSprite(data, EASY_ATLAS_W, assets.shrapnel?.[f], 16 + (f - 1) * 2, MISC_Y_OFFSET, palette);
+    writeIndexedSprite(data, EASY_ATLAS_W, assets.thrust?.[f], 64 + (f - 1) * 2, MISC_Y_OFFSET, palette);
+  }
+
+  return { data, width: EASY_ATLAS_W, height: EASY_ATLAS_H };
+}
+
+// ---------------------------------------------------------------------------
+// WGSL Compute + Render Shaders
+// ---------------------------------------------------------------------------
+
+export const PREPARE_DISPATCH_WGSL = /* wgsl */ `
+struct IndirectCount {
+  vertex_count: u32,
+  instance_count: u32,
+  first_vertex: u32,
+  first_instance: u32,
+};
+
+struct DispatchArgs {
+  x: u32,
+  y: u32,
+  z: u32,
+  max_rocks: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> inCount: IndirectCount;
+@group(0) @binding(1) var<storage, read_write> dispatchArgs: DispatchArgs;
+
+@compute @workgroup_size(1)
+fn main() {
+  let clamped = min(inCount.instance_count, dispatchArgs.max_rocks);
+  inCount.instance_count = clamped;
+  let total_wgs = (clamped + 255u) / 256u;
+  let wx = min(total_wgs, 65535u);
+  let safe_wx = max(wx, 1u);
+  dispatchArgs.x = wx;
+  dispatchArgs.y = select(0u, (total_wgs + safe_wx - 1u) / safe_wx, total_wgs > 0u);
+  dispatchArgs.z = 1u;
+}
+`;
+
+export const SPAWN_WAVE_WGSL = /* wgsl */ `
+struct Rock {
+  x: f32,
+  y: f32,
+  vx: f32,
+  vy: f32,
+  size: u32,
+  frame: u32,
+  spin: i32,
+  _pad: u32,
+};
+
+struct SpawnUniforms {
+  wave: u32,
+  count: u32,
+  fast_rocks: u32,
+  baby_rocks: u32,
+  seed: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: SpawnUniforms;
+@group(0) @binding(1) var<storage, read_write> rocksOut: array<Rock>;
+
+fn pcg_hash(v: u32) -> u32 {
+  var state = v * 747796405u + 2891336453u;
+  var word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn u01(h: u32) -> f32 {
+  return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let idx = gid.y * (nwg.x * 256u) + gid.x;
+  if (idx >= params.count) {
+    return;
+  }
+
+  let h0 = pcg_hash(idx ^ (params.wave * 0x9E3779B9u) ^ params.seed);
+  let h1 = pcg_hash(h0);
+  let h2 = pcg_hash(h1);
+  let h3 = pcg_hash(h2);
+  let h4 = pcg_hash(h3);
+  let h5 = pcg_hash(h4);
+  let h6 = pcg_hash(h5);
+
+  let size = select(64u, 24u, params.baby_rocks != 0u);
+  var x: f32;
+  var y: f32;
+  if ((h0 & 1u) == 0u) {
+    x = 32.0 - u01(h1) * 64.0;
+    y = floor(u01(h2) * 400.0);
+  } else {
+    x = floor(u01(h1) * 500.0);
+    y = 32.0 - u01(h2) * 64.0;
+  }
+
+  // Wrap immediately into canonical playfield coordinates [0, 500) x [size, 400 + size)
+  let fsize = f32(size);
+  x = x - floor(x / 500.0) * 500.0;
+  let top = y - fsize;
+  y = top - floor(top / 400.0) * 400.0 + fsize;
+
+  var vx = u01(h3) * 5.0 - 2.5;
+  var vy = u01(h4) * 5.0 - 2.5;
+  if (params.fast_rocks != 0u) {
+    vx *= 2.0;
+    vy *= 2.0;
+  }
+
+  let frame = (h5 % 32u) + 1u;
+  let spin = select(-1, 1, (h6 & 1u) == 0u);
+  rocksOut[idx] = Rock(x, y, vx, vy, size, frame, spin, 0u);
+}
+`;
+
+export const STEP_EASY_WGSL = /* wgsl */ `
+struct Rock {
+  x: f32,
+  y: f32,
+  vx: f32,
+  vy: f32,
+  size: u32,
+  frame: u32,
+  spin: i32,
+  _pad: u32,
+};
+
+struct Shrapnel {
+  x: f32,
+  y: f32,
+  vx: f32,
+  vy: f32,
+  birth: u32,
+  _pad: u32,
+};
+
+struct BulletUniform {
+  pos_vel: vec4<f32>, // x, y, vx, vy
+  info: vec4<u32>,    // id, enabled, 0, 0
+};
+
+struct StepUniforms {
+  ship_cx: f32,
+  ship_cy: f32,
+  ship_vx: f32,
+  ship_vy: f32,
+  shield_active: u32,
+  destructo_shield: u32,
+  repulsor_shield: u32,
+  bullet_count: u32,
+  tick: u32,
+  max_rocks: u32,
+  shrapnel_enabled: u32,
+  shrapnel_cap: u32,
+  bullets: array<BulletUniform, 128>,
+};
+
+struct IndirectCount {
+  vertex_count: u32,
+  instance_count: u32,
+  first_vertex: u32,
+  first_instance: u32,
+};
+
+struct AtomicIndirectCount {
+  vertex_count: u32,
+  instance_count: atomic<u32>,
+  first_vertex: u32,
+  first_instance: u32,
+};
+
+struct Counters {
+  score_lo: atomic<u32>,
+  score_hi: atomic<u32>,
+  kills_64: atomic<u32>,
+  kills_48: atomic<u32>,
+  kills_32: atomic<u32>,
+  kills_24: atomic<u32>,
+  bullet_kills: atomic<u32>,
+  shield_kills: atomic<u32>,
+  bullets_hit: atomic<u32>,
+  shrapnel_head: atomic<u32>,
+  _pad0: u32,
+  _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: StepUniforms;
+@group(0) @binding(1) var<storage, read> rocksIn: array<Rock>;
+@group(0) @binding(2) var<storage, read_write> rocksOut: array<Rock>;
+@group(0) @binding(3) var<storage, read> inCount: IndirectCount;
+@group(0) @binding(4) var<storage, read_write> outCount: AtomicIndirectCount;
+@group(0) @binding(5) var<storage, read_write> counters: Counters;
+@group(0) @binding(6) var<storage, read_write> bulletDeadId: array<atomic<u32>, 1024>;
+@group(0) @binding(7) var<storage, read_write> shrapnelOut: array<Shrapnel>;
+
+var<workgroup> wg_scan: array<u32, 256>;
+var<workgroup> wg_score: array<u32, 256>;
+var<workgroup> wg_k01: array<u32, 256>;
+var<workgroup> wg_k23: array<u32, 256>;
+var<workgroup> wg_bs: array<u32, 256>;
+var<workgroup> wg_base_out: u32;
+
+const TWO_PI: f32 = 6.28318530718;
+
+fn pcg_hash(v: u32) -> u32 {
+  var state = v * 747796405u + 2891336453u;
+  var word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn u01(h: u32) -> f32 {
+  return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+fn wrap_x(x: f32) -> f32 {
+  return x - floor(x / 500.0) * 500.0;
+}
+
+fn wrap_y(y: f32, fsize: f32) -> f32 {
+  let top = y - fsize;
+  return top - floor(top / 400.0) * 400.0 + fsize;
+}
+
+fn tier_radius(size: u32) -> f32 {
+  if (size == 64u) { return 28.0; }
+  if (size == 48u) { return 21.0; }
+  if (size == 32u) { return 14.0; }
+  return 11.0;
+}
+
+fn make_rock(x: f32, y: f32, vx: f32, vy: f32, size: u32, h: u32) -> Rock {
+  let fsize = f32(size);
+  let frame = (h % 32u) + 1u;
+  let spin = select(-1, 1, ((h >> 8u) & 1u) == 0u);
+  return Rock(wrap_x(x), wrap_y(y, fsize), clamp(vx, -24.0, 24.0), clamp(vy, -24.0, 24.0), size, frame, spin, 0u);
+}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(local_invocation_id) lid_v: vec3<u32>,
+  @builtin(global_invocation_id) gid_v: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
+) {
+  let lid = lid_v.x;
+  let idx = gid_v.y * (nwg.x * 256u) + gid_v.x;
+  let is_alive = idx < inCount.instance_count;
+
+  var r: Rock;
+  var my_score: u32 = 0u;
+  var my_k01: u32 = 0u;
+  var my_k23: u32 = 0u;
+  var my_bs: u32 = 0u;
+  var my_out: u32 = 0u;
+  var killed: bool = false;
+
+  if (is_alive) {
+    r = rocksIn[idx];
+    let fsize = f32(r.size);
+    r.vx = clamp(r.vx, -24.0, 24.0);
+    r.vy = clamp(r.vy, -24.0, 24.0);
+    r.x = wrap_x(r.x + r.vx);
+    r.y = wrap_y(r.y - r.vy, fsize);
+    let nf = (i32(r.frame) - 1 + r.spin) % 32;
+    r.frame = u32(select(nf, nf + 32, nf < 0)) + 1u;
+
+    let half = fsize * 0.5;
+    let rcx = r.x + half;
+    let rcy = r.y - half;
+    let rad = tier_radius(r.size);
+
+    var kill_by_shield = false;
+    var kill_by_bullet = false;
+    var impact_x = rcx;
+    var impact_y = rcy;
+    var impact_vx: f32 = 0.0;
+    var impact_vy: f32 = 0.0;
+
+    if (uniforms.shield_active != 0u) {
+      let sdx = rcx - uniforms.ship_cx;
+      let sdy = rcy - uniforms.ship_cy;
+      let srad = 15.0 + rad;
+      if (sdx * sdx + sdy * sdy <= srad * srad) {
+        if (uniforms.repulsor_shield != 0u) {
+          r.vx = clamp(r.vx - uniforms.ship_vx, -16.0, 16.0);
+          r.vy = clamp(r.vy - uniforms.ship_vy, -16.0, 16.0);
+        }
+        if (uniforms.destructo_shield != 0u) {
+          killed = true;
+          kill_by_shield = true;
+        }
+      }
+    }
+
+    if (!killed) {
+      let bcount = min(uniforms.bullet_count, 128u);
+      let brad = 3.0 + rad;
+      let brad2 = brad * brad;
+      for (var b: u32 = 0u; b < bcount; b++) {
+        let bid = uniforms.bullets[b].info.x;
+        if (bid == 0u) { continue; }
+        let bslot = bid & 1023u;
+        if (atomicLoad(&bulletDeadId[bslot]) == bid) { continue; }
+        let bpos = uniforms.bullets[b].pos_vel;
+        let bcx = bpos.x + 4.0;
+        let bcy = bpos.y - 4.0;
+        let dx = rcx - bcx;
+        let dy = rcy - bcy;
+        if (dx * dx + dy * dy <= brad2) {
+          if (atomicExchange(&bulletDeadId[bslot], bid) != bid) {
+            killed = true;
+            kill_by_bullet = true;
+            impact_x = bcx;
+            impact_y = bcy;
+            impact_vx = bpos.z;
+            impact_vy = bpos.w;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!killed) {
+      my_out = 1u;
+    } else {
+      if (kill_by_bullet) {
+        r.vx = (r.vx + impact_vx) * 0.5;
+        r.vy = (r.vy + impact_vy) * 0.5;
+        my_bs = 1u; // bullet_kills in low 16 bits
+      } else if (kill_by_shield) {
+        my_bs = 65536u; // shield_kills in high 16 bits
+      }
+
+      var shrapnel_n: u32 = 12u;
+      if (r.size == 64u) {
+        my_score = 25u;
+        my_k01 = 1u;
+        my_out = 3u;
+        shrapnel_n = 32u;
+      } else if (r.size == 48u) {
+        my_score = 75u;
+        my_k01 = 65536u;
+        my_out = 2u;
+        shrapnel_n = 24u;
+      } else if (r.size == 32u) {
+        my_score = 150u;
+        my_k23 = 1u;
+        my_out = 2u;
+        shrapnel_n = 16u;
+      } else {
+        my_score = 250u;
+        my_k23 = 65536u;
+        my_out = 0u;
+        shrapnel_n = 12u;
+      }
+
+      if (uniforms.shrapnel_enabled != 0u && uniforms.shrapnel_cap > 0u) {
+        let s_base = atomicAdd(&counters.shrapnel_head, shrapnel_n);
+        let birth = uniforms.tick + 1u;
+        for (var k: u32 = 0u; k < shrapnel_n; k++) {
+          let sh = pcg_hash((idx + 1u) * 37u + k * 101u + uniforms.tick * 7919u);
+          let sh2 = pcg_hash(sh);
+          let ang = f32(sh % 32u) * (TWO_PI / 32.0);
+          let spd = u01(sh2) * 6.0;
+          let slot = (s_base + k) % uniforms.shrapnel_cap;
+          shrapnelOut[slot] = Shrapnel(impact_x, impact_y, cos(ang) * spd, sin(ang) * spd, birth, 0u);
+        }
+      }
+    }
+  }
+
+  wg_scan[lid] = my_out;
+  wg_score[lid] = my_score;
+  wg_k01[lid] = my_k01;
+  wg_k23[lid] = my_k23;
+  wg_bs[lid] = my_bs;
+  workgroupBarrier();
+
+  // Hillis-Steele inclusive prefix sum across 256 threads
+  for (var offset = 1u; offset < 256u; offset <<= 1u) {
+    let read_idx = select(0u, lid - offset, lid >= offset);
+    let val = select(0u, wg_scan[read_idx], lid >= offset);
+    workgroupBarrier();
+    wg_scan[lid] += val;
+    workgroupBarrier();
+  }
+
+  if (lid == 0u) {
+    let wg_total = wg_scan[255u];
+    wg_base_out = select(0u, atomicAdd(&outCount.instance_count, wg_total), wg_total > 0u);
+  }
+  workgroupBarrier();
+
+  // Tree reduction of score & kill counters inside shared memory
+  for (var stride = 128u; stride > 0u; stride >>= 1u) {
+    if (lid < stride) {
+      wg_score[lid] += wg_score[lid + stride];
+      wg_k01[lid] += wg_k01[lid + stride];
+      wg_k23[lid] += wg_k23[lid + stride];
+      wg_bs[lid] += wg_bs[lid + stride];
+    }
+    workgroupBarrier();
+  }
+
+  if (lid == 0u) {
+    let s = wg_score[0u];
+    if (s > 0u) {
+      let old_lo = atomicAdd(&counters.score_lo, s);
+      if (0xFFFFFFFFu - old_lo < s) {
+        atomicAdd(&counters.score_hi, 1u);
+      }
+    }
+    let k01 = wg_k01[0u];
+    let k64 = k01 & 0xFFFFu;
+    let k48 = k01 >> 16u;
+    if (k64 > 0u) { atomicAdd(&counters.kills_64, k64); }
+    if (k48 > 0u) { atomicAdd(&counters.kills_48, k48); }
+
+    let k23 = wg_k23[0u];
+    let k32 = k23 & 0xFFFFu;
+    let k24 = k23 >> 16u;
+    if (k32 > 0u) { atomicAdd(&counters.kills_32, k32); }
+    if (k24 > 0u) { atomicAdd(&counters.kills_24, k24); }
+
+    let bs = wg_bs[0u];
+    let b_kills = bs & 0xFFFFu;
+    let s_kills = bs >> 16u;
+    if (b_kills > 0u) {
+      atomicAdd(&counters.bullet_kills, b_kills);
+      atomicAdd(&counters.bullets_hit, b_kills);
+    }
+    if (s_kills > 0u) {
+      atomicAdd(&counters.shield_kills, s_kills);
+    }
+  }
+
+  if (is_alive && my_out > 0u) {
+    let prev_idx = select(0u, lid - 1u, lid > 0u);
+    let local_off = select(0u, wg_scan[prev_idx], lid > 0u);
+    let out_idx = wg_base_out + local_off;
+    if (!killed) {
+      if (out_idx < uniforms.max_rocks) {
+        rocksOut[out_idx] = r;
+      }
+    } else {
+      let h_base = pcg_hash(idx ^ (uniforms.tick * 0x85EBCA6Bu));
+      if (r.size == 64u) {
+        if (out_idx < uniforms.max_rocks) {
+          rocksOut[out_idx] = make_rock(r.x, r.y, r.vx, r.vy, 48u, pcg_hash(h_base));
+        }
+        if (out_idx + 1u < uniforms.max_rocks) {
+          rocksOut[out_idx + 1u] = make_rock(r.x + 16.0, r.y - 32.0, r.vx, -r.vy, 32u, pcg_hash(h_base + 1u));
+        }
+        if (out_idx + 2u < uniforms.max_rocks) {
+          rocksOut[out_idx + 2u] = make_rock(r.x + 40.0, r.y - 16.0, -r.vx, r.vy, 24u, pcg_hash(h_base + 2u));
+        }
+      } else if (r.size == 48u) {
+        if (out_idx < uniforms.max_rocks) {
+          rocksOut[out_idx] = make_rock(r.x, r.y, r.vx, -r.vy, 32u, pcg_hash(h_base));
+        }
+        if (out_idx + 1u < uniforms.max_rocks) {
+          rocksOut[out_idx + 1u] = make_rock(r.x + 24.0, r.y - 24.0, -r.vx, r.vy, 24u, pcg_hash(h_base + 1u));
+        }
+      } else if (r.size == 32u) {
+        if (out_idx < uniforms.max_rocks) {
+          rocksOut[out_idx] = make_rock(r.x, r.y, r.vx, r.vy, 24u, pcg_hash(h_base));
+        }
+        if (out_idx + 1u < uniforms.max_rocks) {
+          rocksOut[out_idx + 1u] = make_rock(r.x + 8.0, r.y - 8.0, -r.vx, -r.vy, 24u, pcg_hash(h_base + 1u));
+        }
+      }
+    }
+  }
+}
+`;
+
+export const RENDER_EASY_WGSL = /* wgsl */ `
+struct Rock {
+  x: f32,
+  y: f32,
+  vx: f32,
+  vy: f32,
+  size: u32,
+  frame: u32,
+  spin: i32,
+  _pad: u32,
+};
+
+struct Shrapnel {
+  x: f32,
+  y: f32,
+  vx: f32,
+  vy: f32,
+  birth: u32,
+  _pad: u32,
+};
+
+struct BulletUniform {
+  pos_vel: vec4<f32>,
+  info: vec4<u32>,
+};
+
+struct StarUniform {
+  xy_rgb: vec4<f32>, // x, y, r, g
+  extra: vec4<f32>,  // b, 0, 0, 0
+};
+
+struct IndirectCount {
+  vertex_count: u32,
+  instance_count: u32,
+  first_vertex: u32,
+  first_instance: u32,
+};
+
+struct RenderUniforms {
+  rock_set_index: u32,
+  bullet_count: u32,
+  shrapnel_cap: u32,
+  tick: u32,
+  draw_stars: u32,
+  draw_shrapnel: u32,
+  ship_dir: u32,
+  ship_shield: u32,
+  ship_x: f32,
+  ship_y: f32,
+  _pad0: f32,
+  _pad1: f32,
+  bullets: array<BulletUniform, 128>,
+  stars: array<StarUniform, 100>,
+};
+
+struct PassParams {
+  pass_kind: u32, // 0=ship+bullets, 1=shrapnel, 2=rocks, 3=stars
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: RenderUniforms;
+@group(0) @binding(1) var<storage, read> rocks: array<Rock>;
+@group(0) @binding(2) var<storage, read> shrapnel: array<Shrapnel>;
+@group(0) @binding(3) var<storage, read> bulletDeadId: array<u32>;
+@group(0) @binding(4) var<storage, read> rockCountBuf: IndirectCount;
+@group(0) @binding(5) var atlasSampler: sampler;
+@group(0) @binding(6) var atlasTex: texture_2d<f32>;
+
+@group(1) @binding(0) var<uniform> passParams: PassParams;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) solid_color: vec4<f32>,
+  @location(2) @interpolate(flat) use_solid: u32,
+};
+
+const QUAD = array<vec2<f32>, 6>(
+  vec2<f32>(0.0, 0.0),
+  vec2<f32>(1.0, 0.0),
+  vec2<f32>(0.0, 1.0),
+  vec2<f32>(1.0, 0.0),
+  vec2<f32>(1.0, 1.0),
+  vec2<f32>(0.0, 1.0)
+);
+
+const ATLAS_W: f32 = 1024.0;
+const ATLAS_H: f32 = 2320.0;
+
+fn wrap_x(x: f32) -> f32 {
+  return x - floor(x / 500.0) * 500.0;
+}
+
+fn wrap_y_size(y: f32, fsize: f32) -> f32 {
+  let top = y - fsize;
+  return top - floor(top / 400.0) * 400.0 + fsize;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
+  var out: VsOut;
+  out.pos = vec4<f32>(2.0, 2.0, 1.0, 1.0);
+  out.uv = vec2<f32>(0.0, 0.0);
+  out.solid_color = vec4<f32>(0.0);
+  out.use_solid = 0u;
+
+  let corner = QUAD[vid % 6u];
+  var px: f32 = 0.0;
+  var py: f32 = 0.0;
+  var w: f32 = 0.0;
+  var h: f32 = 0.0;
+  var z: f32 = 0.99;
+  var u0: f32 = 0.0;
+  var v0: f32 = 0.0;
+
+  if (passParams.pass_kind == 0u) {
+    // Ship (instance 0) + Active Bullets (instances 1..bullet_count)
+    if (iid == 0u) {
+      px = round(u.ship_x);
+      py = round(u.ship_y) - 32.0;
+      w = 32.0;
+      h = 32.0;
+      z = 0.01;
+      let d = (u.ship_dir - 1u) & 31u;
+      u0 = f32(d * 32u);
+      v0 = select(2240.0, 2272.0, u.ship_shield != 0u);
+    } else {
+      let bi = iid - 1u;
+      if (bi >= min(u.bullet_count, 128u)) { return out; }
+      let b = u.bullets[bi];
+      let bid = b.info.x;
+      if (bid == 0u || bulletDeadId[bid & 1023u] == bid) { return out; }
+      px = round(b.pos_vel.x);
+      py = round(b.pos_vel.y) - 8.0;
+      w = 8.0;
+      h = 8.0;
+      z = 0.015;
+      u0 = 0.0;
+      v0 = 2304.0;
+    }
+  } else if (passParams.pass_kind == 1u) {
+    if (u.draw_shrapnel == 0u || iid >= u.shrapnel_cap) { return out; }
+    let s = shrapnel[iid];
+    if (s.birth == 0u) { return out; }
+    let born = s.birth - 1u;
+    if (u.tick < born) { return out; }
+    let age = u.tick - born;
+    if (age >= 16u) { return out; }
+    let sx = wrap_x(s.x + s.vx * f32(age));
+    let sy = wrap_y_size(s.y - s.vy * f32(age), 2.0);
+    px = round(sx);
+    py = round(sy) - 2.0;
+    w = 2.0;
+    h = 2.0;
+    z = 0.02;
+    u0 = 16.0 + f32(age) * 2.0;
+    v0 = 2304.0;
+  } else if (passParams.pass_kind == 2u) {
+    let count = min(rockCountBuf.instance_count, arrayLength(&rocks));
+    if (iid >= count) { return out; }
+    // Front-to-back order (last rock on top -> smallest Z) for hardware Early-Z culling
+    let rev_idx = count - 1u - iid;
+    let r = rocks[rev_idx];
+    let fsize = f32(r.size);
+    px = round(r.x);
+    py = round(r.y) - fsize;
+    w = fsize;
+    h = fsize;
+    z = 0.05 + 0.85 * (f32(iid) / max(1.0, f32(count)));
+
+    let rs_base = f32((u.rock_set_index % 8u) * 280u);
+    let f = (r.frame - 1u) & 31u;
+    if (r.size == 64u) {
+      u0 = f32((f & 15u) * 64u);
+      v0 = rs_base + f32((f >> 4u) * 64u);
+    } else if (r.size == 48u) {
+      u0 = f32((f & 15u) * 48u);
+      v0 = rs_base + 128.0 + f32((f >> 4u) * 48u);
+    } else if (r.size == 32u) {
+      u0 = f32(f * 32u);
+      v0 = rs_base + 224.0;
+    } else {
+      u0 = f32(f * 24u);
+      v0 = rs_base + 256.0;
+    }
+  } else {
+    if (u.draw_stars == 0u || iid >= 100u) { return out; }
+    let st = u.stars[iid];
+    px = round(st.xy_rgb.x);
+    py = round(st.xy_rgb.y);
+    w = 1.0;
+    h = 1.0;
+    z = 0.95;
+    out.use_solid = 1u;
+    out.solid_color = vec4<f32>(st.xy_rgb.z, st.xy_rgb.w, st.extra.x, 1.0);
+  }
+
+  let sx = px + corner.x * w;
+  let sy = py + corner.y * h;
+  let ndc_x = (sx / 500.0) * 2.0 - 1.0;
+  let ndc_y = 1.0 - (sy / 400.0) * 2.0;
+  out.pos = vec4<f32>(ndc_x, ndc_y, z, 1.0);
+  out.uv = vec2<f32>((u0 + corner.x * w) / ATLAS_W, (v0 + corner.y * h) / ATLAS_H);
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  if (in.use_solid != 0u) {
+    return in.solid_color;
+  }
+  let c = textureSampleLevel(atlasTex, atlasSampler, in.uv, 0.0);
+  if (c.a < 0.5) {
+    discard;
+  }
+  return c;
+}
+`;
+
+// ---------------------------------------------------------------------------
+// CPU Reference Oracle + Double-Buffered Async Counter Sync State Machine
+// ---------------------------------------------------------------------------
+
+function pcgHashJs(v) {
+  let state = (Math.imul(v >>> 0, 747796405) + 2891336453) >>> 0;
+  const shift = ((state >>> 28) + 4) >>> 0;
+  const word = Math.imul(((state >>> shift) ^ state) >>> 0, 277803737) >>> 0;
+  return ((word >>> 22) ^ word) >>> 0;
+}
+
+function u01Js(h) {
+  return (h & 0x00FFFFFF) / 16777216.0;
+}
+
+function wrapXJs(x) {
+  return x - Math.floor(x / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+}
+
+function wrapYJs(y, size) {
+  const top = y - size;
+  return top - Math.floor(top / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT + size;
+}
+
+export function cpuSpawnWaveReference(waveNum, seed = 1) {
+  const wave = Math.max(1, Math.trunc(Number(waveNum) || 1)) >>> 0;
+  const count = computeWaveRockCount(wave);
+  const fastRocks = wave % 3 === 0;
+  const babyRocks = wave % 4 === 0;
+  const size = babyRocks ? 24 : 64;
+  const out = new Array(count);
+
+  for (let idx = 0; idx < count; idx++) {
+    const h0 = pcgHashJs((idx ^ Math.imul(wave, 0x9E3779B9) ^ (seed >>> 0)) >>> 0);
+    const h1 = pcgHashJs(h0);
+    const h2 = pcgHashJs(h1);
+    const h3 = pcgHashJs(h2);
+    const h4 = pcgHashJs(h3);
+    const h5 = pcgHashJs(h4);
+    const h6 = pcgHashJs(h5);
+
+    let x;
+    let y;
+    if ((h0 & 1) === 0) {
+      x = 32 - u01Js(h1) * 64;
+      y = Math.floor(u01Js(h2) * VIRTUAL_HEIGHT);
+    } else {
+      x = Math.floor(u01Js(h1) * VIRTUAL_WIDTH);
+      y = 32 - u01Js(h2) * 64;
+    }
+
+    let vx = u01Js(h3) * 5 - 2.5;
+    let vy = u01Js(h4) * 5 - 2.5;
+    if (fastRocks) {
+      vx *= 2;
+      vy *= 2;
+    }
+    const frame = (h5 % DIR_COUNT) + 1;
+    const spin = (h6 & 1) === 0 ? 1 : -1;
+    out[idx] = {
+      x: wrapXJs(x),
+      y: wrapYJs(y, size),
+      vx,
+      vy,
+      size,
+      frame,
+      spin,
+    };
+  }
+  return out;
+}
+
+export function createCounterState() {
+  return new Uint32Array(COUNTERS_U32);
+}
+
+// Carry-safe 64-bit counter folding matching Counters struct layout:
+// [0]=score_lo, [1]=score_hi, [2..5]=kills(64,48,32,24), [6]=bullet_kills, [7]=shield_kills,
+// [8]=bullets_hit, [9]=shrapnel_head, [13]=rocks_alive (from DrawIndirectArgs at bytes 48..64)
+export function foldCounterBlock(u32View) {
+  const scoreLo = BigInt(u32View[0] >>> 0);
+  const scoreHi = BigInt(u32View[1] >>> 0);
+  const deltaScore = (scoreHi << 32n) | scoreLo;
+  const k64 = u32View[2] >>> 0;
+  const k48 = u32View[3] >>> 0;
+  const k32 = u32View[4] >>> 0;
+  const k24 = u32View[5] >>> 0;
+  return {
+    deltaScore,
+    kills: {
+      64: k64,
+      48: k48,
+      32: k32,
+      24: k24,
+      total: k64 + k48 + k32 + k24,
+    },
+    bulletKills: u32View[6] >>> 0,
+    shieldKills: u32View[7] >>> 0,
+    bulletsHit: u32View[8] >>> 0,
+    shrapnelHead: u32View[9] >>> 0,
+    rocksAlive: u32View[13] >>> 0,
+  };
+}
+
+export function addCarrySafeScore(countersU32, addScore) {
+  const s = addScore >>> 0;
+  if (s === 0) return;
+  const oldLo = countersU32[0] >>> 0;
+  const nextLo = (oldLo + s) >>> 0;
+  countersU32[0] = nextLo;
+  if (0xFFFFFFFF - oldLo < s) {
+    countersU32[1] = (countersU32[1] + 1) >>> 0;
+  }
+}
+
+export function cpuStepEasyReference(rocksIn, uniforms, countersU32, bulletDeadIds) {
+  const rocksOut = [];
+  const tick = (uniforms.tick || 0) >>> 0;
+  const bullets = uniforms.bullets || [];
+  const bcount = Math.min(bullets.length, MAX_GPU_BULLETS);
+  const shrapnelSpawned = [];
+
+  for (let i = 0; i < rocksIn.length; i++) {
+    const src = rocksIn[i];
+    let vx = Math.max(-24, Math.min(24, src.vx));
+    let vy = Math.max(-24, Math.min(24, src.vy));
+    const x = wrapXJs(src.x + vx);
+    const y = wrapYJs(src.y - vy, src.size);
+    const frame = wrapDir(src.frame + src.spin);
+    const r = { x, y, vx, vy, size: src.size, frame, spin: src.spin };
+
+    const half = r.size * 0.5;
+    const rcx = r.x + half;
+    const rcy = r.y - half;
+    const tier = ROCK_TIERS[r.size] || ROCK_TIERS[24];
+    const rad = tier.radius;
+
+    let killed = false;
+    let killByShield = false;
+    let killByBullet = false;
+    let impactVx = 0;
+    let impactVy = 0;
+    let impactX = rcx;
+    let impactY = rcy;
+
+    if (uniforms.shieldActive) {
+      const sdx = rcx - uniforms.shipCx;
+      const sdy = rcy - uniforms.shipCy;
+      const srad = 15 + rad;
+      if (sdx * sdx + sdy * sdy <= srad * srad) {
+        if (uniforms.repulsorShield) {
+          r.vx = Math.max(-16, Math.min(16, r.vx - uniforms.shipVx));
+          r.vy = Math.max(-16, Math.min(16, r.vy - uniforms.shipVy));
+        }
+        if (uniforms.destructoShield) {
+          killed = true;
+          killByShield = true;
+        }
+      }
+    }
+
+    if (!killed) {
+      const brad2 = (3 + rad) * (3 + rad);
+      for (let b = 0; b < bcount; b++) {
+        const bul = bullets[b];
+        if (!bul || !bul.id) continue;
+        const bslot = bul.id & 1023;
+        if (bulletDeadIds[bslot] === (bul.id >>> 0)) continue;
+        const bcx = bul.x + 4;
+        const bcy = bul.y - 4;
+        const dx = rcx - bcx;
+        const dy = rcy - bcy;
+        if (dx * dx + dy * dy <= brad2) {
+          bulletDeadIds[bslot] = bul.id >>> 0;
+          killed = true;
+          killByBullet = true;
+          impactVx = bul.vx;
+          impactVy = bul.vy;
+          impactX = bcx;
+          impactY = bcy;
+          break;
+        }
+      }
+    }
+
+    if (!killed) {
+      rocksOut.push(r);
+      continue;
+    }
+
+    if (killByBullet) {
+      r.vx = (r.vx + impactVx) * 0.5;
+      r.vy = (r.vy + impactVy) * 0.5;
+      countersU32[6] = (countersU32[6] + 1) >>> 0;
+      countersU32[8] = (countersU32[8] + 1) >>> 0;
+    } else if (killByShield) {
+      countersU32[7] = (countersU32[7] + 1) >>> 0;
+    }
+
+    addCarrySafeScore(countersU32, tier.score);
+    if (r.size === 64) countersU32[2] = (countersU32[2] + 1) >>> 0;
+    else if (r.size === 48) countersU32[3] = (countersU32[3] + 1) >>> 0;
+    else if (r.size === 32) countersU32[4] = (countersU32[4] + 1) >>> 0;
+    else countersU32[5] = (countersU32[5] + 1) >>> 0;
+
+    if (uniforms.shrapnelEnabled) {
+      countersU32[9] = (countersU32[9] + tier.shrapnel) >>> 0;
+      shrapnelSpawned.push({ x: impactX, y: impactY, count: tier.shrapnel });
+    }
+
+    const hBase = pcgHashJs((i ^ Math.imul(tick, 0x85EBCA6B)) >>> 0);
+    const makeChild = (cx, cy, cvx, cvy, csize, h) => ({
+      x: wrapXJs(cx),
+      y: wrapYJs(cy, csize),
+      vx: Math.max(-24, Math.min(24, cvx)),
+      vy: Math.max(-24, Math.min(24, cvy)),
+      size: csize,
+      frame: (h % DIR_COUNT) + 1,
+      spin: ((h >>> 8) & 1) === 0 ? 1 : -1,
+    });
+
+    if (r.size === 64) {
+      rocksOut.push(makeChild(r.x, r.y, r.vx, r.vy, 48, pcgHashJs(hBase)));
+      rocksOut.push(makeChild(r.x + 16, r.y - 32, r.vx, -r.vy, 32, pcgHashJs(hBase + 1)));
+      rocksOut.push(makeChild(r.x + 40, r.y - 16, -r.vx, r.vy, 24, pcgHashJs(hBase + 2)));
+    } else if (r.size === 48) {
+      rocksOut.push(makeChild(r.x, r.y, r.vx, -r.vy, 32, pcgHashJs(hBase)));
+      rocksOut.push(makeChild(r.x + 24, r.y - 24, -r.vx, r.vy, 24, pcgHashJs(hBase + 1)));
+    } else if (r.size === 32) {
+      rocksOut.push(makeChild(r.x, r.y, r.vx, r.vy, 24, pcgHashJs(hBase)));
+      rocksOut.push(makeChild(r.x + 8, r.y - 8, -r.vx, -r.vy, 24, pcgHashJs(hBase + 1)));
+    }
+  }
+
+  countersU32[13] = rocksOut.length >>> 0;
+  return { rocksOut, shrapnelSpawned };
+}
+
+// Double-buffered non-blocking sync scheduler state machine.
+// Coordinates 2 staging slots ('idle' | 'mapping'), periodic every-N-tick syncs,
+// immediate forced flushes (wave clear / toggle-off / save), and stale-wave token rejection.
+export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS } = {}) {
+  let interval = sanitizeSyncTicks(syncIntervalTicks);
+  let ticksSinceSync = 0;
+  let waveToken = 1;
+  const slots = ['idle', 'idle'];
+  let nextSlot = 0;
+  let inFlightCount = 0;
+
+  return {
+    getInterval: () => interval,
+    setIntervalTicks(n) {
+      interval = sanitizeSyncTicks(n);
+      return interval;
+    },
+    getTicksSinceSync: () => ticksSinceSync,
+    getWaveToken: () => waveToken,
+    getSlotStates: () => [slots[0], slots[1]],
+    isBusy: () => inFlightCount > 0,
+    onWaveReset() {
+      waveToken++;
+      ticksSinceSync = 0;
+    },
+    onTickDispatched({ force = false } = {}) {
+      ticksSinceSync++;
+      if (!force && ticksSinceSync < interval) {
+        return { shouldSync: false, slot: -1, waveToken };
+      }
+      let chosen = -1;
+      for (let i = 0; i < 2; i++) {
+        const idx = (nextSlot + i) & 1;
+        if (slots[idx] === 'idle') {
+          chosen = idx;
+          break;
+        }
+      }
+      if (chosen === -1) {
+        // Both staging slots currently mapping; defer to next tick without stalling GPU.
+        return { shouldSync: false, slot: -1, waveToken, backpressure: true };
+      }
+      slots[chosen] = 'mapping';
+      nextSlot = chosen ^ 1;
+      inFlightCount++;
+      ticksSinceSync = 0;
+      return { shouldSync: true, slot: chosen, waveToken };
+    },
+    completeSlot(slot, token) {
+      if (slot !== 0 && slot !== 1) return { accepted: false };
+      if (slots[slot] === 'mapping') {
+        slots[slot] = 'idle';
+        inFlightCount = Math.max(0, inFlightCount - 1);
+      }
+      return { accepted: token === waveToken };
+    },
+    reset() {
+      ticksSinceSync = 0;
+      waveToken++;
+      slots[0] = 'idle';
+      slots[1] = 'idle';
+      inFlightCount = 0;
+    },
+  };
+}

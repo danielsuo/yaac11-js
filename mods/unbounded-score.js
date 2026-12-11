@@ -26,6 +26,7 @@ import {
 } from '../src/constants.js';
 import { sanitizeEntityMotion } from '../src/engine.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
+import { computeWaveRockCount } from './gpu-easy-shaders.js';
 
 export const STOCK_MAX_SCORE = BigInt(DEFAULTS.maxScore);
 export const BEST_SCORE_STORAGE_KEY = 'yaac11.scorePlus.bestScore';
@@ -868,6 +869,15 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   let cachedRocksLeft = { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
 
   const getCachedRocksLeft = () => {
+    if (engine?._gpuEasyBridge?.isActive?.()) {
+      const liveGpu = Math.max(0, Math.trunc(Number(engine._gpuEasyBridge.getRocksAlive?.()) || 0));
+      return {
+        live: liveGpu,
+        total: liveGpu,
+        bySize: { 64: 0, 48: 0, 32: 0, 24: 0 },
+        gpuMode: true,
+      };
+    }
     const len = Array.isArray(engine?.rocks) ? engine.rocks.length : 0;
     const wave = Number(engine?.wave) || 0;
     if (rocksLeftDirty || len !== cachedRocksLen || wave !== cachedRocksWave) {
@@ -1090,11 +1100,28 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           }
           engine.scoreDirty = baseline.score > 0n;
           engine.wave = waveN;
-          if (origInitWave) {
-            origInitWave(waveN);
-          }
-          if (typeof engine.renderPlayfield === 'function') {
-            engine.renderPlayfield();
+          let expectedPeakRocks = 0;
+          if (engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.()) {
+            engine.rocks.length = 0;
+            engine.fastRocks = waveN % 3 === 0;
+            engine.babyRocks = waveN % 4 === 0;
+            engine.justMiners = waveN % 5 === 0;
+            engine.bonusORama = waveN % 11 === 0;
+            engine.rockSetIndex = (waveN - 1) % ROCKSET_COUNT;
+            if (engine._gpuEasyBridge.isActive?.()) {
+              engine._gpuEasyBridge.spawnWaveDirect(waveN);
+            } else {
+              engine._gpuEasyBridge.markPendingGpuWaveSpawn();
+            }
+            expectedPeakRocks = computeWaveRockCount(waveN);
+          } else {
+            if (origInitWave) {
+              origInitWave(waveN);
+            }
+            if (typeof engine.renderPlayfield === 'function') {
+              engine.renderPlayfield();
+            }
+            expectedPeakRocks = engine?.rocks?.length || 0;
           }
           counters = createEmptyRunCounters();
           counters.wavesCleared = baseline.wavesCleared;
@@ -1102,8 +1129,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           counters.startBaselineScore = baseline.score;
           counters.startBaselineRocks = baseline.rocks.total;
           counters.rocks = { ...baseline.rocks };
+          counters.peakRocks = Math.max(0, expectedPeakRocks);
+        } else {
+          counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
         }
-        counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
         if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
       } finally {
         stepDepth--;
@@ -1389,7 +1418,66 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     };
   }
 
+  if (engine?._gpuEasyBridge?.attachScoreHooks) {
+    engine._gpuEasyBridge.attachScoreHooks({
+      applyGpuSyncDelta(folded) {
+        if (!folded) return;
+        const delta = toNonNegativeBigInt(folded.deltaScore);
+        if (delta > 0n) {
+          score += delta;
+          const stockVal = Number(score > STOCK_MAX_SCORE ? STOCK_MAX_SCORE : score);
+          if (origSetScore) origSetScore(stockVal);
+          else if (engine) engine.score = stockVal;
+          if (engine) engine.scoreDirty = true;
+          updateBestIfNeeded();
+        }
+        const k = folded.kills || {};
+        counters.rocks[64] += Number(k[64] || 0);
+        counters.rocks[48] += Number(k[48] || 0);
+        counters.rocks[32] += Number(k[32] || 0);
+        counters.rocks[24] += Number(k[24] || 0);
+        counters.rocks.total += Number(k.total || 0);
+        counters.combat.bulletKills += Number(folded.bulletKills || 0);
+        counters.combat.shieldKills += Number(folded.shieldKills || 0);
+        counters.combat.bulletsHit += Number(folded.bulletsHit || 0);
+        counters.peakRocks = Math.max(counters.peakRocks, Number(folded.rocksAlive || 0));
+        rocksLeftDirty = true;
+        emit(true);
+      },
+      onGpuWaveCleared(nextWave) {
+        counters.wavesCleared++;
+        counters.peakRocks = Math.max(counters.peakRocks, computeWaveRockCount(nextWave));
+        rocksLeftDirty = true;
+        emit(true);
+      },
+      onGpuWaveSpawned(_waveNum, count) {
+        counters.peakRocks = Math.max(counters.peakRocks, Number(count || 0));
+        rocksLeftDirty = true;
+        emit(true);
+      },
+      onGpuModeChanged(gpuOn, rocksAlive) {
+        if (gpuOn) {
+          counters.peakRocks = Math.max(counters.peakRocks, Number(rocksAlive || 0));
+        }
+        rocksLeftDirty = true;
+        emit(true);
+      },
+      onCpuRocksRestored() {
+        rocksLeftDirty = true;
+        counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+        emit(true);
+      },
+      onGpuFrameRendered() {
+        recordFpsSample();
+        emit();
+      },
+    });
+  }
+
   const destroy = () => {
+    if (engine?._gpuEasyBridge?.attachScoreHooks) {
+      engine._gpuEasyBridge.attachScoreHooks(null);
+    }
     if (origAddScore) engine.addScore = origAddScore;
     if (origSetScore) engine.setScore = origSetScore;
     if (origStartNewGame) engine.startNewGame = origStartNewGame;
@@ -1418,11 +1506,18 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     pendingFullRestore = null;
     pendingStartWave = waveN === 1 ? null : waveN;
     if (typeof engine?.startNewGame === 'function') {
+      const preserveGpu = Boolean(engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.());
+      if (preserveGpu) {
+        engine._gpuEasyBridge.setWaveJumpPreservingGpu(true);
+      }
       insideModStart = true;
       try {
         engine.startNewGame();
       } finally {
         insideModStart = false;
+        if (preserveGpu && engine?.state !== GameState.START_NEW_FADE_OUT) {
+          engine._gpuEasyBridge.setWaveJumpPreservingGpu(false);
+        }
       }
     }
     return waveN;
@@ -1435,6 +1530,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED);
     if (!canSave) {
       return { ok: false, error: 'Start a game to save' };
+    }
+    if (engine?._gpuEasyBridge?.isActive?.() && Array.isArray(engine.rocks) && engine.rocks.length === 0
+      && (engine._gpuEasyBridge.getRocksAlive?.() || 0) > 0) {
+      return { ok: false, error: 'Read back GPU rocks before saving' };
     }
     const payload = captureFullSaveState(engine, getStats());
     if (!payload) return { ok: false, error: 'Capture failed' };
@@ -1452,6 +1551,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (!payload) return { ok: false, error: 'Slot is empty' };
     pendingStartWave = null;
     pendingFullRestore = payload;
+    engine?._gpuEasyBridge?.exitForLoad?.();
     if (typeof engine?.loadSavedGame === 'function') {
       insideModLoad = true;
       try {
@@ -2421,7 +2521,10 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     setText(peakRocksRow.val, formatCount(stats.peakRocks));
     const rl = stats.rocksLeft || { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
     const bySz = rl.bySize || { 64: 0, 48: 0, 32: 0, 24: 0 };
-    setText(rocksLeftRow.val, `${formatCount(rl.live)} / ${formatCount(rl.total)}`);
+    setText(
+      rocksLeftRow.val,
+      rl.gpuMode ? `${formatCount(rl.live)} (GPU)` : `${formatCount(rl.live)} / ${formatCount(rl.total)}`,
+    );
 
     const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
     const modsKey = `${startOffset}|${stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD'}`;
@@ -2772,9 +2875,24 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
       e.stopPropagation();
     }
   };
-  const onSlotSaveHandlers = slotViews.map((v, idx) => () => {
-    const res = ctrl.saveSlot(idx);
-    setSaveStatus(res.ok ? `Saved S${idx + 1}` : res.error, !res.ok);
+  const onSlotSaveHandlers = slotViews.map((v, idx) => async () => {
+    let prep = null;
+    if (engine?._gpuEasyBridge?.prepareRocksForSave) {
+      prep = await engine._gpuEasyBridge.prepareRocksForSave();
+      if (!prep.ok) {
+        setSaveStatus(prep.error || 'GPU readback failed', true);
+        if (typeof v.saveBtn.blur === 'function') v.saveBtn.blur();
+        return;
+      }
+    } else if (engine?._gpuEasyBridge?.flushSync) {
+      await engine._gpuEasyBridge.flushSync();
+    }
+    try {
+      const res = ctrl.saveSlot(idx);
+      setSaveStatus(res.ok ? `Saved S${idx + 1}` : res.error, !res.ok);
+    } finally {
+      engine?._gpuEasyBridge?.finishSaveAfterReadback?.(prep);
+    }
     if (typeof v.saveBtn.blur === 'function') v.saveBtn.blur();
   });
   const onSlotLoadHandlers = slotViews.map((v, idx) => () => {
@@ -2782,8 +2900,24 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     setSaveStatus(res.ok ? `Loaded S${idx + 1}` : res.error, !res.ok);
     if (typeof v.loadBtn.blur === 'function') v.loadBtn.blur();
   });
-  const onExportClick = () => {
-    const json = ctrl.exportSaveJson();
+  const onExportClick = async () => {
+    let prep = null;
+    if (engine?._gpuEasyBridge?.prepareRocksForSave) {
+      prep = await engine._gpuEasyBridge.prepareRocksForSave();
+      if (!prep.ok) {
+        setSaveStatus(prep.error || 'GPU readback failed', true);
+        if (typeof exportBtn.blur === 'function') exportBtn.blur();
+        return;
+      }
+    } else if (engine?._gpuEasyBridge?.flushSync) {
+      await engine._gpuEasyBridge.flushSync();
+    }
+    let json = null;
+    try {
+      json = ctrl.exportSaveJson();
+    } finally {
+      engine?._gpuEasyBridge?.finishSaveAfterReadback?.(prep);
+    }
     if (!json) {
       setSaveStatus('Nothing to export', true);
       return;

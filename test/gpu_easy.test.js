@@ -1,0 +1,858 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+import {
+  BULLET_DEAD_TABLE_LEN,
+  COUNTERS_U32,
+  DEFAULT_GPU_SYNC_TICKS,
+  EASY_ATLAS_H,
+  EASY_ATLAS_W,
+  MAX_GPU_BULLETS,
+  PREPARE_DISPATCH_WGSL,
+  RENDER_EASY_WGSL,
+  ROCK_STRIDE_BYTES,
+  SHRAPNEL_STRIDE_BYTES,
+  SPAWN_WAVE_WGSL,
+  STEP_EASY_WGSL,
+  addCarrySafeScore,
+  computeWaveRockCount,
+  cpuStepEasyReference,
+  createSyncScheduler,
+  foldCounterBlock,
+  packEasySpriteAtlasRgba,
+  sanitizeSyncTicks,
+} from '../mods/gpu-easy-shaders.js';
+import { WebGPUEasyEngine, probeWebGPUAvailability } from '../mods/gpu-easy.js';
+import {
+  EASY_DEFAULT_SETTINGS,
+  EASY_SETTINGS_STORAGE_KEY,
+  createEasyController,
+  initEasyButtonMod,
+  sanitizeEasySettings,
+} from '../mods/easy-button.js';
+import { createUnboundedScoreController } from '../mods/unbounded-score.js';
+import { GameState, ROCK_TIERS } from '../src/constants.js';
+import { loadGraphicsAssets } from '../src/assets.js';
+import { YaacEngine } from '../src/engine.js';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+let cachedAssets = null;
+async function getAssets() {
+  if (!cachedAssets) {
+    cachedAssets = await loadGraphicsAssets(async (rel) => {
+      const buf = await readFile(path.join(ROOT_DIR, rel));
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    });
+  }
+  return cachedAssets;
+}
+
+function makeFakeDom() {
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    let hidden = false;
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id: '',
+      style: {},
+      children: [],
+      textContent: '',
+      title: '',
+      checked: false,
+      disabled: false,
+      value: '',
+      type: '',
+      blurred: 0,
+      get hidden() { return hidden; },
+      set hidden(v) { hidden = Boolean(v); },
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (n, force) => {
+          if (force === undefined) {
+            if (classes.has(n)) classes.delete(n); else classes.add(n);
+            return classes.has(n);
+          }
+          if (force) classes.add(n); else classes.delete(n);
+          return Boolean(force);
+        },
+        contains: (n) => classes.has(n),
+      },
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { this.children.push(...cs); },
+      remove() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        const list = listeners.get(ev);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch(ev, evtObj = {}) {
+        const e = { preventDefault() {}, stopPropagation() {}, target: node, ...evtObj };
+        for (const fn of [...(listeners.get(ev) || [])]) fn(e);
+      },
+      blur() { this.blurred++; },
+      getBoundingClientRect: () => ({ left: 100, top: 80, right: 600, bottom: 480, width: 500, height: 400 }),
+    };
+    Object.defineProperty(node, 'className', {
+      get: () => [...classes].join(' '),
+      set: (v) => {
+        classes.clear();
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+    });
+    return node;
+  };
+
+  const head = makeEl('head');
+  const body = makeEl('body');
+  const desktop = makeEl('div');
+  const windowEl = makeEl('div');
+  const gpuEasyCanvas = makeEl('canvas');
+  gpuEasyCanvas.hidden = true;
+
+  const doc = {
+    head,
+    body,
+    hidden: false,
+    createElement: makeEl,
+    getElementById: () => null,
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 860,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const ui = {
+    desktop,
+    windowEl,
+    gpuEasyCanvas,
+    playfieldW: 500,
+    maximized: false,
+    _gpuEasyHook: null,
+    setGpuEasyHook(h) { this._gpuEasyHook = h || null; },
+    fitToViewport() {},
+    render() {},
+    syncHud() {},
+    syncMenuStates() {},
+    openModal() {},
+  };
+  return { doc, win, ui };
+}
+
+function makeMockGpuEngine() {
+  let syncTicks = DEFAULT_GPU_SYNC_TICKS;
+  let scheduler = createSyncScheduler({ syncIntervalTicks: syncTicks });
+  const mock = {
+    ready: true,
+    lost: false,
+    active: false,
+    currentWave: 1,
+    lastKnownRocksAlive: 0,
+    rocks: [],
+    spawnCalls: [],
+    uploadCalls: [],
+    stepCalls: 0,
+    renderCalls: 0,
+    readBackCalls: 0,
+    onCounterSync: null,
+    onWaveCleared: null,
+    onDeviceLost: null,
+    setSyncTicks(n) {
+      syncTicks = sanitizeSyncTicks(n);
+      scheduler.setIntervalTicks(syncTicks);
+      return syncTicks;
+    },
+    getSyncTicks: () => syncTicks,
+    setActive(v) {
+      mock.active = Boolean(v && mock.ready && !mock.lost);
+      return mock.active;
+    },
+    spawnWave(wave) {
+      mock.currentWave = wave;
+      const count = computeWaveRockCount(wave);
+      mock.lastKnownRocksAlive = count;
+      mock.rocks = [];
+      mock.spawnCalls.push({ wave, count });
+      scheduler.onWaveReset();
+      return true;
+    },
+    uploadFromRocks(rocks, wave) {
+      mock.currentWave = wave;
+      mock.rocks = (rocks || []).filter((r) => r && !r.dead).map((r) => ({ ...r }));
+      mock.lastKnownRocksAlive = mock.rocks.length;
+      mock.uploadCalls.push({ wave, count: mock.rocks.length });
+      scheduler.onWaveReset();
+      return true;
+    },
+    stepTick() {
+      mock.stepCalls++;
+    },
+    renderFrame() {
+      mock.renderCalls++;
+    },
+    emitFakeSync({ deltaScore = 250n, k64 = 0, k48 = 0, k32 = 0, k24 = 1, bulletKills = 1, shieldKills = 0, bulletsHit = 1, rocksAlive = 5 } = {}) {
+      mock.lastKnownRocksAlive = rocksAlive;
+      const u32 = new Uint32Array(COUNTERS_U32);
+      const lo = Number(deltaScore & 0xFFFFFFFFn) >>> 0;
+      const hi = Number((deltaScore >> 32n) & 0xFFFFFFFFn) >>> 0;
+      u32[0] = lo;
+      u32[1] = hi;
+      u32[2] = k64;
+      u32[3] = k48;
+      u32[4] = k32;
+      u32[5] = k24;
+      u32[6] = bulletKills;
+      u32[7] = shieldKills;
+      u32[8] = bulletsHit;
+      u32[13] = rocksAlive;
+      const folded = foldCounterBlock(u32);
+      mock.onCounterSync?.(folded, mock.currentWave);
+      if (rocksAlive === 0 && mock.active) {
+        mock.onWaveCleared?.(mock.currentWave);
+      }
+      return folded;
+    },
+    async flushSync() {
+      return mock.emitFakeSync({ deltaScore: 1900n, k64: 1, k48: 1, k32: 2, k24: 6, bulletKills: 10, bulletsHit: 10, rocksAlive: 4 });
+    },
+    async readBackRocks() {
+      mock.readBackCalls++;
+      return mock.rocks.length > 0 ? mock.rocks : [
+        {
+          kind: 'rock',
+          size: 48,
+          x: 110,
+          y: 120,
+          ix: 110,
+          iy: 120,
+          vx: 1.5,
+          vy: -1.0,
+          width: 48,
+          height: 48,
+          radius: ROCK_TIERS[48].radius,
+          mass: ROCK_TIERS[48].mass,
+          hasFriction: false,
+          frame: 1,
+          spin: 1,
+          dead: false,
+        },
+      ];
+    },
+    triggerDeviceLost() {
+      mock.lost = true;
+      mock.ready = false;
+      mock.active = false;
+      mock.onDeviceLost?.({ reason: 'destroyed' });
+    },
+    destroy() {
+      mock.active = false;
+      mock.ready = false;
+    },
+  };
+  return mock;
+}
+
+test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
+  assert.equal(ROCK_STRIDE_BYTES, 32);
+  assert.equal(SHRAPNEL_STRIDE_BYTES, 24);
+  for (const [name, wgsl] of [
+    ['PREPARE_DISPATCH_WGSL', PREPARE_DISPATCH_WGSL],
+    ['SPAWN_WAVE_WGSL', SPAWN_WAVE_WGSL],
+    ['STEP_EASY_WGSL', STEP_EASY_WGSL],
+    ['RENDER_EASY_WGSL', RENDER_EASY_WGSL],
+  ]) {
+    assert.ok(typeof wgsl === 'string' && wgsl.length > 100, `${name} must be non-empty`);
+    assert.ok(wgsl.includes('fn '), `${name} must declare WGSL entrypoints`);
+  }
+  assert.ok(STEP_EASY_WGSL.includes('workgroupBarrier'), 'step_easy.wgsl must use workgroup tree reduction');
+  assert.ok(STEP_EASY_WGSL.includes('atomicAdd'), 'step_easy.wgsl must perform carry-safe atomic accumulation');
+  assert.ok(RENDER_EASY_WGSL.includes('draw_ship_bullet') || RENDER_EASY_WGSL.includes('pass_kind'), 'render_easy.wgsl must dispatch entity passes');
+});
+
+test('computeWaveRockCount, carry-safe 64-bit counters, and sync scheduler double-buffering', () => {
+  // Wave rock counts: normal floor(w/2)+3, baby (w%4===0) 5x.
+  assert.equal(computeWaveRockCount(1), 3);
+  assert.equal(computeWaveRockCount(2), 4);
+  assert.equal(computeWaveRockCount(4), 25); // 5 * 5
+  assert.equal(computeWaveRockCount(50000), 125015);
+  assert.equal(computeWaveRockCount(1000000), 2500015);
+
+  // Carry-safe 64-bit score folding across 32-bit overflow boundary.
+  const u32 = new Uint32Array(COUNTERS_U32);
+  u32[0] = 0xFFFFFFF0;
+  u32[1] = 0;
+  addCarrySafeScore(u32, 32); // overflows 2^32: 0xFFFFFFF0 + 32 = 0x1_0000_0010
+  assert.equal(u32[0], 0x10);
+  assert.equal(u32[1], 1);
+  u32[2] = 2; u32[3] = 3; u32[4] = 4; u32[5] = 5;
+  u32[6] = 12; u32[7] = 2; u32[8] = 11; u32[9] = 40; u32[13] = 77;
+  const folded = foldCounterBlock(u32);
+  assert.equal(folded.deltaScore, (1n << 32n) + 0x10n);
+  assert.deepEqual(folded.kills, { 64: 2, 48: 3, 32: 4, 24: 5, total: 14 });
+  assert.equal(folded.bulletKills, 12);
+  assert.equal(folded.shieldKills, 2);
+  assert.equal(folded.bulletsHit, 11);
+  assert.equal(folded.rocksAlive, 77);
+
+  // Double-buffered sync scheduler: periodic interval, backpressure, and stale-wave rejection.
+  const sched = createSyncScheduler({ syncIntervalTicks: 4 });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(sched.onTickDispatched().shouldSync, false);
+  }
+  const s0 = sched.onTickDispatched();
+  assert.equal(s0.shouldSync, true);
+  assert.equal(s0.slot, 0);
+  const tokenW1 = s0.waveToken;
+
+  // Next 3 ticks shouldn't sync, 4th tick grabs slot 1 while slot 0 is still mapping.
+  for (let i = 0; i < 3; i++) assert.equal(sched.onTickDispatched().shouldSync, false);
+  const s1 = sched.onTickDispatched();
+  assert.equal(s1.shouldSync, true);
+  assert.equal(s1.slot, 1);
+
+  // If both slots are mapping, forced/periodic sync skips cleanly without wedging.
+  assert.equal(sched.onTickDispatched({ force: true }).shouldSync, false);
+
+  // Reset wave advances token: completing old slot 0 must be rejected as stale!
+  sched.onWaveReset();
+  assert.equal(sched.completeSlot(0, tokenW1).accepted, false);
+  assert.equal(sched.completeSlot(1, tokenW1).accepted, false);
+
+  const s2 = sched.onTickDispatched({ force: true });
+  assert.equal(s2.shouldSync, true);
+  assert.equal(sched.completeSlot(s2.slot, s2.waveToken).accepted, true);
+});
+
+test('cpuStepEasyReference matches 4-tier rock split, Destructo vs Repulsor shield, and compaction-safe bullet ID claiming', () => {
+  const counters = new Uint32Array(COUNTERS_U32);
+  const deadIds = new Uint32Array(BULLET_DEAD_TABLE_LEN);
+  const rocks = [
+    { x: 100, y: 100, vx: 1, vy: 0, size: 64, frame: 1, spin: 1 },
+    { x: 300, y: 200, vx: -1, vy: 0, size: 48, frame: 2, spin: -1 },
+  ];
+  const out = cpuStepEasyReference(
+    rocks,
+    {
+      shipCx: 323,
+      shipCy: 176,
+      shipVx: 0,
+      shipVy: 0,
+      shieldActive: true,
+      destructoShield: true,
+      repulsorShield: false,
+      tick: 5,
+      shrapnelEnabled: true,
+      bullets: [{ x: 129, y: 72, vx: 5, vy: 0, id: 42 }],
+    },
+    counters,
+    deadIds,
+  );
+  // Rock 0 (64) splits into [48, 32, 24]; Rock 1 (48) splits into [32, 24] -> 5 rocks out!
+  assert.equal(out.rocksOut.length, 5);
+  assert.deepEqual(out.rocksOut.map((r) => r.size), [48, 32, 24, 32, 24]);
+  assert.equal(deadIds[42 & 1023], 42);
+  assert.equal(counters[0], 25 + 75); // 64 (25) + 48 (75)
+  assert.equal(counters[2], 1); // 1x 64-rock
+  assert.equal(counters[3], 1); // 1x 48-rock
+  assert.equal(counters[6], 1); // 1 bulletKill
+  assert.equal(counters[7], 1); // 1 shieldKill
+  assert.equal(counters[8], 1); // 1 bulletHit
+  assert.ok(out.shrapnelSpawned.length > 0);
+
+  // Regression: when earlier bullets expire and compact left, a hit bullet (id=42) shifted to index 0 must NOT resurrect.
+  const countersCompact = new Uint32Array(COUNTERS_U32);
+  const compactOut = cpuStepEasyReference(
+    [{ x: 100, y: 100, vx: 0, vy: 0, size: 32, frame: 1, spin: 1 }],
+    {
+      shipCx: 0,
+      shipCy: 0,
+      shipVx: 0,
+      shipVy: 0,
+      shieldActive: false,
+      destructoShield: false,
+      repulsorShield: false,
+      tick: 6,
+      shrapnelEnabled: false,
+      bullets: [{ x: 112, y: 88, vx: 0, vy: 0, id: 42 }],
+    },
+    countersCompact,
+    deadIds,
+  );
+  assert.equal(compactOut.rocksOut.length, 1, 'compacted dead bullet id=42 must stay dead and NOT kill another rock');
+  assert.equal(countersCompact[6], 0);
+
+  // Repulsor Shield without Destructo bounces rock away without killing it.
+  const counters2 = new Uint32Array(COUNTERS_U32);
+  const repulseOut = cpuStepEasyReference(
+    [{ x: 200, y: 200, vx: 2, vy: 0, size: 64, frame: 1, spin: 1 }],
+    {
+      shipCx: 245,
+      shipCy: 168,
+      shipVx: 6,
+      shipVy: 0,
+      shieldActive: true,
+      destructoShield: false,
+      repulsorShield: true,
+      tick: 6,
+      shrapnelEnabled: false,
+      bullets: [],
+    },
+    counters2,
+    new Uint32Array(BULLET_DEAD_TABLE_LEN),
+  );
+  assert.equal(repulseOut.rocksOut.length, 1);
+  assert.equal(repulseOut.rocksOut[0].size, 64);
+  assert.ok(repulseOut.rocksOut[0].vx < 0, 'repulsor must push rock away from ship');
+  assert.equal(counters2[0], 0);
+});
+
+test('packEasySpriteAtlasRgba & probeWebGPUAvailability filter software adapters and pack sprites', async () => {
+  const assets = await getAssets();
+  const { data: atlas, width, height } = packEasySpriteAtlasRgba(assets);
+  assert.equal(width, EASY_ATLAS_W);
+  assert.equal(height, EASY_ATLAS_H);
+  assert.equal(atlas.length, EASY_ATLAS_W * EASY_ATLAS_H * 4);
+
+  // Verify non-zero alpha pixels exist in rock0 and ship regions.
+  let rockAlphaCount = 0;
+  for (let i = 3; i < 1024 * 128 * 4; i += 4) {
+    if (atlas[i] > 0) rockAlphaCount++;
+  }
+  assert.ok(rockAlphaCount > 100, 'rock frames must have opaque pixels in atlas');
+
+  let shipAlphaCount = 0;
+  const shipOffset = 8 * 280 * EASY_ATLAS_W * 4;
+  for (let i = shipOffset + 3; i < shipOffset + EASY_ATLAS_W * 32 * 4; i += 4) {
+    if (atlas[i] > 0) shipAlphaCount++;
+  }
+  assert.ok(shipAlphaCount > 50, 'ship frames must have opaque pixels in atlas');
+
+  // Probe filtering: null, software fallback, low limits, valid hardware adapter.
+  assert.equal((await probeWebGPUAvailability(null)).supported, false);
+  assert.equal((await probeWebGPUAvailability({
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: true,
+        info: { description: 'Google SwiftShader' },
+        limits: { maxStorageBuffersInVertexStage: 8, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+      }),
+    },
+  })).supported, false);
+  assert.equal((await probeWebGPUAvailability({
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: false,
+        info: { vendor: 'nvidia', description: 'RTX' },
+        limits: { maxStorageBuffersInVertexStage: 2, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+      }),
+    },
+  })).supported, false);
+  const hw = await probeWebGPUAvailability({
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: false,
+        info: { vendor: 'nvidia', description: 'RTX 4090' },
+        limits: { maxStorageBuffersInVertexStage: 8, maxStorageBufferBindingSize: 256 * 1024 * 1024 },
+      }),
+    },
+  });
+  assert.equal(hw.supported, true);
+  assert.match(hw.renderer, /RTX 4090/);
+});
+
+test('EASY + GPU (WGSL) end-to-end: opt-in toggle, Wave 1M zero-CPU-alloc jump, SCORE+ sync, audio mute, readback & device-lost fallback', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.25 });
+  const { doc, win, ui } = makeFakeDom();
+  const audioCalls = [];
+  const audio = {
+    unlock() {},
+    applyConfig(cfg) { audioCalls.push({ sound: Boolean(cfg.sound), music: Boolean(cfg.music) }); },
+  };
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  const mockGpu = makeMockGpuEngine();
+  engine.startNewGame();
+  assert.equal(engine.state, GameState.PLAYING);
+  const initialCpuRocks = engine.rocks.length;
+  assert.equal(initialCpuRocks, 3);
+
+  const easyCtrl = createEasyController({
+    engine,
+    ui,
+    audio,
+    storage,
+    gpuEngine: mockGpu,
+    settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true, gpuSyncTicks: 4 },
+  });
+  const scoreCtrl = createUnboundedScoreController({ engine, ui, storage });
+
+  // 1) Engage EASY with GPU (WGSL) enabled: uploads CPU rocks, clears engine.rocks, mutes audio, installs render hook.
+  assert.equal(easyCtrl.engage(), true);
+  assert.equal(easyCtrl.isGpuActive(), true);
+  assert.equal(mockGpu.uploadCalls.length, 1);
+  assert.equal(mockGpu.uploadCalls[0].count, 3);
+  assert.equal(engine.rocks.length, 0);
+  assert.equal(ui._gpuEasyHook?.active, true);
+  assert.deepEqual(audioCalls[audioCalls.length - 1], { sound: false, music: false });
+
+  // Stepping ticks delegates rock physics to GPU engine, never crashing CPU engine.
+  engine.stepTicks(3);
+  assert.equal(mockGpu.stepCalls, 3);
+  ui._gpuEasyHook.renderFrame();
+  assert.equal(mockGpu.renderCalls, 1);
+
+  // 2) GPU counter sync folds 64-bit deltas into SCORE+ BigInt score & kill counters.
+  mockGpu.emitFakeSync({ deltaScore: 10000000n, k64: 1, k48: 1, k32: 2, k24: 6, bulletKills: 9, shieldKills: 1, bulletsHit: 9, rocksAlive: 2 });
+  assert.equal(scoreCtrl.getScore(), 10000000n);
+  assert.equal(scoreCtrl.isOverCap(), true);
+  assert.equal(scoreCtrl.getStats().rocks.total, 10);
+  assert.equal(scoreCtrl.getStats().rocksLeft.live, 2);
+  assert.equal(scoreCtrl.getStats().rocksLeft.gpuMode, true);
+
+  // 3) GPU wave clear advances engine.wave -> 2, updates SCORE+ wavesCleared, and spawns wave 2 on GPU.
+  mockGpu.emitFakeSync({ deltaScore: 500n, k24: 2, bulletKills: 2, bulletsHit: 2, rocksAlive: 0 });
+  assert.equal(engine.wave, 2);
+  assert.equal(scoreCtrl.getStats().wavesCleared, 1);
+  assert.equal(mockGpu.spawnCalls.length, 1);
+  assert.equal(mockGpu.spawnCalls[0].wave, 2);
+
+  // 4) Start at Wave 1,000,000 while EASY + GPU engaged: skips 500k CPU rock allocations and spawns directly on GPU!
+  scoreCtrl.startAtWave(1000000);
+  assert.equal(engine.wave, 1000000);
+  assert.equal(engine.rocks.length, 0, 'Wave 1M must NOT allocate CPU rocks when GPU mode is engaged');
+  assert.equal(easyCtrl.isActive(), true);
+  assert.equal(easyCtrl.isGpuActive(), true);
+  const lastSpawn = mockGpu.spawnCalls[mockGpu.spawnCalls.length - 1];
+  assert.equal(lastSpawn.wave, 1000000);
+  assert.equal(lastSpawn.count, 2500015);
+  assert.equal(scoreCtrl.getStats().peakRocks, 2500015);
+
+  // 5) Toggle GPU (WGSL) OFF mid-run: reads rocks back to CPU, unsets GPU hook, restores audio.
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: false });
+  assert.equal(easyCtrl.isGpuActive(), false);
+  assert.equal(ui._gpuEasyHook, null);
+  assert.deepEqual(audioCalls[audioCalls.length - 1], { sound: Boolean(engine.config.sound), music: Boolean(engine.config.music) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(mockGpu.readBackCalls >= 1);
+  assert.ok(engine.rocks.length > 0, 'rocks must be restored to CPU array on GPU toggle off');
+
+  // 6) Re-enable GPU (WGSL) and test device.lost graceful fallback to CPU.
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: true });
+  assert.equal(easyCtrl.isGpuActive(), true);
+  mockGpu.triggerDeviceLost();
+  assert.equal(easyCtrl.isGpuActive(), false);
+  assert.equal(ui._gpuEasyHook, null);
+  assert.match(easyCtrl.getGpuStatus(), /device lost/i);
+
+  scoreCtrl.destroy();
+  easyCtrl.destroy();
+});
+
+test('initEasyButtonMod DOM renders ENGINE GPU (WGSL) & Sync controls, disables when WebGPU unavailable, and persists', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+  const { doc, win, ui } = makeFakeDom();
+  const mem = new Map();
+  win.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  // Without navigator.gpu -> disabled checkbox + Unavailable status.
+  const modNoGpu = initEasyButtonMod({ engine, ui, doc, win });
+  assert.equal(modNoGpu.gpuCheckbox.id, 'yaac-easy-gpu-wgsl');
+  assert.equal(modNoGpu.gpuCheckbox.disabled, true);
+  assert.match(modNoGpu.gpuStatusEl.textContent, /Unavailable/i);
+  assert.equal(modNoGpu.gpuSyncInput.type, 'number');
+  assert.equal(modNoGpu.gpuSyncInput.min, '1');
+  assert.equal(modNoGpu.gpuSyncInput.max, '1000');
+  assert.equal(modNoGpu.gpuSyncInput.value, '10');
+  modNoGpu.destroy();
+
+  // With injected mock GPU engine -> enabled checkbox, numeric Sync 1..1000 input & blurs on commit.
+  const mockGpu = makeMockGpuEngine();
+  const modGpu = initEasyButtonMod({ engine, ui, doc, win, gpuEngine: mockGpu });
+  assert.equal(modGpu.gpuCheckbox.disabled, false);
+  assert.equal(modGpu.gpuStatusEl.textContent, 'Ready');
+
+  // Supports arbitrary sync ticks like 100t and stops keydown propagation while typing.
+  let keyStopped = false;
+  modGpu.gpuSyncInput.value = '100';
+  modGpu.gpuSyncInput.dispatch('keydown', { key: 'Enter', stopPropagation: () => { keyStopped = true; } });
+  assert.equal(keyStopped, true);
+  assert.equal(modGpu.gpuSyncInput.blurred, 1);
+  assert.equal(modGpu.controller.getSettings().gpuSyncTicks, 100);
+
+  // Clamps out-of-range sync values into 1..1000.
+  modGpu.gpuSyncInput.value = '5000';
+  modGpu.gpuSyncInput.dispatch('change');
+  assert.equal(modGpu.controller.getSettings().gpuSyncTicks, 1000);
+  assert.equal(modGpu.gpuSyncInput.value, '1000');
+
+  modGpu.gpuSyncInput.value = '30';
+  modGpu.gpuSyncInput.dispatch('change');
+  assert.equal(modGpu.controller.getSettings().gpuSyncTicks, 30);
+
+  modGpu.gpuCheckbox.checked = true;
+  modGpu.gpuCheckbox.dispatch('change');
+  assert.equal(modGpu.gpuCheckbox.blurred, 1);
+  assert.equal(modGpu.gpuSyncInput.blurred, 3);
+  assert.equal(modGpu.controller.getSettings().gpuWgsl, true);
+
+  const saved = sanitizeEasySettings(JSON.parse(mem.get(EASY_SETTINGS_STORAGE_KEY)));
+  assert.equal(saved.gpuWgsl, true);
+  assert.equal(saved.gpuSyncTicks, 30);
+
+  modGpu.button.dispatch('click');
+  assert.equal(modGpu.controller.isGpuActive(), true);
+  assert.match(modGpu.gpuStatusEl.textContent, /Active \(\/30t\)/);
+  assert.equal(modGpu.gpuStatusEl.classList.contains('active'), true);
+
+  modGpu.destroy();
+});
+
+test('EASY + GPU Start at Wave 50,000 preserves GPU across fade-out transition (instantTransitions=false)', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, {
+    instantTransitions: false,
+    onStateChange: () => ui.syncMenuStates(),
+  });
+  const { doc, win, ui } = makeFakeDom();
+  const mockGpu = makeMockGpuEngine();
+  const modGpu = initEasyButtonMod({ engine, ui, doc, win, gpuEngine: mockGpu });
+  ui.syncMenuStates = () => modGpu.controller.onEngineState(engine.state);
+  const scoreCtrl = createUnboundedScoreController({ engine, ui });
+
+  // Start Wave 1 with fade-out.
+  engine.startNewGame();
+  engine.stepTicks(70);
+  assert.equal(engine.state, GameState.PLAYING);
+
+  modGpu.gpuCheckbox.checked = true;
+  modGpu.gpuCheckbox.dispatch('change');
+  modGpu.button.dispatch('click');
+  assert.equal(modGpu.controller.isGpuActive(), true);
+
+  // Jump to Wave 50,000 while EASY + GPU active (with fade-out).
+  scoreCtrl.startAtWave(50000);
+  assert.equal(engine.state, GameState.START_NEW_FADE_OUT);
+  assert.equal(modGpu.controller.isActive(), true, 'EASY stays latched during preserved fade-out');
+
+  engine.stepTicks(75);
+  assert.equal(engine.state, GameState.PLAYING);
+  assert.equal(engine.wave, 50000);
+  assert.equal(engine.rocks.length, 0, 'CPU rocks stay empty across fade-out Wave 50k jump');
+  assert.equal(modGpu.controller.isGpuActive(), true);
+  const lastSpawn = mockGpu.spawnCalls[mockGpu.spawnCalls.length - 1];
+  assert.equal(lastSpawn.wave, 50000);
+  assert.equal(lastSpawn.count, 125015);
+
+  scoreCtrl.destroy();
+  modGpu.destroy();
+});
+
+test('Regression: async readBackRocks race holds CPU stepTick, restores while PAUSED, and Save/Load preserves GPU rocks', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const { ui } = makeFakeDom();
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  let resolveReadback = null;
+  const mockGpu = makeMockGpuEngine();
+  mockGpu.readBackRocks = () => {
+    mockGpu.readBackCalls++;
+    return new Promise((res) => {
+      resolveReadback = res;
+    });
+  };
+
+  engine.startNewGame();
+  assert.equal(engine.state, GameState.PLAYING);
+
+  const easyCtrl = createEasyController({
+    engine,
+    ui,
+    storage,
+    gpuEngine: mockGpu,
+    settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true, gpuSyncTicks: 10 },
+  });
+  const scoreCtrl = createUnboundedScoreController({ engine, ui, storage });
+  assert.equal(easyCtrl.engage(), true);
+  assert.equal(engine.rocks.length, 0);
+
+  // 1) Toggle GPU off while PLAYING: stepTick during in-flight readBackRocks must NOT clear the wave!
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: false });
+  assert.equal(easyCtrl.isGpuActive(), false);
+  engine.stepTicks(5);
+  assert.equal(engine.wave, 1, 'mid-readback stepTicks must not advance wave on empty engine.rocks');
+  assert.equal(engine.state, GameState.PLAYING);
+
+  resolveReadback([{
+    kind: 'rock',
+    size: 48,
+    x: 150,
+    y: 160,
+    ix: 150,
+    iy: 160,
+    vx: 1,
+    vy: 0,
+    width: 48,
+    height: 48,
+    radius: ROCK_TIERS[48].radius,
+    mass: ROCK_TIERS[48].mass,
+    hasFriction: false,
+    frame: 1,
+    spin: 1,
+    dead: false,
+  }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(engine.rocks.length, 1);
+
+  // 2) Toggle GPU off while PAUSED: restored rocks still land in engine.rocks!
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: true });
+  assert.equal(easyCtrl.isGpuActive(), true);
+  engine.state = GameState.PAUSED;
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: false });
+  resolveReadback([{
+    kind: 'rock',
+    size: 32,
+    x: 200,
+    y: 220,
+    ix: 200,
+    iy: 220,
+    vx: 1,
+    vy: 1,
+    width: 32,
+    height: 32,
+    radius: ROCK_TIERS[32].radius,
+    mass: ROCK_TIERS[32].mass,
+    hasFriction: false,
+    frame: 1,
+    spin: 1,
+    dead: false,
+  }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(engine.rocks.length, 1, 'rocks must restore even when GPU toggled off while PAUSED');
+  assert.equal(engine.rocks[0].size, 32);
+
+  // 3) Save/Export from GPU mode reads back live rocks cleanly and round-trips through loadSlot.
+  engine.state = GameState.PLAYING;
+  mockGpu.readBackRocks = async () => [{
+    kind: 'rock',
+    size: 64,
+    x: 80,
+    y: 100,
+    ix: 80,
+    iy: 100,
+    vx: 2,
+    vy: -1,
+    width: 64,
+    height: 64,
+    radius: ROCK_TIERS[64].radius,
+    mass: ROCK_TIERS[64].mass,
+    hasFriction: false,
+    frame: 1,
+    spin: 1,
+    dead: false,
+  }];
+  easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: true });
+  assert.equal(easyCtrl.isGpuActive(), true);
+  assert.equal(engine.rocks.length, 0);
+
+  // Direct saveSlot without readback must refuse empty rocks when GPU has live rocks.
+  mockGpu.lastKnownRocksAlive = 1;
+  assert.equal(scoreCtrl.saveSlot(0).ok, false);
+
+  const prep = await engine._gpuEasyBridge.prepareRocksForSave();
+  assert.equal(prep.ok, true);
+  const saveRes = scoreCtrl.saveSlot(0);
+  engine._gpuEasyBridge.finishSaveAfterReadback(prep);
+  assert.equal(saveRes.ok, true);
+  assert.equal(saveRes.payload.engineState.rocks.length, 1);
+  assert.equal(engine.rocks.length, 0, 'engine.rocks stays empty in GPU mode after save');
+
+  // > 250,000 live GPU rocks fails cleanly instead of writing rocks: []
+  mockGpu.lastKnownRocksAlive = 260000;
+  mockGpu.flushSync = async () => ({ rocksAlive: 260000 });
+  const bigPrep = await engine._gpuEasyBridge.prepareRocksForSave();
+  assert.equal(bigPrep.ok, false);
+  assert.match(bigPrep.error, /Too many GPU rocks/i);
+
+  // Loading saved slot restores the 1 rock cleanly and exits GPU mode.
+  const loadRes = scoreCtrl.loadSlot(0);
+  assert.equal(loadRes.ok, true);
+  assert.equal(easyCtrl.isGpuActive(), false);
+  assert.equal(engine.rocks.length, 1);
+  assert.equal(engine.rocks[0].size, 64);
+
+  scoreCtrl.destroy();
+  easyCtrl.destroy();
+});
+
+test('Regression: _packStepUniforms uploads newest MAX_GPU_BULLETS and shaders clamp ROCK_COUNT & dead table', async () => {
+  const assets = await getAssets();
+  const gpuEng = new WebGPUEasyEngine({ assets });
+  let written = null;
+  gpuEng.device = {
+    queue: {
+      writeBuffer(buf, offset, data) {
+        written = new Uint32Array(data.slice(0));
+      },
+    },
+  };
+  gpuEng.stepUniformBuf = {};
+  const bullets = [];
+  for (let i = 1; i <= 200; i++) {
+    bullets.push({ x: i, y: 100, vx: 1, vy: 0, _gpuId: i, dead: false });
+  }
+  gpuEng._packStepUniforms({ ship: { x: 250, y: 200, vx: 0, vy: 0, shieldOn: false }, bullets, tick: 10, config: { drawShrapnel: false } });
+  assert.equal(written[7], MAX_GPU_BULLETS);
+  // First uploaded bullet must be newest-window start: 200 - 128 + 1 = 73!
+  assert.equal(written[12 + 4], 200 - MAX_GPU_BULLETS + 1);
+  assert.equal(written[12 + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
+
+  assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1024>'));
+  assert.ok(RENDER_EASY_WGSL.includes('min(rockCountBuf.instance_count, arrayLength(&rocks))'));
+});
+
+test('Regression: YaacUI.render skips per-frame stock syncHud(false) during GPU mode, honors forceHud=true', async () => {
+  const { YaacUI } = await import('../src/ui.js');
+  let syncCalls = [];
+  const fakeUi = {
+    _gpuEasyHook: { active: true, renderFrame() {} },
+    particleCanvas: { hidden: false },
+    syncHud(force) { syncCalls.push(Boolean(force)); },
+  };
+  YaacUI.prototype.render.call(fakeUi, false);
+  assert.deepEqual(syncCalls, [], 'per-frame render(false) must skip stock syncHud during GPU mode');
+  YaacUI.prototype.render.call(fakeUi, true);
+  assert.deepEqual(syncCalls, [true], 'render(true) must still force-sync HUD');
+});
+
+

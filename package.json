@@ -4,7 +4,7 @@
   "description": "100% faithful static-web JavaScript port of 1996 David Bollinger Y.A.A.C. v1.1 (Yet Another Asteroids Clone), with the 2001 3D WebGL YAAC 0.1.1 edition at webgl/",
   "type": "module",
   "scripts": {
-    "test": "node --test test/parity.test.js test/mods.test.js webgl/test/parity.test.js webgl/test/mods.test.js"
+    "test": "node --test test/parity.test.js test/mods.test.js test/gpu_easy.test.js webgl/test/parity.test.js webgl/test/mods.test.js"
   }
 }
 

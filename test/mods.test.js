@@ -1716,6 +1716,8 @@ test('configurable EASY settings: selective upgrades, invulnerable without shiel
       hyper: true,
     },
     configOpen: false,
+    gpuWgsl: false,
+    gpuSyncTicks: 10,
   });
   const clean = sanitizeEasySettings({
     mods: { maxEngine: false, repulsorShield: 'truthy', unknownKey: true },

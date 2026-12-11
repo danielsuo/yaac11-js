@@ -353,7 +353,8 @@ html, body {
   image-rendering: crisp-edges;
 }
 
-#particle-canvas {
+#particle-canvas,
+#gpu-easy-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -362,6 +363,11 @@ html, body {
   background: transparent;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
+}
+
+#gpu-easy-canvas {
+  background: #000000;
+  z-index: 3;
 }
 
 .yaac-loading {
