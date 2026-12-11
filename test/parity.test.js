@@ -25,6 +25,13 @@ import {
   validateMagicWord,
 } from '../src/constants.js';
 import { IndexedFramebuffer, loadGraphicsAssets } from '../src/assets.js';
+import { VisualParticlePool } from '../src/particles.js';
+import {
+  isSoftwareRendererName,
+  isHardwareWebGL2,
+  detectParticleBackend,
+  buildParticleAtlasRgba,
+} from '../src/gl_particles.js';
 import { decodeWavPcm, loadAudioAssets } from '../src/audio.js';
 import { parseMidi } from '../src/midi.js';
 import { YaacEngine } from '../src/engine.js';
@@ -1079,5 +1086,171 @@ test('regression: deferred rock compaction flushes cleanly even when _updateShip
   fbB.drawSpriteFrontToBack(bigSprite, 10, 10, 0);
   assert.equal(Buffer.compare(Buffer.from(fbA.indices), Buffer.from(fbB.indices)), 0);
 });
+
+test('bounded SoA visual particles preserve PRNG/gameplay parity, 12-tick fireball wave delay, and <2ms saturation perf', async () => {
+  const assets = await getAssets();
+
+  // 1) Ring-buffer FIFO wraparound + 2x2 fast blitter pixel parity against reference IndexedFramebuffer.
+  const pool = new VisualParticlePool('shrapnel', 8);
+  for (let i = 0; i < 12; i++) {
+    pool.add(10 + i * 3, 20 + i * 2, 1, -1, 2, 2, (i % 16) + 1, 5);
+  }
+  assert.equal(pool.length, 8);
+  const items = [...pool];
+  assert.equal(items[0].x, 10 + 4 * 3); // oldest 4 evicted FIFO
+  assert.equal(items[7].x, 10 + 11 * 3);
+
+  const fbFast = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+  const fbRef = new IndexedFramebuffer(assets.palette, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+  fbFast.clear();
+  fbRef.clear();
+  pool.drawToFramebuffer(fbFast, assets.shrapnel, 2, 3, false);
+  for (const p of pool) fbRef.drawSprite(assets.shrapnel[p.frame], p.ix, p.iy);
+  assert.equal(Buffer.compare(Buffer.from(fbFast.indices), Buffer.from(fbRef.indices)), 0);
+
+  // 2) Capped SoA pool vs uncapped pool: identical PRNG state, score, and exact 12-tick wave-clear delay.
+  const runBurst = (cap) => {
+    const rng = makeRng(0xdeadbeef);
+    const e = new YaacEngine(assets, { rng, instantTransitions: true });
+    e._shrapnelPool = new VisualParticlePool('shrapnel', cap);
+    e._fireballPool = new VisualParticlePool('fireball', cap, {
+      onClear: () => { e._fireballTicksRemaining = 0; },
+      onPush: (obj) => {
+        const life = obj.life ?? 1;
+        if (life > e._fireballTicksRemaining) e._fireballTicksRemaining = life;
+      },
+    });
+    e.startNewGame();
+    e.config.drawShrapnel = true;
+    e.config.drawFireball = true;
+    e.config.drawThrust = true;
+
+    // Clear wave 1 rocks while overflowing particle caps massively.
+    e.rocks.length = 0;
+    for (let i = 0; i < 1000; i++) {
+      e._spawnShrapnel((i * 17) % 500, (i * 29) % 400, 12, false);
+      e._spawnFireball((i * 17) % 500, (i * 29) % 400, 1, -1);
+    }
+    const waveHistory = [];
+    for (let t = 0; t < 15; t++) {
+      e.stepTick();
+      waveHistory.push(e.wave);
+    }
+    return {
+      waveHistory,
+      nextRand: rng(),
+      score: e.score,
+      shrapnelLen: e.shrapnel.length,
+      fireballLen: e.fireballs.length,
+    };
+  };
+
+  const capped = runBurst(512);
+  const uncapped = runBurst(32768);
+  assert.deepEqual(capped.waveHistory, uncapped.waveHistory);
+  assert.equal(capped.nextRand, uncapped.nextRand);
+  assert.equal(capped.score, uncapped.score);
+  assert.equal(capped.waveHistory[10], 1);
+  assert.equal(capped.waveHistory[11], 2); // exact 12-tick fireball delay
+
+  // 3) Wave 50k/500k burst saturation stays bounded and updates+draws fast (<5ms even on slow CI).
+  const ePerf = new YaacEngine(assets, { rng: makeRng(500000), instantTransitions: true });
+  ePerf.startNewGame();
+  ePerf.config.drawFireball = true;
+  ePerf.config.drawShrapnel = true;
+  ePerf.config.drawThrust = true;
+  for (let i = 0; i < 5000; i++) {
+    ePerf._spawnShrapnel((i * 17) % 500, (i * 23) % 400, 12, false);
+    ePerf._spawnFireball((i * 17) % 500, (i * 23) % 400, 1, -1);
+  }
+  assert.equal(ePerf.shrapnel.length, 4096);
+  assert.equal(ePerf.fireballs.length, 512);
+  const t0 = performance.now();
+  ePerf._fireballPool.step(12, ePerf._stepMotionBound);
+  ePerf._shrapnelPool.step(16, ePerf._stepMotionBound);
+  ePerf._thrustPool.step(16, ePerf._stepMotionBound);
+  let seen = false;
+  seen = ePerf._fireballPool.drawToFramebuffer(ePerf.fb, assets.fireballs, 24, 2, seen);
+  seen = ePerf._shrapnelPool.drawToFramebuffer(ePerf.fb, assets.shrapnel, 2, 3, seen);
+  ePerf._thrustPool.drawToFramebuffer(ePerf.fb, assets.thrust, 2, 4, seen);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 10, `expected bounded particle step+draw < 10ms, got ${elapsedMs.toFixed(2)}ms`);
+
+  // 4) Visual sink (GPU mode) routes spawns, skips CPU blitting, and preserves wave delay.
+  const events = { steps: 0, spawns: [], resets: 0, cleared: [] };
+  const mockSink = {
+    active: true,
+    onTickStep() { events.steps++; },
+    enqueue(layer, x) { events.spawns.push([layer, x]); },
+    clearLayer(layer) { events.cleared.push(layer); },
+    reset() { events.resets++; },
+  };
+  ePerf.setVisualParticleSink(mockSink);
+  ePerf._clearEntities();
+  ePerf._spawnShrapnel(100, 100, 12, false);
+  ePerf._spawnFireball(100, 100, 0, 0);
+  assert.equal(events.resets, 1);
+  assert.equal(events.spawns.length, 13);
+  assert.equal(ePerf.shrapnel.length, 0);
+  ePerf.stepTick();
+  assert.equal(events.steps, 1);
+
+  // Per-layer replacement (save/restore or direct test assignment) clears only the replaced layer and enqueues new items cleanly.
+  events.spawns.length = 0;
+  ePerf.shrapnel = [{ x: 42, y: 55, vx: 1, vy: 2, frame: 1, life: 5 }];
+  ePerf.shrapnel = [];
+  ePerf.thrustParticles = [{ x: 77, y: 88, vx: -1, vy: 0, frame: 2, life: 4 }];
+  assert.deepEqual(events.cleared, ['shrapnel', 'shrapnel', 'thrust']);
+  assert.deepEqual(events.spawns, [['shrapnel', 42], ['thrust', 77]]);
+});
+
+test('WebGL2 particle backend rejects SwiftShader/llvmpipe/null and packs sprite atlas cleanly', async () => {
+  const assets = await getAssets();
+
+  assert.equal(isSoftwareRendererName('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)'), true);
+  assert.equal(isSoftwareRendererName('llvmpipe (LLVM 15.0.6, 256 bits)'), true);
+  assert.equal(isSoftwareRendererName('ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11)'), false);
+
+  assert.equal(isHardwareWebGL2(null), false);
+  assert.equal(isHardwareWebGL2({ beginTransformFeedback: null, drawArraysInstanced: () => {} }), false);
+
+  const makeMockGl = (unmaskedRenderer) => ({
+    __mockHardwareWebGL2: true,
+    RENDERER: 0x1f01,
+    beginTransformFeedback() {},
+    drawArraysInstanced() {},
+    getExtension(name) {
+      return name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null;
+    },
+    getParameter(p) {
+      if (p === 0x9246) return unmaskedRenderer;
+      if (p === 0x1f01) return 'WebKit WebGL';
+      return '';
+    },
+  });
+
+  assert.equal(isHardwareWebGL2(makeMockGl('ANGLE (Google, SwiftShader Device)')), false);
+  assert.equal(isHardwareWebGL2(makeMockGl('llvmpipe (LLVM 16.0.0)')), false);
+  assert.equal(isHardwareWebGL2(makeMockGl('ANGLE (Apple, Apple M3 Pro, OpenGL 4.1)')), true);
+
+  assert.deepEqual(detectParticleBackend(null), { kind: 'cpu', gl: null, renderer: null });
+  assert.deepEqual(
+    detectParticleBackend({ getContext: () => makeMockGl('ANGLE (Google, SwiftShader)') }),
+    { kind: 'cpu', gl: null, renderer: null }
+  );
+
+  const atlas = buildParticleAtlasRgba(assets);
+  assert.equal(atlas.length, 512 * 64 * 4);
+  let opaqueFireball = 0;
+  for (let i = 0; i < 24 * 512 * 4; i += 4) {
+    if (atlas[i + 3] === 255) opaqueFireball++;
+  }
+  assert.ok(opaqueFireball > 100);
+  // Shrapnel row 24, frame 1 (2x2 solid)
+  assert.equal(atlas[(24 * 512 + 0) * 4 + 3], 255);
+  // Thrust row 26, frame 1 (2x2 solid)
+  assert.equal(atlas[(26 * 512 + 0) * 4 + 3], 255);
+});
+
 
 

@@ -1151,6 +1151,15 @@ test('SCORE+ full-state save/load slots & JSON export/import preserve exact enti
   engine.bonuses = [
     { kind: 'bonus', bonusKind: 1, frame: 3, x: 300, y: 180, ix: 300, iy: 180, vx: 0.5, vy: 0.5, width: 16, height: 16, radius: 8, mass: 8, hasFriction: false, life: 99, dead: false },
   ];
+  engine.fireballs = [
+    { kind: 'fireball', x: 150, y: 160, ix: 150, iy: 160, vx: 1.5, vy: -0.5, width: 24, height: 24, hasFriction: false, frame: 3, life: 9, dead: false },
+  ];
+  engine.shrapnel = [
+    { kind: 'shrapnel', x: 210, y: 220, ix: 210, iy: 220, vx: -2, vy: 1, width: 2, height: 2, hasFriction: false, frame: 5, life: 12, dead: false },
+  ];
+  engine.thrustParticles = [
+    { kind: 'thrust', x: 120, y: 230, ix: 120, iy: 230, vx: -1, vy: 0.5, width: 2, height: 2, hasFriction: false, frame: 2, life: 7, dead: false },
+  ];
   engine.addScore(15000420); // > 9,999,999 stock cap!
   engine.stepTick();
   const savedShipX = engine.ship.x;
@@ -1159,6 +1168,10 @@ test('SCORE+ full-state save/load slots & JSON export/import preserve exact enti
   const savedAlienCount = engine.aliens.length;
   const savedBulletCount = engine.bullets.length;
   const savedBonusCount = engine.bonuses.length;
+  const savedFireballCount = engine.fireballs.length;
+  const savedShrapnelCount = engine.shrapnel.length;
+  const savedThrustCount = engine.thrustParticles.length;
+  assert.ok(savedFireballCount >= 1 && savedShrapnelCount >= 1 && savedThrustCount >= 1);
 
   const savedRes = ctrl.saveSlot(1); // Slot 2
   assert.equal(savedRes.ok, true);
@@ -1228,6 +1241,9 @@ test('SCORE+ full-state save/load slots & JSON export/import preserve exact enti
   assert.equal(engine2.aliens[0].hp, 3);
   assert.equal(engine2.bullets.length, savedBulletCount);
   assert.equal(engine2.bonuses.length, savedBonusCount);
+  assert.equal(engine2.fireballs.length, savedFireballCount);
+  assert.equal(engine2.shrapnel.length, savedShrapnelCount);
+  assert.equal(engine2.thrustParticles.length, savedThrustCount);
   assert.equal(ctrl2.getStats().playTicks >= 1, true);
 
   // Verify DOM Wave Select & Save/Load buttons work inside SCORE+ expanded panel.

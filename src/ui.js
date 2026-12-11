@@ -21,6 +21,7 @@ import {
   encodeYsg1Save,
   decodeSaveFile,
 } from './storage.js';
+import { WebGLParticleOverlay } from './gl_particles.js';
 import { HELP_TOPICS } from './help-data.js';
 
 const ORDER_MEMO_LINES = [
@@ -108,6 +109,14 @@ export class YaacUI {
     this.ctx = this.canvas.getContext('2d', { alpha: false });
     this.ctx.imageSmoothingEnabled = false;
     this.imageData = this.ctx.createImageData(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+    this.particleCanvas = document.getElementById('particle-canvas');
+    this.particleOverlay = this.particleCanvas
+      ? new WebGLParticleOverlay(this.particleCanvas, engine.assets)
+      : null;
+    if (this.particleOverlay?.active) {
+      this.particleCanvas.hidden = false;
+      this.engine.setVisualParticleSink(this.particleOverlay);
+    }
     this.loadingEl = document.getElementById('loading-overlay');
 
     this.scorePanel = document.getElementById('score-panel');
@@ -1372,6 +1381,16 @@ export class YaacUI {
     const rgba = this.engine.getFrameRgba();
     this.imageData.data.set(rgba);
     this.ctx.putImageData(this.imageData, 0, 0);
+    if (this.particleOverlay?.active) {
+      const showParticles =
+        this.engine.state === GameState.PLAYING ||
+        this.engine.state === GameState.PAUSED ||
+        this.engine.state === GameState.NEXT_WAVE ||
+        this.engine.state === GameState.RESPAWN;
+      this.particleOverlay.render(this.engine.fadeLevel, this.engine.config, showParticles);
+    } else if (this.particleCanvas && !this.particleCanvas.hidden) {
+      this.particleCanvas.hidden = true;
+    }
     this.syncHud(forceHud);
   }
 

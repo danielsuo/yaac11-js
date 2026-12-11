@@ -23,6 +23,7 @@ import {
   validateMagicWord,
 } from './constants.js';
 import { IndexedFramebuffer } from './assets.js';
+import { DEFAULT_PARTICLE_CAPS, VisualParticlePool } from './particles.js';
 import { sanitizeConfig, sanitizeHighScores, sanitizeSaveData } from './storage.js';
 
 // Fast circle-circle overlap (seg2:3cf2): centers (x + w/2, y - h/2), dx^2 + dy^2 < (r1 + r2)^2.
@@ -237,9 +238,18 @@ export class YaacEngine {
     this.rocks = [];
     this.aliens = [];
     this.bullets = [];
-    this.thrustParticles = [];
-    this.fireballs = [];
-    this.shrapnel = [];
+    this._stepMotionBound = (obj) => this._stepMotion(obj);
+    this._visualParticleSink = null;
+    this._fireballTicksRemaining = 0;
+    this._thrustPool = new VisualParticlePool('thrust', DEFAULT_PARTICLE_CAPS.thrust);
+    this._fireballPool = new VisualParticlePool('fireball', DEFAULT_PARTICLE_CAPS.fireball, {
+      onClear: () => { this._fireballTicksRemaining = 0; },
+      onPush: (obj) => {
+        const life = obj.life ?? 1;
+        if (life > this._fireballTicksRemaining) this._fireballTicksRemaining = life;
+      },
+    });
+    this._shrapnelPool = new VisualParticlePool('shrapnel', DEFAULT_PARTICLE_CAPS.shrapnel);
     this.bonuses = [];
 
     // Reusable 32x32 uniform spatial grid over 500x400 for high-rock broadphase.
@@ -252,6 +262,55 @@ export class YaacEngine {
     this._shipRockHits = [];
 
     this._initStars();
+  }
+
+  get thrustParticles() {
+    return this._thrustPool;
+  }
+
+  set thrustParticles(list) {
+    this._replaceParticlePool(this._thrustPool, list, 'thrust');
+  }
+
+  get fireballs() {
+    return this._fireballPool;
+  }
+
+  set fireballs(list) {
+    this._replaceParticlePool(this._fireballPool, list, 'fireball');
+  }
+
+  get shrapnel() {
+    return this._shrapnelPool;
+  }
+
+  set shrapnel(list) {
+    this._replaceParticlePool(this._shrapnelPool, list, 'shrapnel');
+  }
+
+  setVisualParticleSink(sink) {
+    this._visualParticleSink = sink || null;
+  }
+
+  _replaceParticlePool(pool, list, layerName) {
+    pool.clear();
+    if (list && typeof list[Symbol.iterator] === 'function') {
+      for (const item of list) {
+        pool.push(item);
+      }
+    }
+    if (this._visualParticleSink?.active) {
+      // Re-sync only the replaced GPU layer region when saves or tests assign particle arrays directly.
+      if (typeof this._visualParticleSink.clearLayer === 'function') {
+        this._visualParticleSink.clearLayer(layerName);
+      } else if (layerName === 'fireball') {
+        this._visualParticleSink.reset();
+      }
+      const sz = layerName === 'fireball' ? DEFAULTS.fireballSize : DEFAULTS.particleSize;
+      for (const p of pool) {
+        this._visualParticleSink.enqueue(layerName, p.x, p.y, p.vx, p.vy, p.frame, p.life, sz);
+      }
+    }
   }
 
   // Random integer in [0, max) (Turbo Pascal System.Random(max)).
@@ -792,9 +851,11 @@ export class YaacEngine {
     this.rocks.length = 0;
     this.aliens.length = 0;
     this.bullets.length = 0;
-    this.thrustParticles.length = 0;
-    this.fireballs.length = 0;
-    this.shrapnel.length = 0;
+    this._thrustPool.clear();
+    this._fireballPool.clear();
+    this._shrapnelPool.clear();
+    this._fireballTicksRemaining = 0;
+    if (this._visualParticleSink) this._visualParticleSink.reset();
     this.bonuses.length = 0;
   }
 
@@ -1099,45 +1160,36 @@ export class YaacEngine {
     const velDir = wrapDir(dir + 14 + this.randInt(5));
     const pvx = vx + COS32[velDir] * 3;
     const pvy = vy + SIN32[velDir] * 3;
-    this.thrustParticles.push({
-      kind: 'thrust',
-      x: px,
-      y: py,
-      ix: Math.round(px),
-      iy: Math.round(py),
-      vx: pvx,
-      vy: pvy,
-      width: DEFAULTS.particleSize,
-      height: DEFAULTS.particleSize,
-      hasFriction: false,
-      frame: 1,
-      life: DEFAULTS.particleFrames,
-      dead: false,
-    });
+    if (this._visualParticleSink?.active) {
+      this._visualParticleSink.enqueue(
+        'thrust', px, py, pvx, pvy, 1, DEFAULTS.particleFrames, DEFAULTS.particleSize
+      );
+      return;
+    }
+    this._thrustPool.add(
+      px, py, pvx, pvy, DEFAULTS.particleSize, DEFAULTS.particleSize, 1, DEFAULTS.particleFrames, false
+    );
   }
 
   // Spawn N 2x2 shrapnel particles (fast=false -> speed 0..6, fast=true -> speed 0..12) (seg2:2fb8/311e).
   _spawnShrapnel(cx, cy, count, fast = false) {
     if (!this.config.drawShrapnel) return;
     const maxSpeed = fast ? DEFAULTS.shrapnelFastSpeed : DEFAULTS.shrapnelSlowSpeed;
+    const gpuSink = this._visualParticleSink?.active ? this._visualParticleSink : null;
+    const ix = Math.round(cx);
+    const iy = Math.round(cy);
     for (let i = 0; i < count; i++) {
       const d = this.randInt(DIR_COUNT) + 1;
       const spd = this.randFloat() * maxSpeed;
-      this.shrapnel.push({
-        kind: 'shrapnel',
-        x: cx,
-        y: cy,
-        ix: Math.round(cx),
-        iy: Math.round(cy),
-        vx: COS32[d] * spd,
-        vy: SIN32[d] * spd,
-        width: DEFAULTS.particleSize,
-        height: DEFAULTS.particleSize,
-        hasFriction: false,
-        frame: 1,
-        life: DEFAULTS.particleFrames,
-        dead: false,
-      });
+      const vx = COS32[d] * spd;
+      const vy = SIN32[d] * spd;
+      if (gpuSink) {
+        gpuSink.enqueue('shrapnel', cx, cy, vx, vy, 1, DEFAULTS.particleFrames, DEFAULTS.particleSize);
+      } else {
+        this._shrapnelPool.add(
+          cx, cy, vx, vy, DEFAULTS.particleSize, DEFAULTS.particleSize, 1, DEFAULTS.particleFrames, false, ix, iy
+        );
+      }
     }
   }
 
@@ -1146,21 +1198,18 @@ export class YaacEngine {
     if (!this.config.drawFireball) return;
     const x = cx - 12;
     const y = cy + 12;
-    this.fireballs.push({
-      kind: 'fireball',
-      x,
-      y,
-      ix: Math.round(x),
-      iy: Math.round(y),
-      vx,
-      vy,
-      width: DEFAULTS.fireballSize,
-      height: DEFAULTS.fireballSize,
-      hasFriction: false,
-      frame: 1,
-      life: DEFAULTS.fireballFrames,
-      dead: false,
-    });
+    if (DEFAULTS.fireballFrames > this._fireballTicksRemaining) {
+      this._fireballTicksRemaining = DEFAULTS.fireballFrames;
+    }
+    if (this._visualParticleSink?.active) {
+      this._visualParticleSink.enqueue(
+        'fireball', x, y, vx, vy, 1, DEFAULTS.fireballFrames, DEFAULTS.fireballSize
+      );
+      return;
+    }
+    this._fireballPool.add(
+      x, y, vx, vy, DEFAULTS.fireballSize, DEFAULTS.fireballSize, 1, DEFAULTS.fireballFrames, false
+    );
   }
 
   // Spawn red/green/blue diamond bonus (seg2:3734..3874).
@@ -1261,9 +1310,14 @@ export class YaacEngine {
     // 1. Update all entity lists in exact YAAC order (seg1:3e85..3eef):
     // Rocks -> Fireballs -> Shrapnel -> Thrust -> Bullets -> Aliens -> Bonuses -> Ship.
     this._updateRocks();
-    this._updateParticles(this.fireballs, DEFAULTS.fireballFrames);
-    this._updateParticles(this.shrapnel, DEFAULTS.particleFrames);
-    this._updateParticles(this.thrustParticles, DEFAULTS.particleFrames);
+    if (this._visualParticleSink?.active) {
+      this._visualParticleSink.onTickStep();
+    } else {
+      this._fireballPool.step(DEFAULTS.fireballFrames, this._stepMotionBound);
+      this._shrapnelPool.step(DEFAULTS.particleFrames, this._stepMotionBound);
+      this._thrustPool.step(DEFAULTS.particleFrames, this._stepMotionBound);
+    }
+    if (this._fireballTicksRemaining > 0) this._fireballTicksRemaining--;
     this._updateBullets(true);
     this._updateAliens();
     this._updateBonuses();
@@ -1285,10 +1339,11 @@ export class YaacEngine {
     // 3. Check escalating badguy spawns (seg1:3bcf..3e4c).
     this._checkAlienSpawns();
 
+    const fireballsActive = this._fireballPool.length > 0 || this._fireballTicksRemaining > 0;
     // 4. Ship death -> respawn or game over after fireballs clear (seg1:3b81..3bcd).
     // Evaluated before wave-clear so simultaneous last-rock + death never skips a wave
     // or inflates `this.wave` on Game Over.
-    if (this.shipDead && this.fireballs.length === 0) {
+    if (this.shipDead && !fireballsActive) {
       if (this.ships <= 0) {
         this.gameOverPending = true;
       } else {
@@ -1296,13 +1351,13 @@ export class YaacEngine {
         this._setState(GameState.RESPAWN);
       }
     }
-    if (this.gameOverPending && this.fireballs.length === 0) {
+    if (this.gameOverPending && !fireballsActive) {
       this._beginGameOver();
       return;
     }
 
     // 5. Wave cleared when all rocks AND all fireballs are gone and ship is intact (seg1:3e4d..3e84).
-    if (!this.shipDead && !this.gameOverPending && this.rocks.length === 0 && this.fireballs.length === 0) {
+    if (!this.shipDead && !this.gameOverPending && this.rocks.length === 0 && !fireballsActive) {
       this.wave++;
       this.onSfx('endwave');
       this._setState(GameState.NEXT_WAVE);
@@ -1417,34 +1472,6 @@ export class YaacEngine {
     }
     this._rockGridValid = false;
     if (anyDead) this._compact(rocks);
-  }
-
-  _updateParticles(list, maxFrame) {
-    let w = 0;
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      if (p.dead) continue;
-      if (
-        Number.isFinite(p.vx) &&
-        Number.isFinite(p.vy) &&
-        Number.isFinite(p.x) &&
-        Number.isFinite(p.y) &&
-        !p.hasFriction
-      ) {
-        advanceToroidalFast(p, p.vx, p.vy);
-      } else {
-        this._stepMotion(p);
-      }
-      if (p.frame < maxFrame) p.frame++;
-      p.life--;
-      if (p.life <= 0) {
-        p.dead = true;
-      } else {
-        if (w !== i) list[w] = p;
-        w++;
-      }
-    }
-    list.length = w;
   }
 
   _updateBullets(deferCompact = false) {
@@ -2128,31 +2155,6 @@ export class YaacEngine {
     }
   }
 
-  _drawParticleLayer(fb, list, sprites, size, layerTag, seenCleared) {
-    if (list.length > 64) {
-      if (!seenCleared) { fb.beginOccludedBatch(); seenCleared = true; }
-      else fb.resetOcclusion();
-      const layerBits = layerTag << 28;
-      for (let i = list.length - 1; i >= 0 && fb._uncovered > 0; i--) {
-        const p = list[i];
-        if (p.dead) continue;
-        const ix = p.ix;
-        const iy = p.iy;
-        if (ix >= VIRTUAL_WIDTH || iy < 0 || ix + size <= 0 || iy - size + 1 >= VIRTUAL_HEIGHT) continue;
-        const key = (ix >= -64 && ix < 960 && iy >= -64 && iy < 960)
-          ? ((layerBits | (p.frame << 20) | ((ix + 64) << 10) | (iy + 64)) >>> 0)
-          : 0;
-        fb.drawSpriteFrontToBack(sprites[p.frame], ix, iy, key);
-      }
-    } else {
-      for (let i = 0; i < list.length; i++) {
-        const p = list[i];
-        if (!p.dead) fb.drawSprite(sprites[p.frame], p.ix, p.iy);
-      }
-    }
-    return seenCleared;
-  }
-
   // Render active playfield in exact YAAC draw order (seg1:3b2a..3b55, 3ef0..3f84):
   // Black -> Stars -> Rocks -> Aliens -> Fireballs -> Shrapnel -> Thrust -> Bullets -> Bonuses -> Ship.
   renderPlayfield() {
@@ -2204,14 +2206,16 @@ export class YaacEngine {
       if (!a.dead) fb.drawSprite(assets.aliens[a.alienKind][a.dir], a.ix, a.iy);
     }
 
-    if (this.config.drawFireball) {
-      seenCleared = this._drawParticleLayer(fb, this.fireballs, assets.fireballs, DEFAULTS.fireballSize, 2, seenCleared);
-    }
-    if (this.config.drawShrapnel) {
-      seenCleared = this._drawParticleLayer(fb, this.shrapnel, assets.shrapnel, DEFAULTS.particleSize, 3, seenCleared);
-    }
-    if (this.config.drawThrust) {
-      seenCleared = this._drawParticleLayer(fb, this.thrustParticles, assets.thrust, DEFAULTS.particleSize, 4, seenCleared);
+    if (!this._visualParticleSink?.active) {
+      if (this.config.drawFireball) {
+        seenCleared = this._fireballPool.drawToFramebuffer(fb, assets.fireballs, DEFAULTS.fireballSize, 2, seenCleared);
+      }
+      if (this.config.drawShrapnel) {
+        seenCleared = this._shrapnelPool.drawToFramebuffer(fb, assets.shrapnel, DEFAULTS.particleSize, 3, seenCleared);
+      }
+      if (this.config.drawThrust) {
+        seenCleared = this._thrustPool.drawToFramebuffer(fb, assets.thrust, DEFAULTS.particleSize, 4, seenCleared);
+      }
     }
 
     for (let i = 0; i < this.bullets.length; i++) {

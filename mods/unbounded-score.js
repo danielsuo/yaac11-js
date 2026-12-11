@@ -358,7 +358,7 @@ function cloneBonuses(list) {
 }
 
 function cloneParticles(list, defaultKind, defaultSize, maxFrame) {
-  if (!Array.isArray(list)) return [];
+  if (!list || typeof list[Symbol.iterator] !== 'function') return [];
   const out = [];
   for (const p of list) {
     if (!p || typeof p !== 'object') continue;
