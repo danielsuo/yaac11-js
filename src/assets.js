@@ -782,16 +782,21 @@ export class IndexedFramebuffer {
     }
   }
 
-  // Resolve 8-bit indices to 32-bit RGBA buffer via active fade LUT.
-  present(fadeLevel = FADE_STEPS) {
+  // Resolve 8-bit indices directly into caller-provided Uint32Array RGBA32 view (0 intermediate memcpy).
+  presentTo(out32, fadeLevel = FADE_STEPS) {
     this.setFade(fadeLevel);
     const idx = this.indices;
-    const out = this.rgba32;
     const lut = this.lut32;
     const n = idx.length;
     for (let i = 0; i < n; i++) {
-      out[i] = lut[idx[i]];
+      out32[i] = lut[idx[i]];
     }
+    return out32;
+  }
+
+  // Resolve 8-bit indices to 32-bit RGBA buffer via active fade LUT.
+  present(fadeLevel = FADE_STEPS) {
+    this.presentTo(this.rgba32, fadeLevel);
     return this.rgba;
   }
 }

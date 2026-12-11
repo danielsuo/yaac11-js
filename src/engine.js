@@ -24,6 +24,7 @@ import {
 } from './constants.js';
 import { IndexedFramebuffer } from './assets.js';
 import { DEFAULT_PARTICLE_CAPS, VisualParticlePool } from './particles.js';
+import { isWasmSimdEnabled } from './wasm_simd.js';
 import {
   RockPool,
   ROCK_PACK_BIAS,
@@ -1687,7 +1688,14 @@ export class YaacEngine {
 
     let anyDead = false;
     if (pool.overflow === null && !pool.hasUnboundedMotion) {
-      anyDead = stepRocksSoAFast(xArr, yArr, vxArr, vyArr, packed, len);
+      if (len === 0) {
+        anyDead = false;
+      } else if (pool._wasmInst && isWasmSimdEnabled()) {
+        const o = pool._wasmOffsets;
+        anyDead = pool._wasmInst.exports.stepRocksSimd(o.x, o.y, o.vx, o.vy, o.packed, len) !== 0;
+      } else {
+        anyDead = stepRocksSoAFast(xArr, yArr, vxArr, vyArr, packed, len);
+      }
     } else if (pool.overflow === null) {
       for (let i = 0; i < len; i++) {
         const p = packed[i];
@@ -2614,6 +2622,11 @@ export class YaacEngine {
   // Resolve current virtual framebuffer to RGBA32 (respecting active palette fade).
   getFrameRgba() {
     return this.fb.present(this.fadeLevel);
+  }
+
+  // Resolve current virtual framebuffer directly into a caller-provided RGBA32 Uint32Array.
+  presentFrameTo(out32) {
+    return this.fb.presentTo(out32, this.fadeLevel);
   }
 
   _compact(list) {

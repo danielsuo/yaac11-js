@@ -1392,6 +1392,308 @@ test('RockPool SoA + _updateShip grid parity + pixel-identical drawRocksSoAFront
   assert.equal(ePool.rocks[0].x, 0);
 });
 
+test('Wave B #7: WASM SIMD stepRocksSimd matches JS stepRocksSoAFast bit-for-bit across dead pairs, odd len & wraps', async () => {
+  const { isWasmSimdSupported, isWasmSimdEnabled, setWasmSimdEnabled } = await import('../src/wasm_simd.js');
+  const { packRockMeta } = await import('../src/rocks.js');
+  assert.equal(isWasmSimdSupported(), true, 'Node 23.7.0 must validate v128 SIMD module');
+  assert.equal(isWasmSimdEnabled(), true);
+
+  const assets = await getAssets();
+  const prevEnabled = isWasmSimdEnabled();
+
+  const runSimulation = (useSimd) => {
+    setWasmSimdEnabled(useSimd);
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: makeRng(0x51a7d) });
+    engine.startNewGame();
+    engine.rocks.length = 0;
+    engine.aliens.length = 0;
+    engine.bonuses.length = 0;
+    engine.tick = engine.respawnEndTick + 20;
+    engine.respawnEndTick = 0;
+
+    // 75 rocks (odd count) covering all 4 sizes, 3 spins, boundary wraps, and dead pairs.
+    const sizes = [24, 32, 48, 64];
+    const spins = [-1, 0, 1];
+    for (let i = 0; i < 75; i++) {
+      const sz = sizes[i % 4];
+      const sp = spins[i % 3];
+      const x = i === 0 ? -0.5 : (i === 1 ? -0.5001 : (i === 2 ? 499.4999 : (i === 3 ? 499.5 : ((i * 31.7) % 520) - 20)));
+      const y = ((i * 23.3) % 440) - 10;
+      const vx = i < 4 ? 0 : (((i % 11) - 5) * 1.35);
+      const vy = i < 4 ? 0 : (((i % 9) - 4) * 1.25);
+      const dead = i % 13 === 0 || i === 74;
+      engine._rockPool.push({
+        size: sz,
+        x,
+        y,
+        vx,
+        vy,
+        frame: (i % 32) + 1,
+        spin: sp,
+        dead,
+        packed: packRockMeta(sz, Math.round(x), Math.round(y), (i % 32) + 1, sp, dead),
+      });
+    }
+    engine._rockPool.hasDead = false; // keep dead rocks across first step to exercise SIMD dead-pair branch
+
+    const hashes = [];
+    for (let t = 0; t < 50; t++) {
+      if (t === 15 || t === 30) {
+        engine._rockPool.setDead(5, true);
+        engine._rockPool.setDead(6, true);
+        engine._rockPool.setDead(73, true);
+      }
+      engine.setAction('left', (t % 7) < 3);
+      engine.setAction('fire', (t % 5) === 0);
+      engine.stepTick();
+      hashes.push(Buffer.from(engine.getFrameRgba()).toString('hex'));
+    }
+    return {
+      pool: engine._rockPool,
+      hasWasm: Boolean(engine._rockPool._wasmInst),
+      score: engine.score,
+      len: engine.rocks.length,
+      x: Array.from(engine._rockPool.x.subarray(0, engine._rockPool.length)),
+      y: Array.from(engine._rockPool.y.subarray(0, engine._rockPool.length)),
+      packed: Array.from(engine._rockPool.packed.subarray(0, engine._rockPool.length)),
+      hashes,
+    };
+  };
+
+  try {
+    const simd = runSimulation(true);
+    const js = runSimulation(false);
+    assert.equal(simd.hasWasm, true, 'SIMD run must back RockPool with WebAssembly.Memory');
+    assert.equal(js.hasWasm, false, 'JS fallback run must fall back cleanly to JS TypedArrays');
+    assert.equal(simd.score, js.score);
+    assert.equal(simd.len, js.len);
+    assert.deepEqual(simd.x, js.x);
+    assert.deepEqual(simd.y, js.y);
+    assert.deepEqual(simd.packed, js.packed);
+    assert.deepEqual(simd.hashes, js.hashes, 'every frame RGBA buffer across 50 ticks must match bit-for-bit');
+
+    // Boundary check: len <= 0 (0, -1) must safely return 0 without OOB loop.
+    setWasmSimdEnabled(true);
+    const { allocRockPoolMemory } = await import('../src/wasm_simd.js');
+    const mem = allocRockPoolMemory(16);
+    assert.equal(mem.inst.exports.stepRocksSimd(mem.offsets.x, mem.offsets.y, mem.offsets.vx, mem.offsets.vy, mem.offsets.packed, 0), 0);
+    assert.equal(mem.inst.exports.stepRocksSimd(mem.offsets.x, mem.offsets.y, mem.offsets.vx, mem.offsets.vy, mem.offsets.packed, -1), 0);
+  } finally {
+    setWasmSimdEnabled(prevEnabled);
+  }
+});
+
+test('Wave B #7: direct ImageData presentTo matches present() bit-for-bit & YaacUI skips intermediate fb.rgba copy', async () => {
+  const assets = await getAssets();
+  const { engine } = makeEngine(assets, { instantTransitions: false });
+  engine.startNewGame();
+  engine.stepTicks(10);
+
+  const directBuf = new Uint8ClampedArray(VIRTUAL_WIDTH * VIRTUAL_HEIGHT * 4);
+  const direct32 = new Uint32Array(directBuf.buffer);
+
+  for (const fade of [0, 17, 32, 64]) {
+    engine.fadeLevel = fade;
+    const ref = Buffer.from(engine.getFrameRgba());
+    engine.presentFrameTo(direct32);
+    assert.equal(Buffer.compare(Buffer.from(directBuf), ref), 0, `presentTo must match present() at fade=${fade}`);
+  }
+
+  // Verify YaacUI.render writes directly to imageData32 without invoking getFrameRgba(),
+  // and falls back to getFrameRgba() when an instance override is present.
+  let getFrameCalls = 0;
+  let putCalls = 0;
+  const uiFake = {
+    _gpuEasyHook: null,
+    glPresenter: null,
+    engine,
+    ctx: { putImageData() { putCalls++; } },
+    imageData: { data: directBuf },
+    imageData32: direct32,
+    particleOverlay: null,
+    particleCanvas: null,
+    syncHud() {},
+  };
+  const origProtoGet = YaacEngine.prototype.getFrameRgba;
+  YaacEngine.prototype.getFrameRgba = function spyProto() {
+    getFrameCalls++;
+    return origProtoGet.call(this);
+  };
+  try {
+    directBuf.fill(0);
+    YaacUI.prototype.render.call(uiFake, false);
+    assert.equal(putCalls, 1);
+    assert.equal(getFrameCalls, 0, 'direct ImageData path must not invoke getFrameRgba()');
+    const ref = Buffer.from(origProtoGet.call(engine));
+    assert.equal(Buffer.compare(Buffer.from(directBuf), ref), 0);
+
+    // Instance override fallback check:
+    let overrideCalls = 0;
+    engine.getFrameRgba = () => {
+      overrideCalls++;
+      return origProtoGet.call(engine);
+    };
+    directBuf.fill(0);
+    YaacUI.prototype.render.call(uiFake, false);
+    assert.equal(overrideCalls, 1, 'instance getFrameRgba override must still be respected');
+    assert.equal(Buffer.compare(Buffer.from(directBuf), ref), 0);
+  } finally {
+    delete engine.getFrameRgba;
+    YaacEngine.prototype.getFrameRgba = origProtoGet;
+  }
+});
+
+test('Wave B #7: WebGL2IndexedPresenter probes hardware GPU, uploads 200KB R8UI + cached LUT, and handles context loss', async () => {
+  const { canUseHardwareWebGL2Present, WebGL2IndexedPresenter } = await import('../src/gl_present.js');
+  const assets = await getAssets();
+  const fb = new IndexedFramebuffer(assets.palette);
+  fb.blitFull(assets.titlePixels);
+
+  const makeMockGl = (rendererName) => {
+    const uploads = [];
+    const draws = [];
+    const events = new Map();
+    let loseContextCalls = 0;
+    let texSeq = 1;
+    const gl = {
+      __mockHardwareWebGL2: true,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE0: 0x84c0,
+      TEXTURE1: 0x84c1,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      R8UI: 0x8232,
+      RED_INTEGER: 0x8d94,
+      RGBA8: 0x8058,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      TRIANGLES: 0x0004,
+      RENDERER: 0x1f01,
+      beginTransformFeedback() {},
+      drawArraysInstanced() {},
+      getExtension(name) {
+        if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+        if (name === 'WEBGL_lose_context') return { loseContext() { loseContextCalls++; } };
+        return null;
+      },
+      getParameter() { return rendererName; },
+      createShader() { return {}; },
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter() { return true; },
+      deleteShader() {},
+      createProgram() { return {}; },
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter() { return true; },
+      deleteProgram() {},
+      createVertexArray() { return {}; },
+      bindVertexArray() {},
+      deleteVertexArray() {},
+      createTexture() { return { id: texSeq++ }; },
+      deleteTexture() {},
+      pixelStorei() {},
+      activeTexture() {},
+      bindTexture() {},
+      texParameteri() {},
+      texImage2D() {},
+      texSubImage2D(target, level, x, y, w, h, format, type, data) {
+        uploads.push({ w, h, format, byteLen: data.byteLength });
+      },
+      useProgram() {},
+      getUniformLocation() { return {}; },
+      uniform1i() {},
+      uniform2i() {},
+      viewport() {},
+      drawArrays(mode, first, count) { draws.push({ mode, first, count }); },
+    };
+    const canvas = {
+      width: 500,
+      height: 400,
+      getContext(kind) { return kind === 'webgl2' ? gl : null; },
+      addEventListener(name, fn) { events.set(name, fn); },
+      removeEventListener(name, fn) {
+        if (events.get(name) === fn) events.delete(name);
+      },
+    };
+    return { gl, canvas, uploads, draws, events, getLoseContextCalls: () => loseContextCalls };
+  };
+
+  // 1. Software renderer must fail scratch probe & presenter init cleanly, releasing scratch GL context.
+  const swMock = makeMockGl('ANGLE (Google, SwiftShader)');
+  assert.equal(canUseHardwareWebGL2Present({ createElement: () => swMock.canvas }), false);
+  assert.equal(swMock.getLoseContextCalls(), 1, 'scratch probe must release software WebGL2 context');
+  const swPresenter = new WebGL2IndexedPresenter(swMock.canvas);
+  assert.equal(swPresenter.active, false);
+
+  // 2. Hardware renderer must pass probe (releasing scratch context), upload 1024B LUT on fade/LUT change + 200KB R8UI per frame.
+  const hwMock = makeMockGl('ANGLE (Apple, Apple M3 Pro, OpenGL 4.1)');
+  assert.equal(canUseHardwareWebGL2Present({ createElement: () => hwMock.canvas }), true);
+  assert.equal(hwMock.getLoseContextCalls(), 1, 'scratch probe must release hardware probe WebGL2 context');
+  const presenter = new WebGL2IndexedPresenter(hwMock.canvas);
+  assert.equal(presenter.active, true);
+
+  presenter.present(fb, 32);
+  assert.equal(hwMock.uploads.length, 2, 'first present uploads 1KB LUT + 200KB R8UI index buffer');
+  assert.equal(hwMock.uploads[0].byteLen, 1024);
+  assert.equal(hwMock.uploads[1].byteLen, VIRTUAL_WIDTH * VIRTUAL_HEIGHT);
+  assert.equal(hwMock.uploads[1].format, hwMock.gl.RED_INTEGER);
+  assert.equal(hwMock.draws.length, 1);
+
+  // Same fadeLevel + same fb.lut32 -> skips 1KB LUT upload, uploads only 200KB R8UI index buffer!
+  hwMock.uploads.length = 0;
+  presenter.present(fb, 32);
+  assert.equal(hwMock.uploads.length, 1);
+  assert.equal(hwMock.uploads[0].byteLen, VIRTUAL_WIDTH * VIRTUAL_HEIGHT);
+
+  // Different IndexedFramebuffer with identical fadeLevel -> must re-upload 1KB LUT!
+  const fb2 = new IndexedFramebuffer(assets.palette);
+  fb2.blitFull(assets.titlePixels);
+  hwMock.uploads.length = 0;
+  presenter.present(fb2, 32);
+  assert.equal(hwMock.uploads.length, 2, 'different IndexedFramebuffer lut32 must trigger LUT upload even at same fadeLevel');
+  assert.equal(hwMock.uploads[0].byteLen, 1024);
+
+  // Changed fadeLevel -> re-uploads 1KB LUT + 200KB R8UI!
+  hwMock.uploads.length = 0;
+  presenter.present(fb2, 64);
+  assert.equal(hwMock.uploads.length, 2);
+  assert.equal(hwMock.uploads[0].byteLen, 1024);
+
+  // Context loss & restore
+  let prevented = false;
+  const lostHandler = hwMock.events.get('webglcontextlost');
+  const restoreHandler = hwMock.events.get('webglcontextrestored');
+  assert.equal(typeof lostHandler, 'function');
+  assert.equal(typeof restoreHandler, 'function');
+  lostHandler({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(presenter.lost, true);
+  assert.equal(presenter.active, false);
+  assert.equal(presenter.present(fb2, 64), false);
+
+  restoreHandler();
+  assert.equal(presenter.lost, false);
+  assert.equal(presenter.active, true);
+
+  // destroy() must remove listeners and prevent subsequent webglcontextrestored resurrection.
+  presenter.destroy();
+  assert.equal(presenter.active, false);
+  assert.equal(hwMock.events.size, 0, 'destroy() must remove webglcontextlost and webglcontextrestored listeners');
+  restoreHandler();
+  assert.equal(presenter.active, false, 'webglcontextrestored after destroy() must not reactivate presenter');
+});
+
+
 
 
 

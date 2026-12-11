@@ -6,6 +6,7 @@
 // while exposing an Array-compatible facade (`engine.rocks`) for mods and tests.
 
 import { ROCK_TIERS } from './constants.js';
+import { allocRockPoolMemory } from './wasm_simd.js';
 
 export const ROCK_PACK_BIAS = 128;
 
@@ -127,6 +128,22 @@ export class RockPool {
   }
 
   _allocArrays(cap) {
+    const wasmBacking = allocRockPoolMemory(cap);
+    if (wasmBacking) {
+      this._wasmMemory = wasmBacking.memory;
+      this._wasmInst = wasmBacking.inst;
+      this._wasmOffsets = wasmBacking.offsets;
+      const buf = wasmBacking.memory.buffer;
+      this.x = new Float64Array(buf, wasmBacking.offsets.x, cap);
+      this.y = new Float64Array(buf, wasmBacking.offsets.y, cap);
+      this.vx = new Float64Array(buf, wasmBacking.offsets.vx, cap);
+      this.vy = new Float64Array(buf, wasmBacking.offsets.vy, cap);
+      this.packed = new Int32Array(buf, wasmBacking.offsets.packed, cap);
+      return;
+    }
+    this._wasmMemory = null;
+    this._wasmInst = null;
+    this._wasmOffsets = null;
     this.x = new Float64Array(cap);
     this.y = new Float64Array(cap);
     this.vx = new Float64Array(cap);

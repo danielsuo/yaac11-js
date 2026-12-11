@@ -22,6 +22,7 @@ import {
   decodeSaveFile,
 } from './storage.js';
 import { WebGLParticleOverlay } from './gl_particles.js';
+import { WebGL2IndexedPresenter, canUseHardwareWebGL2Present } from './gl_present.js';
 import { HELP_TOPICS } from './help-data.js';
 
 const ORDER_MEMO_LINES = [
@@ -106,9 +107,6 @@ export class YaacUI {
     this.menuBar = document.getElementById('menu-bar');
     this.playfieldWrap = document.getElementById('playfield-wrap');
     this.canvas = document.getElementById('game-canvas');
-    this.ctx = this.canvas.getContext('2d', { alpha: false });
-    this.ctx.imageSmoothingEnabled = false;
-    this.imageData = this.ctx.createImageData(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
     this.particleCanvas = document.getElementById('particle-canvas');
     this.gpuEasyCanvas = document.getElementById('gpu-easy-canvas');
     this._gpuEasyHook = null;
@@ -118,6 +116,36 @@ export class YaacUI {
     if (this.particleOverlay?.active) {
       this.particleCanvas.hidden = false;
       this.engine.setVisualParticleSink(this.particleOverlay);
+    }
+
+    // Prefer hardware WebGL2 R8UI (200 KB indexed upload + shader LUT); fall back
+    // cleanly to direct 2D ImageData write (0 intermediate fb.rgba memcpy).
+    this.glPresenter = null;
+    this.ctx = null;
+    this.imageData = null;
+    this.imageData32 = null;
+    const hwGlReady = this.particleOverlay?.active || canUseHardwareWebGL2Present();
+    if (hwGlReady && this.canvas) {
+      const presenter = new WebGL2IndexedPresenter(this.canvas);
+      if (presenter.active) {
+        this.glPresenter = presenter;
+      } else if (this.canvas.parentNode && typeof document !== 'undefined') {
+        const replacement = document.createElement('canvas');
+        replacement.id = this.canvas.id;
+        replacement.width = VIRTUAL_WIDTH;
+        replacement.height = VIRTUAL_HEIGHT;
+        this.canvas.parentNode.replaceChild(replacement, this.canvas);
+        this.canvas = replacement;
+      }
+    }
+    if (!this.glPresenter && this.canvas) {
+      this.ctx = this.canvas.getContext('2d', { alpha: false });
+      this.ctx.imageSmoothingEnabled = false;
+      this.imageData = this.ctx.createImageData(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+      const data = this.imageData?.data;
+      if (data?.buffer) {
+        this.imageData32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
+      }
     }
     this.loadingEl = document.getElementById('loading-overlay');
 
@@ -1392,9 +1420,23 @@ export class YaacUI {
       if (forceHud) this.syncHud(true);
       return;
     }
-    const rgba = this.engine.getFrameRgba();
-    this.imageData.data.set(rgba);
-    this.ctx.putImageData(this.imageData, 0, 0);
+    if (this.glPresenter?.active) {
+      this.glPresenter.present(this.engine.fb, this.engine.fadeLevel);
+    } else if (this.ctx && this.imageData) {
+      if (
+        this.imageData32 &&
+        !this.imageData32.buffer.detached &&
+        this.imageData32.buffer === this.imageData.data.buffer &&
+        typeof this.engine.presentFrameTo === 'function' &&
+        !Object.hasOwn(this.engine, 'getFrameRgba')
+      ) {
+        this.engine.presentFrameTo(this.imageData32);
+      } else {
+        const rgba = this.engine.getFrameRgba();
+        this.imageData.data.set(rgba);
+      }
+      this.ctx.putImageData(this.imageData, 0, 0);
+    }
     if (this.particleOverlay?.active) {
       const showParticles =
         this.engine.state === GameState.PLAYING ||
