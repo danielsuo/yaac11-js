@@ -32,6 +32,7 @@ import {
   computePacePtsPerMin,
   computeRocksPerSec,
   formatRatePerSec,
+  formatFps,
   computeMarksmanship,
   computeWaveStartBaseline,
   ROCK_REMAINING_KILLS,
@@ -2251,4 +2252,80 @@ test('SCORE+ incremental rocksLeft cache stays exact across spawns, splits, comb
   deadSlot.dead = true;
 
   spyCtrl.destroy();
+});
+
+test('SCORE+ tracks live rolling rendered FPS across 500ms window, slow frames, pause, wave jump, tab gap, and DOM readout', async () => {
+  assert.equal(formatFps(0), '--');
+  assert.equal(formatFps(null), '--');
+  assert.equal(formatFps(18.1818), '18.2');
+
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const origRenderPlayfield = engine.renderPlayfield;
+  const { doc, win, ui } = makeFakeScoreDom();
+  let fakeNow = 1000;
+  const nowFn = () => fakeNow;
+
+  const mod = initUnboundedScoreMod({ engine, ui, doc, win, storage: null, now: nowFn });
+  const fpsRow = mod.statsEl.children[0].children
+    .find((el) => el.children[0]?.textContent === 'FPS');
+  assert.ok(fpsRow, 'SCORE+ stats panel must include an FPS row');
+  assert.equal(fpsRow.children[1].textContent, '--');
+
+  engine.startNewGame();
+  assert.equal(mod.controller.getStats().fps, 0);
+  assert.equal(fpsRow.children[1].textContent, '--');
+
+  // 1. Steady 18.2 Hz playfield renders (55ms intervals) -> 18.2 FPS
+  for (let i = 0; i < 10; i++) {
+    fakeNow += 55;
+    engine.stepTick();
+  }
+  assert.ok(Math.abs(mod.controller.getStats().fps - 18.2) < 0.05, `expected ~18.2 fps, got ${mod.controller.getStats().fps}`);
+  assert.equal(fpsRow.children[1].textContent, '18.2');
+
+  // 2. Slow frames (125ms per rendered frame across >500ms) -> drops to 8.0 FPS
+  for (let i = 0; i < 6; i++) {
+    fakeNow += 125;
+    engine.stepTick();
+  }
+  assert.ok(Math.abs(mod.controller.getStats().fps - 8.0) < 0.05, `expected ~8.0 fps, got ${mod.controller.getStats().fps}`);
+  assert.equal(fpsRow.children[1].textContent, '8.0');
+
+  // 3. Pause immediately resets FPS to 0 / '--' and unpause recovers cleanly
+  engine.togglePause();
+  engine.stepTick();
+  assert.equal(mod.controller.getStats().fps, 0);
+  assert.equal(fpsRow.children[1].textContent, '--');
+  engine.togglePause();
+  for (let i = 0; i < 6; i++) {
+    fakeNow += 55;
+    engine.stepTick();
+  }
+  assert.ok(Math.abs(mod.controller.getStats().fps - 18.2) < 0.05);
+
+  // 4. Wave jump resets rolling window cleanly
+  mod.controller.startAtWave(5);
+  assert.equal(mod.controller.getStats().fps, 0);
+  assert.equal(fpsRow.children[1].textContent, '--');
+
+  // 5. Large tab background gap (>1000ms) resets stale window cleanly
+  fakeNow += 55;
+  engine.stepTick();
+  fakeNow += 55;
+  engine.stepTick();
+  assert.ok(mod.controller.getStats().fps > 0);
+  fakeNow += 2500;
+  engine.stepTick();
+  assert.equal(mod.controller.getStats().fps, 0, 'single frame after >1s tab gap must restart window');
+
+  // 6. Catch-up advanceMs(165) steps 3 ticks with 1 rendered frame -> measures rendered FPS (not 3x tick rate)
+  for (let i = 0; i < 4; i++) {
+    fakeNow += 165;
+    engine.advanceMs(165);
+  }
+  assert.ok(Math.abs(mod.controller.getStats().fps - (1000 / 165)) < 0.15);
+
+  mod.destroy();
+  assert.equal(engine.renderPlayfield, origRenderPlayfield, 'destroy() must restore engine.renderPlayfield');
 });

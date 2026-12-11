@@ -94,6 +94,12 @@ export function formatRatePerSec(rate) {
   return `${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${decPart}`;
 }
 
+export function formatFps(fps) {
+  const safe = Number(fps);
+  if (!Number.isFinite(safe) || safe <= 0) return '--';
+  return safe.toFixed(1);
+}
+
 export function computeMarksmanship(bulletsFired, bulletsHit) {
   const fired = Math.max(0, Math.trunc(Number(bulletsFired) || 0));
   const hits = Math.max(0, Math.trunc(Number(bulletsHit) || 0));
@@ -795,8 +801,51 @@ function createEmptyRunCounters() {
   };
 }
 
-export function createUnboundedScoreController({ engine, ui, storage, win, onChange } = {}) {
+export function createUnboundedScoreController({ engine, ui, storage, win, now, onChange } = {}) {
   const store = storage === null ? null : (storage || getDefaultStorage(win));
+  const getNow = typeof now === 'function'
+    ? now
+    : () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now());
+  const FPS_WINDOW_MS = 500;
+  const FPS_STALE_GAP_MS = 1000;
+  const fpsSamples = [];
+  const resetFps = () => {
+    fpsSamples.length = 0;
+  };
+  const recordFpsSample = () => {
+    if (engine?.state !== GameState.PLAYING || engine?.modalOpen) {
+      resetFps();
+      return;
+    }
+    const ts = Number(getNow());
+    if (!Number.isFinite(ts)) return;
+    if (fpsSamples.length > 0) {
+      const prev = fpsSamples[fpsSamples.length - 1];
+      if (ts < prev || ts - prev > FPS_STALE_GAP_MS) {
+        fpsSamples.length = 0;
+      }
+    }
+    fpsSamples.push(ts);
+    while (fpsSamples.length > 2 && ts - fpsSamples[0] > FPS_WINDOW_MS) {
+      fpsSamples.shift();
+    }
+  };
+  const getRollingFps = () => {
+    if (engine?.state !== GameState.PLAYING || engine?.modalOpen) {
+      resetFps();
+      return 0;
+    }
+    if (fpsSamples.length < 2) return 0;
+    const ts = Number(getNow());
+    const last = fpsSamples[fpsSamples.length - 1];
+    if (Number.isFinite(ts) && ts - last > FPS_STALE_GAP_MS) {
+      resetFps();
+      return 0;
+    }
+    const spanMs = last - fpsSamples[0];
+    if (spanMs <= 0) return 0;
+    return Math.round((((fpsSamples.length - 1) * 1000) / spanMs) * 10) / 10;
+  };
   let score = toNonNegativeBigInt(engine?.score);
   let bestScore = readPersistedBestScore(store);
   if (score > bestScore) {
@@ -853,6 +902,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   const origApplyPendingLoad = typeof engine?._applyPendingLoad === 'function' ? engine._applyPendingLoad.bind(engine) : null;
   const origQuitToTitle = typeof engine?.quitToTitle === 'function' ? engine.quitToTitle.bind(engine) : null;
   const origStepTick = typeof engine?.stepTick === 'function' ? engine.stepTick.bind(engine) : null;
+  const hadOwnRenderPlayfield = Boolean(engine && Object.prototype.hasOwnProperty.call(engine, 'renderPlayfield'));
+  const rawRenderPlayfield = engine?.renderPlayfield;
+  const origRenderPlayfield = typeof rawRenderPlayfield === 'function' ? rawRenderPlayfield.bind(engine) : null;
   const origInitWave = typeof engine?._initWave === 'function' ? engine._initWave.bind(engine) : null;
   const origUpdateRocks = typeof engine?._updateRocks === 'function' ? engine._updateRocks.bind(engine) : null;
   const origSpawnRock = typeof engine?.spawnRock === 'function' ? engine.spawnRock.bind(engine) : null;
@@ -898,6 +950,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       overCap: score > STOCK_MAX_SCORE,
       pacePtsPerMin,
       rocksPerSec,
+      fps: getRollingFps(),
       earnedRocks,
       wave: Math.max(0, Math.trunc(Number(engine?.wave) || 0)),
       modifiers: getWaveModifiers(engine),
@@ -938,6 +991,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   };
 
   const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, baselineRocks = 0, skipBestUpdate = false } = {}) => {
+    resetFps();
     rocksLeftDirty = true;
     counters = createEmptyRunCounters();
     counters.startBaselineScore = toNonNegativeBigInt(baselineScore);
@@ -1132,6 +1186,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
       try {
         res = origStepTick(...args);
         syncRocksLen();
+        if (engine?.state !== GameState.PLAYING || engine?.modalOpen) {
+          resetFps();
+        }
         if (wasPlaying && engine.state === GameState.NEXT_WAVE) {
           counters.wavesCleared++;
         }
@@ -1148,6 +1205,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
 
   if (origInitWave) {
     engine._initWave = function wrappedInitWave(...args) {
+      resetFps();
       stepDepth++;
       let res;
       try {
@@ -1158,6 +1216,15 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
         stepDepth--;
       }
       emit();
+      return res;
+    };
+  }
+
+  if (origRenderPlayfield) {
+    engine.renderPlayfield = function wrappedRenderPlayfield(...args) {
+      const res = origRenderPlayfield(...args);
+      recordFpsSample();
+      if (stepDepth === 0) emit();
       return res;
     };
   }
@@ -1331,6 +1398,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
     if (origApplyPendingLoad) engine._applyPendingLoad = origApplyPendingLoad;
     if (origQuitToTitle) engine.quitToTitle = origQuitToTitle;
     if (origStepTick) engine.stepTick = origStepTick;
+    if (origRenderPlayfield) {
+      if (hadOwnRenderPlayfield) engine.renderPlayfield = rawRenderPlayfield;
+      else delete engine.renderPlayfield;
+    }
     if (origInitWave) engine._initWave = origInitWave;
     if (origUpdateRocks) engine._updateRocks = origUpdateRocks;
     if (origSpawnRock) engine.spawnRock = origSpawnRock;
@@ -2024,7 +2095,7 @@ body.yaac-touch-portrait .yaac-score-dock:not(.collapsed) .yaac-score-group-save
 }
 `;
 
-export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
+export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {}) {
   const d = doc || (typeof document !== 'undefined' ? document : null);
   const w = win || (typeof window !== 'undefined' ? window : null);
   if (!d || !w || !engine || !ui) return null;
@@ -2111,6 +2182,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   const runTimeVal = makeEl('span', '', '00:00');
   runHdr.append(runTitle, runTimeVal);
   const bestRow = makeRow('Best', '0');
+  const fpsRow = makeRow('FPS', '--');
   const paceRow = makeRow('Pts/m', '0/m');
   const rocksRateRow = makeRow('Rocks/s', '0.0/s');
   const waveRow = makeRow('Wave / Clr', '0 / 0');
@@ -2122,6 +2194,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   runGroup.append(
     runHdr,
     bestRow.row,
+    fpsRow.row,
     paceRow.row,
     rocksRateRow.row,
     waveRow.row,
@@ -2340,6 +2413,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
 
     setText(runTimeVal, stats.runTime);
     setText(bestRow.val, formatUnboundedScore(stats.bestScore));
+    setText(fpsRow.val, formatFps(stats.fps));
     setText(paceRow.val, `${formatUnboundedScore(stats.pacePtsPerMin)}/m`);
     setText(rocksRateRow.val, `${formatRatePerSec(stats.rocksPerSec)}/s`);
     setText(waveRow.val, `${formatCount(stats.wave)} / ${formatCount(stats.wavesCleared)}`);
@@ -2429,6 +2503,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
     ui,
     storage,
     win: w,
+    now,
     onChange: renderStats,
   });
   syncCollapseUi();
@@ -2490,8 +2565,14 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
         const hdrH = header.getBoundingClientRect().height || 18;
         const rdtH = readout.getBoundingClientRect().height || 23;
         const capH = caption.getBoundingClientRect().height || 10;
-        const chromeH = Math.ceil(hdrH + rdtH + capH + 26);
-        statsEl.style.maxHeight = `${Math.max(96, avail - chromeH)}px`;
+        const chromeH = Math.ceil(hdrH + rdtH + capH + 32);
+        let maxStatsH = Math.max(96, avail - chromeH);
+        statsEl.style.maxHeight = `${maxStatsH}px`;
+        const measuredH = Math.round(dock.getBoundingClientRect().height);
+        if (measuredH > avail) {
+          maxStatsH = Math.max(80, maxStatsH - (measuredH - avail) - 2);
+          statsEl.style.maxHeight = `${maxStatsH}px`;
+        }
       } else if (!collapsed && isLandscapeTouch && !wmState?.userResized) {
         statsEl.style.maxHeight = `${Math.max(96, vh - 86)}px`;
       } else {
