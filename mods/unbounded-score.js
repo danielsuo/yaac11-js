@@ -33,7 +33,6 @@ export const SAVE_SLOTS_STORAGE_KEY = 'yaac11.scorePlus.saveSlots.v1';
 export const SAVE_SLOT_COUNT = 3;
 export const SAVE_PAYLOAD_VERSION = 1;
 export const SAVE_PAYLOAD_FORMAT = 'yaac11.scorePlus.save';
-export const MAX_START_WAVE = 9999;
 
 export function toNonNegativeBigInt(value) {
   if (typeof value === 'bigint') return value > 0n ? value : 0n;
@@ -410,7 +409,7 @@ export function parseFullSavePayload(raw) {
   const tel = obj.telemetry;
   if (!eng || typeof eng !== 'object' || !tel || typeof tel !== 'object') return null;
 
-  const wave = intRange(eng.wave, 1, 999999999, 1);
+  const wave = intRange(eng.wave, 1, Number.MAX_SAFE_INTEGER, 1);
   const score = toNonNegativeBigInt(tel.score ?? obj.baseSave?.score);
   const cappedScore = score > STOCK_MAX_SCORE ? DEFAULTS.maxScore : Number(score);
   const base = obj.baseSave && typeof obj.baseSave === 'object' ? obj.baseSave : {};
@@ -467,28 +466,29 @@ export function parseFullSavePayload(raw) {
   engineState.wpnCur = Math.min(engineState.wpnMax, engineState.wpnCur);
   engineState.shlCur = Math.min(engineState.shlMax, engineState.shlCur);
 
-  const startWaveOffset = intRange(tel.startWaveOffset, 1, MAX_START_WAVE, 1);
-  const rocksTotal = intRange(tel.rocks?.total, 0, 1e12, 0);
+  const startWaveOffset = intRange(tel.startWaveOffset, 1, Number.MAX_SAFE_INTEGER, 1);
+  const rocksTotal = intRange(tel.rocks?.total, 0, Number.MAX_SAFE_INTEGER, 0);
+  const fallbackBaseRocks = startWaveOffset > 1 ? computeWaveStartBaseline(startWaveOffset).rocks.total : 0;
   const startBaselineRocks = tel.startBaselineRocks !== undefined && tel.startBaselineRocks !== null
-    ? intRange(tel.startBaselineRocks, 0, 1e12, 0)
-    : (startWaveOffset > 1 ? Math.min(rocksTotal, computeWaveStartBaseline(startWaveOffset).rocks.total) : 0);
+    ? intRange(tel.startBaselineRocks, 0, Number.MAX_SAFE_INTEGER, 0)
+    : (typeof fallbackBaseRocks === 'bigint' ? rocksTotal : Math.min(rocksTotal, fallbackBaseRocks));
 
   const telemetry = {
     score: score.toString(),
-    playTicks: intRange(tel.playTicks, 0, 1e9, 0),
-    wavesCleared: intRange(tel.wavesCleared, 0, 1e9, 0),
-    peakRocks: intRange(tel.peakRocks, 0, 1e9, engineState.rocks.length),
-    shipsLost: intRange(tel.shipsLost, 0, 1e9, 0),
-    hyperspaceJumps: intRange(tel.hyperspaceJumps, 0, 1e9, 0),
+    playTicks: intRange(tel.playTicks, 0, Number.MAX_SAFE_INTEGER, 0),
+    wavesCleared: intRange(tel.wavesCleared, 0, Number.MAX_SAFE_INTEGER, 0),
+    peakRocks: intRange(tel.peakRocks, 0, Number.MAX_SAFE_INTEGER, engineState.rocks.length),
+    shipsLost: intRange(tel.shipsLost, 0, Number.MAX_SAFE_INTEGER, 0),
+    hyperspaceJumps: intRange(tel.hyperspaceJumps, 0, Number.MAX_SAFE_INTEGER, 0),
     startWaveOffset,
     startBaselineScore: toNonNegativeBigInt(tel.startBaselineScore).toString(),
     startBaselineRocks,
     rocks: {
       total: rocksTotal,
-      64: intRange(tel.rocks?.[64], 0, 1e12, 0),
-      48: intRange(tel.rocks?.[48], 0, 1e12, 0),
-      32: intRange(tel.rocks?.[32], 0, 1e12, 0),
-      24: intRange(tel.rocks?.[24], 0, 1e12, 0),
+      64: intRange(tel.rocks?.[64], 0, Number.MAX_SAFE_INTEGER, 0),
+      48: intRange(tel.rocks?.[48], 0, Number.MAX_SAFE_INTEGER, 0),
+      32: intRange(tel.rocks?.[32], 0, Number.MAX_SAFE_INTEGER, 0),
+      24: intRange(tel.rocks?.[24], 0, Number.MAX_SAFE_INTEGER, 0),
     },
     aliens: {
       total: intRange(tel.aliens?.total, 0, 1e9, 0),
@@ -1260,7 +1260,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, onCha
   };
 
   const startAtWave = (waveNum) => {
-    const waveN = intRange(waveNum, 1, MAX_START_WAVE, 1);
+    const waveN = intRange(waveNum, 1, Number.MAX_SAFE_INTEGER, 1);
     pendingFullRestore = null;
     pendingStartWave = waveN === 1 ? null : waveN;
     if (typeof engine?.startNewGame === 'function') {
@@ -1542,11 +1542,19 @@ const SCORE_CSS = `
 .yaac-score-wave-row {
   justify-content: space-between;
 }
+.yaac-score-wave-row .yaac-score-row-k,
+.yaac-score-wave-row .yaac-score-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .yaac-score-io-row > .yaac-score-btn {
   flex: 1;
 }
 .yaac-score-input {
-  width: 50px;
+  flex: 1 1 68px;
+  min-width: 58px;
+  max-width: 96px;
+  width: 72px;
   height: 18px;
   padding: 0 3px;
   background: #ffffff;
@@ -2103,7 +2111,6 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   const waveInput = makeEl('input', 'yaac-score-input');
   waveInput.type = 'number';
   waveInput.min = '1';
-  waveInput.max = String(MAX_START_WAVE);
   waveInput.step = '1';
   waveInput.value = '1';
   waveInput.setAttribute('aria-label', 'Start at Wave');
@@ -2583,7 +2590,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage } = {}) {
   };
   const onWaveGo = (e) => {
     if (e && typeof e.preventDefault === 'function') e.preventDefault();
-    const targetWave = intRange(waveInput.value, 1, MAX_START_WAVE, 1);
+    const targetWave = intRange(waveInput.value, 1, Number.MAX_SAFE_INTEGER, 1);
     waveInput.value = String(targetWave);
     ctrl.startAtWave(targetWave);
     setSaveStatus(`Started W${formatCount(targetWave)}`);

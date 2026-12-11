@@ -2060,3 +2060,101 @@ test('easy-button collapsible Win95 Config drawer persists settings, blurs all c
 
   mod2.destroy();
 });
+
+test('SCORE+ has no max start wave: waves > 9,999 (10k / 12,345 / 50k / 1M+) work without clamping across DOM, Save/Load, and telemetry', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const dom = makeFakeScoreDom({ winWidth: 1440, winHeight: 900 });
+  const mod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  const saveGroup = mod.statsEl.children[5];
+  const saveMsg = saveGroup.children[0].children[1];
+  const waveInput = saveGroup.children[1].children[1];
+  const waveGoBtn = saveGroup.children[1].children[2];
+
+  // <input> must not impose max="9999" (or any artificial max attribute).
+  assert.equal(waveInput.max ?? '', '');
+  assert.equal(waveInput.min, '1');
+
+  // Typing 12345 into Start Wave input & clicking Start launches Wave 12,345 cleanly.
+  waveInput.value = '12345';
+  waveGoBtn.dispatch('click');
+  assert.equal(engine.wave, 12345);
+  assert.equal(waveInput.value, '12345');
+  assert.equal(saveMsg.textContent, 'Started W12,345');
+  const w12345Base = computeWaveStartBaseline(12345);
+  assert.equal(mod.controller.getScore(), w12345Base.score);
+  assert.equal(mod.controller.getStats().startWaveOffset, 12345);
+  assert.equal(mod.controller.getStats().wavesCleared, 12344);
+  assert.equal(mod.controller.getStats().startBaselineRocks, w12345Base.rocks.total);
+
+  // Save/Load preserves startWaveOffset > 9,999 and large rock telemetry (> 1e12 at Wave 1,000,000!).
+  const exported12k = mod.controller.exportSaveJson();
+  assert.ok(exported12k);
+  mod.controller.startAtWave(1);
+  assert.equal(engine.wave, 1);
+  const imported12k = mod.controller.importSaveJson(exported12k, 0);
+  assert.equal(imported12k.ok, true);
+  assert.equal(engine.wave, 12345);
+  assert.equal(mod.controller.getStats().startWaveOffset, 12345);
+  assert.equal(mod.controller.getScore(), w12345Base.score);
+
+  // Also test controller.startAtWave(10000) and startAtWave(50001) directly (no 9999 clamp!).
+  assert.equal(mod.controller.startAtWave(10000), 10000);
+  assert.equal(engine.wave, 10000);
+  assert.equal(engine.babyRocks, true);
+  assert.equal(mod.controller.startAtWave(50001), 50001);
+  assert.equal(engine.wave, 50001);
+  assert.equal(mod.controller.getStats().startWaveOffset, 50001);
+
+  // Invalid inputs (0, -5, NaN) still safely fall back / clamp to 1.
+  assert.equal(mod.controller.startAtWave(0), 1);
+  assert.equal(mod.controller.startAtWave(-5), 1);
+  assert.equal(mod.controller.startAtWave('abc'), 1);
+
+  // High-wave save payload (Wave 1,000,000 -> > 2.18e12 rocks, well past old 1e12 cap!) parses cleanly.
+  const w1mBase = computeWaveStartBaseline(1000000);
+  assert.ok(w1mBase.rocks.total > 1e12);
+  const parsed1m = parseFullSavePayload({
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    baseSave: { wave: 1000000, score: 9999999, ships: 3 },
+    engineState: {
+      wave: 1000000, ships: 3, engMax: 50, wpnMax: 50, shlMax: 50, engCur: 50, wpnCur: 50, shlCur: 50,
+      ship: { kind: 'ship', x: 250, y: 200, vx: 0, vy: 0, dir: 0, hp: 100, shieldOn: false, alive: true },
+      rocks: [], aliens: [], bullets: [], bonuses: [], fireballs: [], shrapnel: [], thrustParticles: [], stars: [],
+    },
+    telemetry: {
+      score: w1mBase.score.toString(),
+      playTicks: 100,
+      wavesCleared: w1mBase.wavesCleared,
+      peakRocks: 2500000,
+      shipsLost: 0,
+      hyperspaceJumps: 0,
+      startWaveOffset: 1000000,
+      startBaselineScore: w1mBase.score.toString(),
+      startBaselineRocks: w1mBase.rocks.total,
+      rocks: w1mBase.rocks,
+    },
+  });
+  assert.ok(parsed1m);
+  assert.equal(parsed1m.engineState.wave, 1000000);
+  assert.equal(parsed1m.telemetry.startWaveOffset, 1000000);
+  assert.equal(parsed1m.telemetry.startBaselineRocks, w1mBase.rocks.total);
+  assert.equal(parsed1m.telemetry.rocks.total, w1mBase.rocks.total);
+
+  // Legacy save with startWaveOffset >= 64,168,900 (where computeWaveStartBaseline().rocks.total is a BigInt)
+  // and omitted startBaselineRocks must NOT throw TypeError in Math.min().
+  const parsed100m = parseFullSavePayload({
+    format: SAVE_PAYLOAD_FORMAT,
+    version: SAVE_PAYLOAD_VERSION,
+    engineState: { wave: 100000000, rocks: [] },
+    telemetry: { startWaveOffset: 100000000, rocks: { total: 5 } },
+  });
+  assert.ok(parsed100m);
+  assert.equal(parsed100m.engineState.wave, 100000000);
+  assert.equal(parsed100m.telemetry.startWaveOffset, 100000000);
+  assert.equal(parsed100m.telemetry.startBaselineRocks, 5);
+
+  mod.destroy();
+});
