@@ -13,10 +13,30 @@ export const GPU_PARTICLE_REGIONS = Object.freeze({
   thrust: Object.freeze({ kind: 2, offset: 18432, capacity: 2048, maxFrame: DEFAULTS.particleFrames, size: DEFAULTS.particleSize }),
 });
 
+export const MOBILE_GPU_PARTICLE_REGIONS = Object.freeze({
+  fireball: Object.freeze({ kind: 0, offset: 0, capacity: 512, maxFrame: DEFAULTS.fireballFrames, size: DEFAULTS.fireballSize }),
+  shrapnel: Object.freeze({ kind: 1, offset: 512, capacity: 1024, maxFrame: DEFAULTS.particleFrames, size: DEFAULTS.particleSize }),
+  thrust: Object.freeze({ kind: 2, offset: 1536, capacity: 512, maxFrame: DEFAULTS.particleFrames, size: DEFAULTS.particleSize }),
+});
+
 export const MAX_GPU_PARTICLES =
   GPU_PARTICLE_REGIONS.fireball.capacity +
   GPU_PARTICLE_REGIONS.shrapnel.capacity +
   GPU_PARTICLE_REGIONS.thrust.capacity; // 20,480
+
+export const MOBILE_MAX_GPU_PARTICLES =
+  MOBILE_GPU_PARTICLE_REGIONS.fireball.capacity +
+  MOBILE_GPU_PARTICLE_REGIONS.shrapnel.capacity +
+  MOBILE_GPU_PARTICLE_REGIONS.thrust.capacity; // 2,048
+
+function detectMobileViewport() {
+  try {
+    if (typeof window !== 'undefined' && window?.matchMedia?.('(pointer: coarse)')?.matches) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
 
 const FLOATS_PER_PARTICLE = 8;
 const STRIDE_BYTES = FLOATS_PER_PARTICLE * 4;
@@ -259,7 +279,7 @@ function linkProgram(gl, vsSrc, fsSrc, tfVaryings = null) {
 }
 
 export class WebGLParticleOverlay {
-  constructor(canvas, assets, backendOverride = null) {
+  constructor(canvas, assets, backendOverride = null, options = {}) {
     this.canvas = canvas;
     this.assets = assets;
     this.active = false;
@@ -267,12 +287,16 @@ export class WebGLParticleOverlay {
     this.gl = null;
     this._lost = false;
     this._activeTicksLeft = 0;
+    this._canvasDirty = false;
+    this.isMobile = options?.isMobile !== undefined ? Boolean(options.isMobile) : detectMobileViewport();
+    this._regions = this.isMobile ? MOBILE_GPU_PARTICLE_REGIONS : GPU_PARTICLE_REGIONS;
+    this._totalParticles = this.isMobile ? MOBILE_MAX_GPU_PARTICLES : MAX_GPU_PARTICLES;
 
     this._cursors = { fireball: 0, shrapnel: 0, thrust: 0 };
     this._staging = {
-      fireball: new Float32Array(GPU_PARTICLE_REGIONS.fireball.capacity * FLOATS_PER_PARTICLE),
-      shrapnel: new Float32Array(GPU_PARTICLE_REGIONS.shrapnel.capacity * FLOATS_PER_PARTICLE),
-      thrust: new Float32Array(GPU_PARTICLE_REGIONS.thrust.capacity * FLOATS_PER_PARTICLE),
+      fireball: new Float32Array(this._regions.fireball.capacity * FLOATS_PER_PARTICLE),
+      shrapnel: new Float32Array(this._regions.shrapnel.capacity * FLOATS_PER_PARTICLE),
+      thrust: new Float32Array(this._regions.thrust.capacity * FLOATS_PER_PARTICLE),
     };
     this._stageCounts = { fireball: 0, shrapnel: 0, thrust: 0 };
 
@@ -313,7 +337,7 @@ export class WebGLParticleOverlay {
     gl.bindBuffer(gl.ARRAY_BUFFER, this._quadBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
 
-    const zeroBytes = new Float32Array(MAX_GPU_PARTICLES * FLOATS_PER_PARTICLE);
+    const zeroBytes = new Float32Array(this._totalParticles * FLOATS_PER_PARTICLE);
     this._buffers = [gl.createBuffer(), gl.createBuffer()];
     this._tfVaos = [gl.createVertexArray(), gl.createVertexArray()];
     this._drawVaos = [gl.createVertexArray(), gl.createVertexArray()];
@@ -368,7 +392,7 @@ export class WebGLParticleOverlay {
 
   enqueue(layerName, x, y, vx, vy, frame, life, size) {
     if (!this.active || this._lost) return;
-    const region = GPU_PARTICLE_REGIONS[layerName];
+    const region = this._regions[layerName];
     if (!region) return;
 
     const cap = region.capacity;
@@ -403,7 +427,7 @@ export class WebGLParticleOverlay {
         uploaded = true;
       }
 
-      const region = GPU_PARTICLE_REGIONS[layerName];
+      const region = this._regions[layerName];
       const cap = region.capacity;
       const src = this._staging[layerName];
 
@@ -466,7 +490,7 @@ export class WebGLParticleOverlay {
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this._tf);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, this._buffers[dstIdx]);
     gl.beginTransformFeedback(gl.POINTS);
-    gl.drawArrays(gl.POINTS, 0, MAX_GPU_PARTICLES);
+    gl.drawArrays(gl.POINTS, 0, this._totalParticles);
     gl.endTransformFeedback();
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
@@ -478,7 +502,7 @@ export class WebGLParticleOverlay {
   }
 
   clearLayer(layerName) {
-    const region = GPU_PARTICLE_REGIONS[layerName];
+    const region = this._regions[layerName];
     if (!region) return;
     this._stageCounts[layerName] = 0;
     this._cursors[layerName] = 0;
@@ -503,7 +527,7 @@ export class WebGLParticleOverlay {
     if (!this.active || this._lost) return;
 
     const gl = this.gl;
-    const zero = new Float32Array(MAX_GPU_PARTICLES * FLOATS_PER_PARTICLE);
+    const zero = new Float32Array(this._totalParticles * FLOATS_PER_PARTICLE);
     for (let i = 0; i < 2; i++) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this._buffers[i]);
       gl.bufferData(gl.ARRAY_BUFFER, zero, gl.DYNAMIC_COPY);
@@ -516,20 +540,25 @@ export class WebGLParticleOverlay {
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    this._canvasDirty = false;
   }
 
   render(fadeLevel, config, activePlayfield) {
     if (!this.active || this._lost) return;
     if (!activePlayfield) {
-      this.clearCanvas();
+      if (this._canvasDirty) this.clearCanvas();
       return;
     }
 
     this._flushStagingToActiveBuffer();
+    if (this._activeTicksLeft <= 0) {
+      if (this._canvasDirty) this.clearCanvas();
+      return;
+    }
+
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (this._activeTicksLeft <= 0) return;
 
     gl.useProgram(this._drawProg);
     gl.activeTexture(gl.TEXTURE0);
@@ -544,8 +573,9 @@ export class WebGLParticleOverlay {
     );
 
     gl.bindVertexArray(this._drawVaos[this._ping]);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, MAX_GPU_PARTICLES);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this._totalParticles);
     gl.bindVertexArray(null);
+    this._canvasDirty = true;
   }
 
   destroy() {

@@ -869,7 +869,7 @@ function createEmptyRunCounters() {
   };
 }
 
-export function createUnboundedScoreController({ engine, ui, storage, win, now, onChange } = {}) {
+export function createUnboundedScoreController({ engine, ui, storage, win, now, shouldBuildDetailedStats, onChange } = {}) {
   const store = storage === null ? null : (storage || getDefaultStorage(win));
   const getNow = typeof now === 'function'
     ? now
@@ -1060,10 +1060,19 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     };
   };
 
+  const getCompactStats = () => ({
+    compact: true,
+    wave: Math.max(1, Math.trunc(Number(engine?.wave) || 1)),
+    combat: {
+      marksmanship: computeMarksmanship(counters.combat.bulletsFired, counters.combat.bulletsHit),
+    },
+  });
+
   const emit = (force = false) => {
     if (!force && stepDepth > 0) return;
     if (typeof onChange === 'function') {
-      onChange(score, score > STOCK_MAX_SCORE, getStats());
+      const wantFull = typeof shouldBuildDetailedStats === 'function' ? Boolean(shouldBuildDetailedStats()) : true;
+      onChange(score, score > STOCK_MAX_SCORE, wantFull ? getStats() : getCompactStats());
     }
   };
 
@@ -1669,6 +1678,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     getFormattedScore: () => formatUnboundedScore(score),
     getFormattedBestScore: () => formatUnboundedScore(bestScore),
     getStats,
+    getCompactStats,
     getSaveSlots: () => saveSlots.slice(),
     startAtWave,
     saveSlot,
@@ -2577,6 +2587,7 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     }
     setText(miniAcc, `ACC ${stats.combat.marksmanship}%`);
     setText(miniWave, `W${formatCount(stats.wave)}`);
+    if (stats.compact || isCollapsed()) return;
 
     setText(runTimeVal, stats.runTime);
     setText(bestRow.val, formatUnboundedScore(stats.bestScore));
@@ -2674,10 +2685,11 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     storage,
     win: w,
     now,
+    shouldBuildDetailedStats: () => !isCollapsed(),
     onChange: renderStats,
   });
   syncCollapseUi();
-  renderStats(ctrl.getScore(), ctrl.isOverCap(), ctrl.getStats());
+  renderStats(ctrl.getScore(), ctrl.isOverCap(), isCollapsed() ? ctrl.getCompactStats() : ctrl.getStats());
 
   let positioning = false;
   const layoutScoreDock = (plan, ctx) => {
@@ -2854,6 +2866,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
         dock.style.width = '';
         dock.style.height = '';
         syncCollapseUi();
+        if (!isCollapsed()) {
+          renderStats(ctrl.getScore(), ctrl.isOverCap(), ctrl.getStats());
+        }
       },
     });
     const onScoreResize = ({ width, height, axis }) => {
@@ -2913,6 +2928,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     userCollapsedOverride = !isCollapsed();
     syncCollapseUi();
+    if (!isCollapsed()) {
+      renderStats(ctrl.getScore(), ctrl.isOverCap(), ctrl.getStats());
+    }
     positionDock();
     if (typeof toggleBtn.blur === 'function') toggleBtn.blur();
   };

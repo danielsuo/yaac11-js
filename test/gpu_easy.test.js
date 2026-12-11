@@ -7,10 +7,16 @@ import path from 'node:path';
 import {
   BULLET_DEAD_TABLE_LEN,
   COUNTERS_U32,
+  DEFAULT_GPU_SPEED,
   DEFAULT_GPU_SYNC_TICKS,
   EASY_ATLAS_H,
   EASY_ATLAS_W,
+  FINALIZE_TICK_WGSL,
   MAX_GPU_BULLETS,
+  MAX_GPU_SPEED,
+  MOBILE_DEFAULT_GPU_SYNC_TICKS,
+  MOBILE_GPU_SHRAPNEL_CAP,
+  MOBILE_MAX_RENDER_ROCKS,
   PREPARE_DISPATCH_WGSL,
   RENDER_EASY_WGSL,
   ROCK_STRIDE_BYTES,
@@ -23,9 +29,12 @@ import {
   createSyncScheduler,
   foldCounterBlock,
   packEasySpriteAtlasRgba,
+  readPackedRock16,
+  sanitizeGpuSpeed,
   sanitizeSyncTicks,
+  writePackedRock16,
 } from '../mods/gpu-easy-shaders.js';
-import { WebGPUEasyEngine, probeWebGPUAvailability } from '../mods/gpu-easy.js';
+import { STEP_UNIFORM_STRIDE, WebGPUEasyEngine, probeWebGPUAvailability } from '../mods/gpu-easy.js';
 import {
   EASY_DEFAULT_SETTINGS,
   EASY_SETTINGS_STORAGE_KEY,
@@ -269,10 +278,11 @@ function makeMockGpuEngine() {
 }
 
 test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
-  assert.equal(ROCK_STRIDE_BYTES, 32);
+  assert.equal(ROCK_STRIDE_BYTES, 16);
   assert.equal(SHRAPNEL_STRIDE_BYTES, 24);
   for (const [name, wgsl] of [
     ['PREPARE_DISPATCH_WGSL', PREPARE_DISPATCH_WGSL],
+    ['FINALIZE_TICK_WGSL', FINALIZE_TICK_WGSL],
     ['SPAWN_WAVE_WGSL', SPAWN_WAVE_WGSL],
     ['STEP_EASY_WGSL', STEP_EASY_WGSL],
     ['RENDER_EASY_WGSL', RENDER_EASY_WGSL],
@@ -282,7 +292,38 @@ test('gpu-easy WGSL shader sources & binary strides are well-formed', () => {
   }
   assert.ok(STEP_EASY_WGSL.includes('workgroupBarrier'), 'step_easy.wgsl must use workgroup tree reduction');
   assert.ok(STEP_EASY_WGSL.includes('atomicAdd'), 'step_easy.wgsl must perform carry-safe atomic accumulation');
+  assert.ok(STEP_EASY_WGSL.includes('var<workgroup> wg_shrapnel: array<u32, 256>'), 'shrapnel must use workgroup reduction');
   assert.ok(RENDER_EASY_WGSL.includes('draw_ship_bullet') || RENDER_EASY_WGSL.includes('pass_kind'), 'render_easy.wgsl must dispatch entity passes');
+  assert.ok(RENDER_EASY_WGSL.includes('@group(0) @binding(1) var<uniform> gpuState: RenderGpuState;'));
+  assert.ok(!RENDER_EASY_WGSL.includes('@binding(4) var<storage'), 'RENDER_EASY_WGSL must stay within 2 vertex storage buffers');
+  assert.equal(sanitizeSyncTicks('bad'), DEFAULT_GPU_SYNC_TICKS);
+  assert.equal(sanitizeSyncTicks(0), 1);
+  assert.equal(sanitizeSyncTicks(5000), 1000);
+  assert.equal(sanitizeSyncTicks('25'), 25);
+  assert.equal(sanitizeGpuSpeed('bad'), DEFAULT_GPU_SPEED);
+  assert.equal(sanitizeGpuSpeed(3), DEFAULT_GPU_SPEED);
+  assert.equal(sanitizeGpuSpeed('16'), 16);
+
+  // Verify 16-byte Rock encode/decode round-trip across all sizes, spins, frames, and velocities.
+  const f32 = new Float32Array(16);
+  const u32 = new Uint32Array(f32.buffer);
+  const cases = [
+    { x: 123.5, y: 245.25, vx: -12.75, vy: 8.5, size: 64, frame: 1, spin: -1 },
+    { x: 499.0, y: 1.0, vx: 24.0, vy: -24.0, size: 48, frame: 16, spin: 1 },
+    { x: 0.25, y: 399.75, vx: 0, vy: 0, size: 32, frame: 7, spin: 0 },
+    { x: 250.125, y: 200.5, vx: 3.125, vy: -6.25, size: 24, frame: 12, spin: 1 },
+  ];
+  cases.forEach((c, idx) => {
+    writePackedRock16(f32, u32, idx, c.x, c.y, c.vx, c.vy, c.size, c.frame, c.spin);
+    const out = readPackedRock16(f32, u32, idx);
+    assert.equal(out.x, c.x);
+    assert.equal(out.y, c.y);
+    assert.ok(Math.abs(out.vx - c.vx) < 0.002);
+    assert.ok(Math.abs(out.vy - c.vy) < 0.002);
+    assert.equal(out.size, c.size);
+    assert.equal(out.frame, c.frame);
+    assert.equal(out.spin, c.spin);
+  });
 });
 
 test('computeWaveRockCount, carry-safe 64-bit counters, and sync scheduler double-buffering', () => {
@@ -459,10 +500,19 @@ test('packEasySpriteAtlasRgba & probeWebGPUAvailability filter software adapters
       requestAdapter: async () => ({
         isFallbackAdapter: false,
         info: { vendor: 'nvidia', description: 'RTX' },
-        limits: { maxStorageBuffersInVertexStage: 2, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+        limits: { maxStorageBuffersInVertexStage: 1, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
       }),
     },
   })).supported, false);
+  assert.equal((await probeWebGPUAvailability({
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: false,
+        info: { vendor: 'adreno', description: 'Qualcomm Adreno 750' },
+        limits: { maxStorageBuffersInVertexStage: 2, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+      }),
+    },
+  })).supported, true, '2 vertex storage buffers must suffice for mobile WebGPU');
   const hw = await probeWebGPUAvailability({
     gpu: {
       requestAdapter: async () => ({
@@ -627,8 +677,13 @@ test('initEasyButtonMod DOM renders ENGINE GPU (WGSL) & Sync controls, disables 
 
   modGpu.button.dispatch('click');
   assert.equal(modGpu.controller.isGpuActive(), true);
-  assert.match(modGpu.gpuStatusEl.textContent, /Active \(\/30t\)/);
+  assert.match(modGpu.gpuStatusEl.textContent, /Active \(\/30t · 1x\)/);
   assert.equal(modGpu.gpuStatusEl.classList.contains('active'), true);
+
+  modGpu.gpuSpeedSelect.value = '8';
+  modGpu.gpuSpeedSelect.dispatch('change');
+  assert.equal(modGpu.controller.getSettings().gpuSpeed, 8);
+  assert.match(modGpu.gpuStatusEl.textContent, /Active \(\/30t · 8x\)/);
 
   modGpu.destroy();
 });
@@ -637,6 +692,7 @@ test('EASY + GPU Start at Wave 50,000 preserves GPU across fade-out transition (
   const assets = await getAssets();
   const engine = new YaacEngine(assets, {
     instantTransitions: false,
+    rng: () => 0.25,
     onStateChange: () => ui.syncMenuStates(),
   });
   const { doc, win, ui } = makeFakeDom();
@@ -838,7 +894,109 @@ test('Regression: _packStepUniforms uploads newest MAX_GPU_BULLETS and shaders c
   assert.equal(written[12 + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
 
   assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1024>'));
-  assert.ok(RENDER_EASY_WGSL.includes('min(rockCountBuf.instance_count, arrayLength(&rocks))'));
+  assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.alive_count, arrayLength(&rocks))'));
+  assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.render_rocks, total)'));
+  assert.ok(FINALIZE_TICK_WGSL.includes('min(alive, dispatchArgs.max_render_rocks)'));
+});
+
+test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile defaults emit 1 encoder/submit per frame', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const { doc, win, ui } = makeFakeDom();
+  win.matchMedia = () => ({ matches: true }); // simulate coarse-pointer mobile
+
+  const writes = [];
+  const submits = [];
+  const stepOffsets = [];
+  const finPasses = [];
+  const fakeBuf = () => ({ destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {} });
+  const gpuEng = new WebGPUEasyEngine({ assets, isMobile: true });
+  assert.equal(gpuEng.maxRenderRocks, MOBILE_MAX_RENDER_ROCKS);
+  assert.equal(gpuEng.shrapnelCap, MOBILE_GPU_SHRAPNEL_CAP);
+
+  gpuEng.ready = true;
+  gpuEng.active = true;
+  gpuEng.rockCapacity = 8192;
+  gpuEng.lastKnownRocksAlive = 1000;
+  gpuEng.stepUniformBuf = fakeBuf();
+  gpuEng.dispatchArgsBuf = fakeBuf();
+  gpuEng.countersBuf = fakeBuf();
+  gpuEng.stagingBufs = [fakeBuf(), fakeBuf()];
+  gpuEng.countBufs = [fakeBuf(), fakeBuf()];
+  gpuEng.preparePipeline = {};
+  gpuEng.stepPipeline = {};
+  gpuEng.finalizePipeline = {};
+  gpuEng.prepareBindGroups = [{}, {}];
+  gpuEng.stepBindGroups = [{}, {}];
+  gpuEng.finalizeBindGroups = [{}, {}];
+  gpuEng.spawnWave = () => { gpuEng.lastKnownRocksAlive = 1000; return true; };
+  gpuEng.uploadFromRocks = () => { gpuEng.lastKnownRocksAlive = 1000; return true; };
+  gpuEng.renderFrame = () => {};
+  gpuEng.setSyncTicks = () => {};
+  gpuEng.readBackRocks = async () => [];
+  gpuEng.device = {
+    queue: {
+      writeBuffer(buf, dstOff, data, srcOff, len) {
+        writes.push({ dstOff, len });
+      },
+      submit(cmds) {
+        submits.push(cmds);
+      },
+    },
+    createCommandEncoder() {
+      return {
+        clearBuffer() {},
+        copyBufferToBuffer() {},
+        beginComputePass() {
+          let pipe = null;
+          return {
+            setPipeline(p) { pipe = p; },
+            setBindGroup(_idx, _bg, dyn) {
+              if (pipe === gpuEng.stepPipeline) stepOffsets.push(dyn?.[0] ?? -1);
+              if (pipe === gpuEng.finalizePipeline) finPasses.push(dyn?.[0] ?? -1);
+            },
+            dispatchWorkgroups() {},
+            dispatchWorkgroupsIndirect() {},
+            end() {},
+          };
+        },
+        finish() { return { ok: true }; },
+      };
+    },
+  };
+
+  const mod = initEasyButtonMod({ engine, ui, doc, win, gpuEngine: gpuEng });
+  assert.equal(mod.controller.getSettings().gpuSyncTicks, MOBILE_DEFAULT_GPU_SYNC_TICKS, 'mobile defaults Sync to 30t');
+
+  mod.controller.setSettings({ ...mod.controller.getSettings(), gpuWgsl: true, gpuSpeed: 4 });
+  engine.startNewGame();
+  mod.button.dispatch('click');
+  assert.equal(mod.controller.isGpuActive(), true);
+
+  writes.length = 0;
+  submits.length = 0;
+  stepOffsets.length = 0;
+  finPasses.length = 0;
+
+  // 1) advanceMs(55) at gpuSpeed=4 -> 4 batched sub-steps in 1 command encoder + 1 queue.submit!
+  const stepped = engine.advanceMs(55);
+  assert.equal(stepped, 4);
+  assert.equal(submits.length, 1, '4x GPU sub-steps must submit in 1 queue.submit');
+  assert.deepEqual(stepOffsets, [0, STEP_UNIFORM_STRIDE, STEP_UNIFORM_STRIDE * 2, STEP_UNIFORM_STRIDE * 3]);
+  assert.deepEqual(finPasses, [STEP_UNIFORM_STRIDE * 3], 'finalizePass runs once at the end of the batch');
+  assert.equal(writes[0].len, 4 * STEP_UNIFORM_STRIDE);
+
+  // 2) stepTicks(6) -> batches all 6 sub-steps into 1 queue.submit!
+  submits.length = 0;
+  stepOffsets.length = 0;
+  finPasses.length = 0;
+  engine.stepTicks(6);
+  assert.equal(submits.length, 1);
+  assert.equal(stepOffsets.length, 6);
+  assert.equal(finPasses.length, 1);
+  assert.ok(MAX_GPU_SPEED >= 16);
+
+  mod.destroy();
 });
 
 test('Regression: YaacUI.render skips per-frame stock syncHud(false) during GPU mode, honors forceHud=true', async () => {
@@ -853,6 +1011,122 @@ test('Regression: YaacUI.render skips per-frame stock syncHud(false) during GPU 
   assert.deepEqual(syncCalls, [], 'per-frame render(false) must skip stock syncHud during GPU mode');
   YaacUI.prototype.render.call(fakeUi, true);
   assert.deepEqual(syncCalls, [true], 'render(true) must still force-sync HUD');
+});
+
+test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM cap & preserves spin=0 on upload', async () => {
+  const assets = await getAssets();
+  const prevBuf = globalThis.GPUBufferUsage;
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevShd = globalThis.GPUShaderStage;
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_SRC: 4, COPY_DST: 8, INDIRECT: 16, MAP_READ: 32 };
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 };
+  globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+
+  const makeEngine = async (isMobile) => {
+    const writes = [];
+    const mockDevice = {
+      limits: { maxStorageBufferBindingSize: 512 * 1024 * 1024 },
+      lost: new Promise(() => {}),
+      queue: {
+        writeTexture() {},
+        writeBuffer(buf, offset, data) {
+          const bytes = data instanceof ArrayBuffer
+            ? new Uint8Array(data)
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          writes.push({ buf, offset, data: bytes.slice() });
+        },
+        submit() {},
+      },
+      createCommandEncoder() { return { clearBuffer() {}, finish() { return {}; } }; },
+      createTexture() { return { createView() { return {}; }, destroy() {} }; },
+      createSampler() { return {}; },
+      createBuffer(desc) { return { size: desc.size, destroy() {} }; },
+      createShaderModule() { return {}; },
+      createBindGroupLayout() { return {}; },
+      createPipelineLayout() { return {}; },
+      createComputePipelineAsync: async () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBindGroup() { return {}; },
+    };
+    const mockCanvas = {
+      hidden: true,
+      getContext(type) {
+        return type === 'webgpu' ? { configure() {} } : null;
+      },
+    };
+    const ge = new WebGPUEasyEngine({ canvas: mockCanvas, assets, isMobile });
+    const ok = await ge.init({
+      supported: true,
+      isMobile,
+      maxStorageBufferBindingSize: 512 * 1024 * 1024,
+      maxBufferSize: 512 * 1024 * 1024,
+      adapter: { requestDevice: async () => mockDevice },
+    });
+    assert.equal(ok, true);
+    return { ge, writes };
+  };
+
+  try {
+    const mobile = await makeEngine(true);
+    assert.equal(
+      mobile.ge.maxRockCapacity,
+      Math.floor((96 * 1024 * 1024) / ROCK_STRIDE_BYTES),
+      'mobile maxRockCapacity must clamp 512 MiB device limit down to 96 MiB',
+    );
+    const desktop = await makeEngine(false);
+    assert.equal(
+      desktop.ge.maxRockCapacity,
+      Math.floor((256 * 1024 * 1024) / ROCK_STRIDE_BYTES),
+      'desktop maxRockCapacity must clamp 512 MiB device limit down to 256 MiB',
+    );
+
+    // Verify uploadFromRocks preserves spin === 0 for both array rocks and RockPool!
+    desktop.writes.length = 0;
+    desktop.ge.uploadFromRocks([
+      { x: 10, y: 20, vx: 1, vy: -1, size: 64, frame: 3, spin: 0, dead: false },
+      { x: 30, y: 40, vx: -1, vy: 1, size: 48, frame: 5, spin: -1, dead: false },
+      { x: 50, y: 60, vx: 0, vy: 0, size: 24, frame: 1, spin: 1, dead: false },
+    ]);
+    const arrWrite = desktop.writes.at(-1);
+    const f32 = new Float32Array(arrWrite.data.buffer);
+    const u32 = new Uint32Array(arrWrite.data.buffer);
+    assert.equal(readPackedRock16(f32, u32, 0).spin, 0, 'array rock spin=0 must round-trip');
+    assert.equal(readPackedRock16(f32, u32, 1).spin, -1, 'array rock spin=-1 must round-trip');
+    assert.equal(readPackedRock16(f32, u32, 2).spin, 1, 'array rock spin=1 must round-trip');
+
+    const { RockPool, createRockArrayFacade } = await import('../src/rocks.js');
+    const pool = new RockPool(4);
+    const rocksFacade = createRockArrayFacade(pool);
+    rocksFacade.push({ x: 11, y: 21, vx: 0.5, vy: 0.5, size: 32, frame: 2, spin: 0, dead: false });
+    rocksFacade.push({ x: 22, y: 33, vx: -0.5, vy: -0.5, size: 48, frame: 4, spin: -1, dead: false });
+    assert.equal(pool.overflow, null, 'rocksFacade fast-path has overflow === null');
+    desktop.writes.length = 0;
+    desktop.ge.uploadFromRocks(rocksFacade);
+    const poolWrite = desktop.writes.at(-1);
+    const pf32 = new Float32Array(poolWrite.data.buffer);
+    const pu32 = new Uint32Array(poolWrite.data.buffer);
+    assert.equal(readPackedRock16(pf32, pu32, 0).spin, 0, 'RockPool fast-path spin=0 must round-trip');
+    assert.equal(readPackedRock16(pf32, pu32, 1).spin, -1, 'RockPool fast-path spin=-1 must round-trip');
+
+    // Overflow RockPool path (pool.overflow !== null)
+    pool.setDead(0, true);
+    pool.setSize(1, 99); // triggers overflow Map on index 1 while keeping spin=0!
+    pool.setSpin(1, 0);
+    assert.notEqual(pool.overflow, null);
+    desktop.writes.length = 0;
+    desktop.ge.uploadFromRocks(rocksFacade);
+    const ovWrite = desktop.writes.at(-1);
+    const of32 = new Float32Array(ovWrite.data.buffer);
+    const ou32 = new Uint32Array(ovWrite.data.buffer);
+    assert.equal(readPackedRock16(of32, ou32, 0).spin, 0, 'RockPool overflow spin=0 must round-trip');
+
+    mobile.ge.destroy();
+    desktop.ge.destroy();
+  } finally {
+    globalThis.GPUBufferUsage = prevBuf;
+    globalThis.GPUTextureUsage = prevTex;
+    globalThis.GPUShaderStage = prevShd;
+  }
 });
 
 

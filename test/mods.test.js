@@ -1718,6 +1718,7 @@ test('configurable EASY settings: selective upgrades, invulnerable without shiel
     configOpen: false,
     gpuWgsl: false,
     gpuSyncTicks: 10,
+    gpuSpeed: 1,
   });
   const clean = sanitizeEasySettings({
     mods: { maxEngine: false, repulsorShield: 'truthy', unknownKey: true },
@@ -2421,4 +2422,232 @@ test('perf & memory regression: Wave 100,000 (250k rocks <= 15 ms/tick) & Wave 5
 
   easyCtrl.destroy();
   scoreCtrl.destroy();
+});
+
+test('Wave A #6: collapsed SCORE+ skips hidden stats DOM updates until expanded, and WebGLParticleOverlay caps mobile & skips idle clears', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const dom = makeFakeScoreDom({ winWidth: 1280, winHeight: 900 });
+  const mod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+
+  engine.startNewGame();
+  engine.stepTick();
+  assert.equal(mod.isCollapsed(), false);
+  const runTimeBeforeCollapse = mod.statsEl.children[0].children[1].children[1].textContent;
+
+  // Collapse SCORE+ -> hidden runTime row stays frozen while ticks run, yet header + mini bar keep updating.
+  mod.toggleBtn.dispatch('click');
+  assert.equal(mod.isCollapsed(), true);
+  engine.addScore(123456);
+  for (let i = 0; i < 20; i++) engine.stepTick(); // +1.1s -> 00:01 if updated
+  assert.equal(mod.readout.textContent, '123,456');
+  assert.equal(mod.statsEl.children[0].children[1].children[1].textContent, runTimeBeforeCollapse, 'hidden stats DOM must skip writes while collapsed');
+
+  // Expand SCORE+ -> detailed stats rows update synchronously right on expand!
+  mod.toggleBtn.dispatch('click');
+  assert.equal(mod.isCollapsed(), false);
+  assert.notEqual(mod.statsEl.children[0].children[1].children[1].textContent, runTimeBeforeCollapse, 'expand must immediately sync detailed stats');
+  mod.destroy();
+
+  // WebGLParticleOverlay mobile cap & idle clear-skip.
+  const { WebGLParticleOverlay, MOBILE_MAX_GPU_PARTICLES } = await import('../src/gl_particles.js');
+  let clears = 0;
+  let draws = 0;
+  const gl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, STATIC_DRAW: 6, DYNAMIC_COPY: 7, FLOAT: 8,
+    TEXTURE_2D: 9, RGBA: 10, UNSIGNED_BYTE: 11, TEXTURE_MIN_FILTER: 12,
+    TEXTURE_MAG_FILTER: 13, TEXTURE_WRAP_S: 14, TEXTURE_WRAP_T: 15,
+    NEAREST: 16, CLAMP_TO_EDGE: 17, DEPTH_TEST: 18, BLEND: 19,
+    SRC_ALPHA: 20, ONE_MINUS_SRC_ALPHA: 21, COLOR_BUFFER_BIT: 22,
+    POINTS: 23, TRIANGLE_STRIP: 24, TRANSFORM_FEEDBACK: 25,
+    TRANSFORM_FEEDBACK_BUFFER: 26, RASTERIZER_DISCARD: 27, INTERLEAVED_ATTRIBS: 28,
+    RENDERER: 29,
+    __mockHardwareWebGL2: true,
+    getExtension: () => null,
+    getParameter: () => 'Apple M3 GPU',
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    attachShader() {},
+    transformFeedbackVaryings() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    deleteShader() {},
+    getUniformLocation: () => ({}),
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    bufferSubData() {},
+    createVertexArray: () => ({}),
+    bindVertexArray() {},
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    vertexAttribDivisor() {},
+    createTransformFeedback: () => ({}),
+    bindTransformFeedback() {},
+    bindBufferBase() {},
+    beginTransformFeedback() {},
+    endTransformFeedback() {},
+    createTexture: () => ({}),
+    bindTexture() {},
+    texParameteri() {},
+    texImage2D() {},
+    viewport() {},
+    disable() {},
+    enable() {},
+    blendFunc() {},
+    useProgram() {},
+    activeTexture() {},
+    uniform1i() {},
+    uniform1f() {},
+    uniform3f() {},
+    clearColor() {},
+    clear() { clears++; },
+    drawArrays() {},
+    drawArraysInstanced() { draws++; },
+    deleteTransformFeedback() {},
+    deleteTexture() {},
+    deleteBuffer() {},
+    deleteVertexArray() {},
+    deleteProgram() {},
+  };
+  const canvas = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const overlay = new WebGLParticleOverlay(canvas, assets, { kind: 'webgl2', gl, renderer: 'Apple GPU' }, { isMobile: true });
+  assert.equal(overlay._totalParticles, MOBILE_MAX_GPU_PARTICLES);
+  assert.equal(MOBILE_MAX_GPU_PARTICLES, 2048);
+
+  // Idle render with 0 particles and clean canvas -> 0 clears, 0 draws!
+  overlay.render(64, { drawFireball: true, drawShrapnel: true, drawThrust: true }, true);
+  overlay.render(64, { drawFireball: true, drawShrapnel: true, drawThrust: true }, true);
+  assert.equal(clears, 0);
+  assert.equal(draws, 0);
+
+  // Enqueue 1 particle -> draws once; expire -> clears once on transition back to idle, then 0 clears again!
+  overlay.enqueue('fireball', 100, 100, 0, 0, 1, 1, 24);
+  overlay.render(64, { drawFireball: true, drawShrapnel: true, drawThrust: true }, true);
+  assert.equal(draws, 1);
+  assert.equal(clears, 1);
+  overlay._activeTicksLeft = 0;
+  overlay.render(64, { drawFireball: true, drawShrapnel: true, drawThrust: true }, true);
+  assert.equal(clears, 2);
+  overlay.render(64, { drawFireball: true, drawShrapnel: true, drawThrust: true }, true);
+  assert.equal(clears, 2, 'idle clean canvas must not clear on subsequent frames');
+  overlay.destroy();
+});
+
+test('Regression: wrappedAdvanceMs exits mid-batch on modal/GPU exit & wires gpuEngine.setSpeed', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  let speedLog = [];
+  const fakeGpu = {
+    ready: true,
+    lost: false,
+    setActive() {},
+    setSyncTicks() {},
+    setSpeed(s) { speedLog.push(s); },
+    uploadFromRocks() { return true; },
+    packSubStep() {},
+    commitSubSteps() {},
+    renderFrame() {},
+    readBackRocks: async () => [],
+  };
+  let mod = createEasyController({
+    engine,
+    gpuEngine: fakeGpu,
+    settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true, gpuSpeed: 8 },
+  });
+  assert.equal(speedLog.at(-1), 8, 'constructor wires gpuEngine.setSpeed');
+  mod.setSettings({ ...mod.getSettings(), gpuSpeed: 16 });
+  assert.equal(speedLog.at(-1), 16, 'setSettings wires gpuEngine.setSpeed');
+
+  const fakeGpu2 = { ...fakeGpu, setSpeed(s) { speedLog.push(`attached:${s}`); } };
+  mod.attachGpuEngine(fakeGpu2);
+  assert.equal(speedLog.at(-1), 'attached:16', 'attachGpuEngine wires gpuEngine.setSpeed');
+  mod.attachGpuEngine(fakeGpu);
+
+  engine.startNewGame();
+  mod.toggle();
+  assert.equal(mod.isGpuActive(), true);
+
+  let stepCalls = 0;
+  const origStep = engine.stepTick.bind(engine);
+  engine.stepTick = () => {
+    stepCalls++;
+    if (stepCalls === 1) {
+      engine.modalOpen = true; // Simulate modal opening on tick 1 of a 16-tick frame
+    }
+    return origStep();
+  };
+  const ran = engine.advanceMs(200);
+  assert.equal(ran, 1, 'wrappedAdvanceMs must stop immediately once modalOpen becomes true mid-batch');
+  assert.equal(stepCalls, 1);
+
+  mod.destroy();
+});
+
+test('Regression: collapsed SCORE+ shows real initial ACC/wave & clears save status on wave change', async () => {
+  const assets = await getAssets();
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  engine.startNewGame();
+  engine.wave = 7;
+
+  const dom = makeFakeScoreDom({ winWidth: 390, winHeight: 844 });
+  dom.doc.body.classList.toggle('yaac-touch-portrait', true);
+  const mod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+  const findByClass = (root, cls) => {
+    if (!root) return null;
+    if (String(root.className || '').split(/\s+/).includes(cls)) return root;
+    for (const ch of root.children || []) {
+      const hit = findByClass(ch, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  assert.equal(mod.isCollapsed(), true);
+  const miniBar = findByClass(mod.dock, 'yaac-score-mini');
+  const miniAcc = miniBar.children[0];
+  const miniWave = miniBar.children[1];
+  assert.equal(miniAcc.textContent, 'ACC 0%');
+  assert.equal(miniWave.textContent, 'W7', 'collapsed init must reflect real live engine.wave');
+
+  // Verify non-zero ACC on a fresh collapsed init when bullets have already fired & hit
+  mod.destroy();
+  const dom2 = makeFakeScoreDom({ winWidth: 390, winHeight: 844 });
+  dom2.doc.body.classList.toggle('yaac-touch-portrait', true);
+  const engine2 = new YaacEngine(assets, { instantTransitions: true });
+  engine2.startNewGame();
+  engine2.wave = 3;
+  const mod2 = initUnboundedScoreMod({ engine: engine2, ui: dom2.ui, doc: dom2.doc, win: dom2.win, storage: null });
+  const miniBar2 = findByClass(mod2.dock, 'yaac-score-mini');
+  const miniAcc2 = miniBar2.children[0];
+  const miniWave2 = miniBar2.children[1];
+  assert.equal(miniAcc2.textContent, 'ACC 0%');
+  assert.equal(miniWave2.textContent, 'W3', 'collapsed init reflects wave 3');
+  const aW = engine2.spawnAlien(AlienKind.WIMPY, 200, 200, 0, 0);
+  aW.hp = 1;
+  engine2._spawnPlayerBullet(216, 184, 0, 0);
+  engine2.stepTick();
+  assert.equal(miniAcc2.textContent, 'ACC 100%');
+  assert.equal(miniWave2.textContent, 'W3');
+
+  // Expand to click Slot 1 Save, collapse, then advance wave -> save status must clear while collapsed!
+  mod2.toggleBtn.dispatch('click');
+  assert.equal(mod2.isCollapsed(), false);
+  const saveGroup = mod2.statsEl.children[5];
+  const saveBtn = saveGroup.children[2].children[0].children[2].children[0];
+  const saveStatusEl = findByClass(mod2.dock, 'yaac-score-save-msg');
+  saveBtn.dispatch('click');
+  assert.match(saveStatusEl.textContent, /Saved S1/);
+
+  mod2.toggleBtn.dispatch('click');
+  assert.equal(mod2.isCollapsed(), true);
+  engine2.wave = 4;
+  mod2.controller.syncFromEngine();
+  assert.equal(saveStatusEl.textContent, '', 'saveStatus must clear on wave change even while SCORE+ is collapsed');
+  assert.equal(miniWave2.textContent, 'W4');
+
+  mod2.destroy();
 });

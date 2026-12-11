@@ -15,10 +15,18 @@
  * - Multi-touch, keyboard-composition, and Spacebar safe (.blur() on all controls).
  */
 
-import { DEFAULTS, GameState, ROCKSET_COUNT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, wrapDir } from '../src/constants.js';
+import { DEFAULTS, GameState, ROCKSET_COUNT, TICK_MS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH, wrapDir } from '../src/constants.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 import { WebGPUEasyEngine, probeWebGPUAvailability } from './gpu-easy.js';
-import { DEFAULT_GPU_SYNC_TICKS, sanitizeSyncTicks } from './gpu-easy-shaders.js';
+import {
+  ALLOWED_GPU_SPEEDS,
+  DEFAULT_GPU_SPEED,
+  DEFAULT_GPU_SYNC_TICKS,
+  MAX_GPU_SPEED,
+  MOBILE_DEFAULT_GPU_SYNC_TICKS,
+  sanitizeGpuSpeed,
+  sanitizeSyncTicks,
+} from './gpu-easy-shaders.js';
 
 export const EASY_SETTINGS_STORAGE_KEY = 'yaac_easy_settings_v2';
 
@@ -132,6 +140,7 @@ export const EASY_DEFAULT_SETTINGS = Object.freeze({
   configOpen: false,
   gpuWgsl: false,
   gpuSyncTicks: DEFAULT_GPU_SYNC_TICKS,
+  gpuSpeed: DEFAULT_GPU_SPEED,
 });
 
 const SNAPSHOT_KEYS = Object.keys(EASY_MAX_SETTINGS);
@@ -146,7 +155,17 @@ const RESET_STATES = new Set([
   GameState.TITLE_FADE_IN,
 ]);
 
-export function sanitizeEasySettings(raw) {
+function isCoarseTouchDevice(win) {
+  try {
+    if (win?.matchMedia?.('(pointer: coarse)')?.matches) return true;
+    if (typeof win?.navigator?.maxTouchPoints === 'number' && win.navigator.maxTouchPoints > 0 && win.innerWidth < 1024) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+export function sanitizeEasySettings(raw, defaultSyncTicks = EASY_DEFAULT_SETTINGS.gpuSyncTicks) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const rawMods = src.mods && typeof src.mods === 'object' && !Array.isArray(src.mods) ? src.mods : {};
   const rawHold = src.hold && typeof src.hold === 'object' && !Array.isArray(src.hold) ? src.hold : {};
@@ -166,7 +185,8 @@ export function sanitizeEasySettings(raw) {
     hold,
     configOpen: 'configOpen' in src ? Boolean(src.configOpen) : EASY_DEFAULT_SETTINGS.configOpen,
     gpuWgsl: 'gpuWgsl' in src ? Boolean(src.gpuWgsl) : EASY_DEFAULT_SETTINGS.gpuWgsl,
-    gpuSyncTicks: 'gpuSyncTicks' in src ? sanitizeSyncTicks(src.gpuSyncTicks) : EASY_DEFAULT_SETTINGS.gpuSyncTicks,
+    gpuSyncTicks: 'gpuSyncTicks' in src ? sanitizeSyncTicks(src.gpuSyncTicks) : defaultSyncTicks,
+    gpuSpeed: 'gpuSpeed' in src ? sanitizeGpuSpeed(src.gpuSpeed) : EASY_DEFAULT_SETTINGS.gpuSpeed,
   };
 }
 
@@ -179,16 +199,17 @@ function getDefaultStorage(win) {
   return null;
 }
 
-function readPersistedEasySettings(storage) {
+function readPersistedEasySettings(storage, win = null) {
+  const defaultSync = isCoarseTouchDevice(win) ? MOBILE_DEFAULT_GPU_SYNC_TICKS : DEFAULT_GPU_SYNC_TICKS;
   if (!storage || typeof storage.getItem !== 'function') {
-    return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
+    return sanitizeEasySettings(null, defaultSync);
   }
   try {
     const raw = storage.getItem(EASY_SETTINGS_STORAGE_KEY);
-    if (!raw) return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
-    return sanitizeEasySettings(JSON.parse(raw));
+    if (!raw) return sanitizeEasySettings(null, defaultSync);
+    return sanitizeEasySettings(JSON.parse(raw), defaultSync);
   } catch (_) {
-    return sanitizeEasySettings(EASY_DEFAULT_SETTINGS);
+    return sanitizeEasySettings(null, defaultSync);
   }
 }
 
@@ -269,6 +290,7 @@ export function createEasyController({
   ui,
   audio = null,
   storage = null,
+  win = null,
   settings,
   gpuEngine: initialGpuEngine = null,
   onChange,
@@ -279,7 +301,10 @@ export function createEasyController({
   let active = false;
   let snapshot = null;
   let lastState = engine?.state;
-  let currentSettings = settings ? sanitizeEasySettings(settings) : readPersistedEasySettings(storage);
+  const defaultSyncTicks = isCoarseTouchDevice(win) ? MOBILE_DEFAULT_GPU_SYNC_TICKS : DEFAULT_GPU_SYNC_TICKS;
+  let currentSettings = settings
+    ? sanitizeEasySettings(settings, defaultSyncTicks)
+    : readPersistedEasySettings(storage, win);
   let gpuEngine = initialGpuEngine || null;
   let gpuActive = false;
   let readbackPending = false;
@@ -289,10 +314,13 @@ export function createEasyController({
   let nextGpuBulletId = 1;
   let gpuStatusText = gpuEngine?.ready ? 'Ready' : 'Checking...';
   let scoreBridgeHooks = null;
+  let gpuBatch = null;
 
   const origSetAction = typeof engine?.setAction === 'function' ? engine.setAction.bind(engine) : null;
   const origClearInput = typeof engine?.clearInput === 'function' ? engine.clearInput.bind(engine) : null;
   const origStepTick = typeof engine?.stepTick === 'function' ? engine.stepTick.bind(engine) : null;
+  const origAdvanceMs = typeof engine?.advanceMs === 'function' ? engine.advanceMs.bind(engine) : null;
+  const origStepTicks = typeof engine?.stepTicks === 'function' ? engine.stepTicks.bind(engine) : null;
   const origUpdateShip = typeof engine?._updateShip === 'function' ? engine._updateShip.bind(engine) : null;
   const origOnSfx = typeof engine?.onSfx === 'function' ? engine.onSfx.bind(engine) : null;
   const origSpawnPlayerBullet = typeof engine?._spawnPlayerBullet === 'function'
@@ -414,7 +442,7 @@ export function createEasyController({
       if (spawnWave) {
         gpuEngine.spawnWave(engine.wave);
       }
-      setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t)`);
+      setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t · ${currentSettings.gpuSpeed}x)`);
       return true;
     }
 
@@ -459,7 +487,7 @@ export function createEasyController({
       audio.applyConfig({ ...engine.config, sound: false, music: false });
     }
     engine.onSfx = () => {};
-    setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t)`);
+    setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t · ${currentSettings.gpuSpeed}x)`);
     scoreBridgeHooks?.onGpuModeChanged?.(true, gpuEngine.lastKnownRocksAlive);
     if (ui && typeof ui.render === 'function') ui.render(true);
     return true;
@@ -516,10 +544,12 @@ export function createEasyController({
     const prevHold = currentSettings.hold;
     const prevGpu = currentSettings.gpuWgsl;
     const prevSync = currentSettings.gpuSyncTicks;
-    currentSettings = sanitizeEasySettings(next);
+    const prevSpeed = currentSettings.gpuSpeed;
+    currentSettings = sanitizeEasySettings(next, defaultSyncTicks);
     writePersistedEasySettings(storage, currentSettings);
     if (gpuEngine) {
       gpuEngine.setSyncTicks(currentSettings.gpuSyncTicks);
+      if (typeof gpuEngine.setSpeed === 'function') gpuEngine.setSpeed(currentSettings.gpuSpeed);
     }
     if (active) {
       const modsChanged = EASY_MOD_DEFS.some((d) => prevMods[d.key] !== currentSettings.mods[d.key]);
@@ -548,20 +578,21 @@ export function createEasyController({
       if (prevGpu !== currentSettings.gpuWgsl) {
         if (currentSettings.gpuWgsl) enterGpuMode();
         else exitGpuMode({ readBack: true, restoreAudio: true });
-      } else if (gpuActive && prevSync !== currentSettings.gpuSyncTicks) {
-        setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t)`);
+      } else if (gpuActive && (prevSync !== currentSettings.gpuSyncTicks || prevSpeed !== currentSettings.gpuSpeed)) {
+        setGpuStatus(`Active (/${currentSettings.gpuSyncTicks}t · ${currentSettings.gpuSpeed}x)`);
       }
       if (modsChanged || holdChanged) {
         syncUi();
       }
     }
     emitSettingsChange();
-    return sanitizeEasySettings(currentSettings);
+    return sanitizeEasySettings(currentSettings, defaultSyncTicks);
   };
 
   const resetSettings = () =>
     setSettings({
       ...EASY_DEFAULT_SETTINGS,
+      gpuSyncTicks: defaultSyncTicks,
       configOpen: currentSettings.configOpen,
     });
 
@@ -698,6 +729,26 @@ export function createEasyController({
     };
   }
 
+  const canBatchGpuSubSteps = () =>
+    Boolean(
+      gpuActive &&
+      active &&
+      engine?.state === GameState.PLAYING &&
+      gpuEngine?.ready &&
+      !gpuEngine.lost &&
+      typeof gpuEngine.packSubStep === 'function' &&
+      typeof gpuEngine.commitSubSteps === 'function'
+    );
+
+  const flushGpuBatch = () => {
+    if (!gpuBatch || gpuBatch.packed <= 0) return;
+    const count = gpuBatch.packed;
+    gpuBatch.packed = 0;
+    if (gpuEngine?.ready && !gpuEngine.lost) {
+      gpuEngine.commitSubSteps(count);
+    }
+  };
+
   if (origStepTick) {
     engine.stepTick = function wrappedStepTick(...args) {
       if (active && engine.state === GameState.PLAYING) {
@@ -719,8 +770,18 @@ export function createEasyController({
         engine.gameOverPending = false;
         if (typeof engine._updateBullets === 'function') engine._updateBullets(true);
         if (typeof engine._updateShip === 'function') engine._updateShip();
-        gpuEngine.stepTick(engine);
+        if (gpuBatch && canBatchGpuSubSteps()) {
+          gpuEngine.packSubStep(gpuBatch.packed, engine);
+          gpuBatch.packed += 1;
+          if (gpuBatch.packed >= MAX_GPU_SPEED) {
+            flushGpuBatch();
+          }
+        } else {
+          flushGpuBatch();
+          gpuEngine.stepTick(engine);
+        }
       } else {
+        flushGpuBatch();
         res = origStepTick(...args);
       }
       onEngineState(engine.state);
@@ -729,6 +790,61 @@ export function createEasyController({
         engageVirtualInputs({ triggerEdge: false });
       }
       return res;
+    };
+  }
+
+  if (origAdvanceMs) {
+    engine.advanceMs = function wrappedAdvanceMs(dtMs, ...rest) {
+      if (!canBatchGpuSubSteps() || engine.modalOpen) {
+        return origAdvanceMs(dtMs, ...rest);
+      }
+      const speed = sanitizeGpuSpeed(currentSettings.gpuSpeed);
+      const rawDt = Math.max(0, Math.min(250, Number(dtMs) || 0));
+      const scaledDt = rawDt * speed;
+      const prevBatch = gpuBatch;
+      gpuBatch = { packed: 0 };
+      let steps = 0;
+      try {
+        if (speed <= 1) {
+          steps = origAdvanceMs(dtMs, ...rest);
+        } else {
+          // Run scaled sub-steps in chunks <= 250ms per engine clamp? No, advance accumulator directly up to MAX_GPU_SPEED ticks!
+          engine._accumMs = (engine._accumMs || 0) + Math.min(scaledDt, MAX_GPU_SPEED * TICK_MS);
+          engine._needsRender = false;
+          while (engine._accumMs >= TICK_MS && steps < MAX_GPU_SPEED) {
+            if (engine.modalOpen || !canBatchGpuSubSteps()) break;
+            engine._accumMs -= TICK_MS;
+            engine._skipRender = engine._accumMs >= TICK_MS && steps + 1 < MAX_GPU_SPEED;
+            engine.stepTick();
+            steps++;
+          }
+          engine._skipRender = false;
+          if (engine._needsRender) {
+            engine._needsRender = false;
+            engine.renderPlayfield();
+          }
+        }
+      } finally {
+        flushGpuBatch();
+        gpuBatch = prevBatch;
+      }
+      return steps;
+    };
+  }
+
+  if (origStepTicks) {
+    engine.stepTicks = function wrappedStepTicks(count = 1, ...rest) {
+      if (!canBatchGpuSubSteps() || count <= 1) {
+        return origStepTicks(count, ...rest);
+      }
+      const prevBatch = gpuBatch;
+      gpuBatch = { packed: 0 };
+      try {
+        return origStepTicks(count, ...rest);
+      } finally {
+        flushGpuBatch();
+        gpuBatch = prevBatch;
+      }
     };
   }
 
@@ -808,6 +924,7 @@ export function createEasyController({
 
   if (gpuEngine) {
     bindGpuCallbacks(gpuEngine);
+    if (typeof gpuEngine.setSpeed === 'function') gpuEngine.setSpeed(currentSettings.gpuSpeed);
   }
 
   const attachGpuEngine = (nextEngine) => {
@@ -815,8 +932,9 @@ export function createEasyController({
     if (gpuEngine) {
       bindGpuCallbacks(gpuEngine);
       gpuEngine.setSyncTicks(currentSettings.gpuSyncTicks);
+      if (typeof gpuEngine.setSpeed === 'function') gpuEngine.setSpeed(currentSettings.gpuSpeed);
       if (gpuEngine.ready && !gpuEngine.lost) {
-        setGpuStatus(gpuActive ? `Active (/${currentSettings.gpuSyncTicks}t)` : 'Ready');
+        setGpuStatus(gpuActive ? `Active (/${currentSettings.gpuSyncTicks}t · ${currentSettings.gpuSpeed}x)` : 'Ready');
         if (active && currentSettings.gpuWgsl && !gpuActive && engine?.state === GameState.PLAYING) {
           enterGpuMode();
         }
@@ -833,6 +951,8 @@ export function createEasyController({
     if (origClearInput) engine.clearInput = origClearInput;
     if (origUpdateShip) engine._updateShip = origUpdateShip;
     if (origStepTick) engine.stepTick = origStepTick;
+    if (origAdvanceMs) engine.advanceMs = origAdvanceMs;
+    if (origStepTicks) engine.stepTicks = origStepTicks;
     if (origSpawnPlayerBullet) engine._spawnPlayerBullet = origSpawnPlayerBullet;
     if (origOnSfx) engine.onSfx = origOnSfx;
     if (engine && engine._gpuEasyBridge) delete engine._gpuEasyBridge;
@@ -1078,6 +1198,13 @@ const EASY_CSS = `
   justify-content: space-between;
   gap: 4px;
 }
+.yaac-easy-gpu-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+}
 .yaac-easy-gpu-sync-lbl {
   display: flex;
   align-items: center;
@@ -1085,6 +1212,19 @@ const EASY_CSS = `
   font-size: 8.5px;
   color: #000000;
   white-space: nowrap;
+}
+.yaac-easy-gpu-select {
+  font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
+  font-size: 8.5px;
+  color: #000000;
+  background: #ffffff;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  padding: 0 2px;
+  height: 16px;
+  cursor: pointer;
 }
 .yaac-easy-gpu-input {
   font-family: "MS Sans Serif", "Microsoft Sans Serif", Tahoma, Arial, sans-serif;
@@ -1322,11 +1462,31 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
   gpuSyncLbl.append(gpuSyncPrefix, gpuSyncInput, gpuSyncSuffix);
   gpuRow.append(gpuLbl, gpuSyncLbl);
 
+  const gpuSpeedRow = d.createElement('div');
+  gpuSpeedRow.className = 'yaac-easy-gpu-subrow';
+  const gpuSpeedLbl = d.createElement('label');
+  gpuSpeedLbl.className = 'yaac-easy-gpu-sync-lbl';
+  gpuSpeedLbl.title = 'GPU sub-step multiplier per frame (1x-16x, opt-in when GPU WGSL is active)';
+  const gpuSpeedPrefix = d.createElement('span');
+  gpuSpeedPrefix.textContent = 'Speed';
+  const gpuSpeedSelect = d.createElement('select');
+  gpuSpeedSelect.id = 'yaac-easy-gpu-speed';
+  gpuSpeedSelect.className = 'yaac-easy-gpu-select';
+  gpuSpeedSelect.setAttribute('aria-label', 'GPU speed multiplier');
+  for (const sp of ALLOWED_GPU_SPEEDS) {
+    const opt = d.createElement('option');
+    opt.value = String(sp);
+    opt.textContent = `${sp}x`;
+    gpuSpeedSelect.appendChild(opt);
+  }
+  gpuSpeedLbl.append(gpuSpeedPrefix, gpuSpeedSelect);
+  gpuSpeedRow.append(gpuSpeedLbl);
+
   const gpuStatusEl = d.createElement('div');
   gpuStatusEl.id = 'yaac-easy-gpu-status';
   gpuStatusEl.className = 'yaac-easy-gpu-status';
   gpuStatusEl.textContent = 'Checking WebGPU...';
-  gpuGroup.append(gpuHdr, gpuRow, gpuStatusEl);
+  gpuGroup.append(gpuHdr, gpuRow, gpuSpeedRow, gpuStatusEl);
 
   const settingsFoot = d.createElement('div');
   settingsFoot.className = 'yaac-easy-settings-foot';
@@ -1364,6 +1524,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
     }
     gpuCheckbox.checked = Boolean(s.gpuWgsl);
     gpuSyncInput.value = String(sanitizeSyncTicks(s.gpuSyncTicks));
+    gpuSpeedSelect.value = String(sanitizeGpuSpeed(s.gpuSpeed));
   };
 
   let ownedGpuEngine = null;
@@ -1381,6 +1542,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
     ui,
     audio,
     storage,
+    win: w,
     gpuEngine: injectedGpuEngine,
     onChange(engaged) {
       dock.classList.toggle('active', engaged);
@@ -1413,6 +1575,8 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
         canvas: ui.gpuEasyCanvas,
         assets: engine.assets,
         syncTicks: ctrl.getSettings().gpuSyncTicks,
+        speed: ctrl.getSettings().gpuSpeed,
+        isMobile: Boolean(probe.isMobile || isCoarseTouchDevice(w)),
       });
       const ok = await ge.init(probe);
       if (modDestroyed) {
@@ -1737,15 +1901,24 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
   const onGpuSyncKeyUp = (e) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
   };
+  const onGpuSpeedChange = () => {
+    const clamped = sanitizeGpuSpeed(gpuSpeedSelect.value);
+    gpuSpeedSelect.value = String(clamped);
+    const cur = ctrl.getSettings();
+    ctrl.setSettings({ ...cur, gpuSpeed: clamped });
+    if (typeof gpuSpeedSelect.blur === 'function') gpuSpeedSelect.blur();
+  };
   gpuCheckbox.addEventListener('change', onGpuCheckboxChange);
   gpuSyncInput.addEventListener('change', onGpuSyncCommit);
   gpuSyncInput.addEventListener('keydown', onGpuSyncKeyDown);
   gpuSyncInput.addEventListener('keyup', onGpuSyncKeyUp);
+  gpuSpeedSelect.addEventListener('change', onGpuSpeedChange);
   checkboxCleanups.push(
     () => gpuCheckbox.removeEventListener('change', onGpuCheckboxChange),
     () => gpuSyncInput.removeEventListener('change', onGpuSyncCommit),
     () => gpuSyncInput.removeEventListener('keydown', onGpuSyncKeyDown),
     () => gpuSyncInput.removeEventListener('keyup', onGpuSyncKeyUp),
+    () => gpuSpeedSelect.removeEventListener('change', onGpuSpeedChange),
   );
 
   btn.addEventListener('click', onClick);
@@ -1768,6 +1941,7 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
     holdCheckboxes,
     gpuCheckbox,
     gpuSyncInput,
+    gpuSpeedSelect,
     gpuStatusEl,
     resetButton,
     controller: ctrl,
