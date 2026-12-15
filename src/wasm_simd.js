@@ -18,6 +18,11 @@ const ROCK_PACK_BIAS = 128;
 const VIRTUAL_WIDTH = 500;
 const VIRTUAL_HEIGHT = 400;
 
+export const DENSE_F32_THRESHOLD = 1_000_000;
+export const WASM32_MAX_BYTES = Math.floor(3.8 * 1024 * 1024 * 1024);
+
+const align16 = (n) => Math.ceil(n / 16) * 16;
+
 function lebU32(n) {
   const out = [];
   let v = n >>> 0;
@@ -306,10 +311,11 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
-  // Function 2 (exported): scanActiveRockGrid(pPtr, xPtr, yPtr, startIdx, axMask, ayMask, aMaskPtr, outPairsPtr, outCap, outMetaPtr) -> hits
+  // Function 2 / 11 (exported): scanActiveRockGrid / scanActiveRockGridF32
+  // (pPtr, xPtr, yPtr, startIdx, axMask, ayMask, aMaskPtr, outPairsPtr, outCap, outMetaPtr) -> hits
   // Locals: 10=j, 11=hits, 12=p, 13=ix128, 14=iy128, 15=gx, 16=gy, 17=outPtr (i32)
   //         18=half, 19=cx, 20=cy (f64)
-  const scanActiveRockGridBody = [
+  const makeScanActiveRockGridBody = (isF32) => [
     2,
     8, 0x7f, // locals 10..17: i32
     3, 0x7c, // locals 18..20: f64
@@ -365,7 +371,10 @@ function buildRockSimdWasmBytes() {
         0x76, ...ic(255), 0x71, 0xb7, ...ls(18),
 
         // cx = xArr[j] + half; cy = yArr[j] - half
-        ...lg(1), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00, ...lg(18), 0xa0, ...lt(19),
+        ...(isF32
+          ? [...lg(1), ...lg(10), ...ic(2), 0x74, 0x6a, 0x2a, 0x02, 0x00, 0xbb]
+          : [...lg(1), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00]),
+        ...lg(18), 0xa0, ...lt(19),
         ...fc(0.0), 0x63,
         0x04, 0x7f,
           ...ic(0),
@@ -379,7 +388,10 @@ function buildRockSimdWasmBytes() {
         0x0b,
         ...ls(15),
 
-        ...lg(2), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00, ...lg(18), 0xa1, ...lt(20),
+        ...(isF32
+          ? [...lg(2), ...lg(10), ...ic(2), 0x74, 0x6a, 0x2a, 0x02, 0x00, 0xbb]
+          : [...lg(2), ...lg(10), ...ic(3), 0x74, 0x6a, 0x2b, 0x03, 0x00]),
+        ...lg(18), 0xa1, ...lt(20),
         ...fc(0.0), 0x63,
         0x04, 0x7f,
           ...ic(0),
@@ -421,6 +433,8 @@ function buildRockSimdWasmBytes() {
     ...lg(11),
     0x0b,
   ];
+  const scanActiveRockGridBody = makeScanActiveRockGridBody(false);
+  const scanActiveRockGridF32Body = makeScanActiveRockGridBody(true);
 
   // Function 3 (exported): scanVisibleRocks(pPtr, startIdx, m8LoPtr, m8HiPtr, t8or0Ptr, t8or1Ptr, seenPtr, outIdxPtr, outCap, outMetaPtr) -> visCount
   // Locals: 10=i, 11=visCount, 12=p, 13=xKey, 14=off4, 15=key, 16=slotPtr (i32)
@@ -717,7 +731,14 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
-  const scanVisibleRocksEpochBody = [
+  const makeScanVisibleRocksEpochBody = (isF32) => {
+    const ldPair = (ptr) => isF32
+      ? [...lg(ptr), ...lg(26), 0x6a, 0xfd, 0x5d, 0x02, 0x00, 0xfd, 0x5f, 0x01]
+      : [...lg(ptr), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00];
+    const ldOne = (ptr) => isF32
+      ? [...lg(ptr), ...lg(26), 0x6a, 0x2a, 0x02, 0x00, 0xbb]
+      : [...lg(ptr), ...lg(26), 0x6a, 0x2b, 0x03, 0x00];
+    return [
     3,
     23, 0x7f,
     3, 0x7c,
@@ -782,11 +803,11 @@ function buildRockSimdWasmBytes() {
       0x0b,
       0x71,
       0x04, 0x40,
-        // off8 = (i - 1) << 3 (16-byte aligned because i - 1 is even)
-        ...lg(7), ...ic(1), 0x6b, ...ic(3), 0x74, ...ls(26),
+        // off8 = (i - 1) << 3 (or off4 = (i - 1) << 2 for f32)
+        ...lg(7), ...ic(1), 0x6b, ...ic(isF32 ? 2 : 3), 0x74, ...ls(26),
         // vx = x + vx * vdt; wx = bitselect(500, bitselect(-500, 0, vx >= 499.5), vx < -0.5); vix = trunc_sat(vx + wx + 128.5)
-        ...lg(1), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
-        ...lg(3), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...ldPair(1),
+        ...ldPair(3),
         ...lg(33), 0xfd, 0xf2, 0x01, 0xfd, 0xf0, 0x01, ...lt(38),
         ...lg(35),
         ...lg(44), ...lg(46), ...lg(38), ...lg(43), 0xfd, 0x4c, 0xfd, 0x52,
@@ -802,8 +823,8 @@ function buildRockSimdWasmBytes() {
         0xfd, 0x22, 0x01, ...lg(34), 0xfd, 0xf0, 0x01, ...ls(40),
 
         // vy = y - vy * vdt; wy = bitselect(400, bitselect(-400, 0, vy >= vh + 400), vy < vh); viy = trunc_sat(vy + wy + 128.5)
-        ...lg(2), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
-        ...lg(4), ...lg(26), 0x6a, 0xfd, 0x00, 0x03, 0x00,
+        ...ldPair(2),
+        ...ldPair(4),
         ...lg(33), 0xfd, 0xf2, 0x01, 0xfd, 0xf1, 0x01, ...lt(39),
         ...lg(36),
         ...lg(45), ...lg(46), ...lg(39), ...lg(40), ...lg(36), 0xfd, 0xf0, 0x01, 0xfd, 0x4c, 0xfd, 0x52,
@@ -860,14 +881,14 @@ function buildRockSimdWasmBytes() {
         ...ic(0),
       0x0b,
       0x04, 0x40,
-        ...lg(7), ...ic(3), 0x74, ...ls(26),
+        ...lg(7), ...ic(isF32 ? 2 : 3), 0x74, ...ls(26),
         ...ic(0x40302018), ...lg(9), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(27),
-        ...lg(1), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
-        ...lg(3), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...ldOne(1),
+        ...ldOne(3),
         ...lg(30), 0xa2, 0xa0, ...lt(31),
         ...lg(31), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9c, ...fc(500.0), 0xa2, 0xa1, ...ls(31),
-        ...lg(2), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
-        ...lg(4), ...lg(26), 0x6a, 0x2b, 0x03, 0x00,
+        ...ldOne(2),
+        ...ldOne(4),
         ...lg(30), 0xa2, 0xa1, ...lt(32),
         ...lg(32), ...lg(27), 0xb7, 0xa1, ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9c, ...fc(400.0), 0xa2, 0xa1, ...ls(32),
         ...lg(9), ...ic(-131072000), 0x71,
@@ -892,6 +913,9 @@ function buildRockSimdWasmBytes() {
     ...lg(8),
     0x0b,
   ];
+  };
+  const scanVisibleRocksEpochBody = makeScanVisibleRocksEpochBody(false);
+  const scanVisibleRocksEpochF32Body = makeScanVisibleRocksEpochBody(true);
 
   // Function 7 (exported): buildEpochBucketsWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, n, hotListCap, metaPtr) -> hotCount
   // metaPtr layout:
@@ -1104,41 +1128,325 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
-  // Function 8: compactRocksWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, len) -> newLen
-  const compactRocksWasmBody = [
-    1,
-    5, 0x7f, // 6=write, 7=read, 8=p, 9=w8, 10=r8
-    ...ic(0), ...ls(6),
-    0x02, 0x40, 0x03, 0x40,
-      ...lg(6), ...lg(5), 0x4e, 0x0d, 1,
-      ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ic(0), 0x48, 0x0d, 1,
-      ...lg(6), ...ic(1), 0x6a, ...ls(6), 0x0c, 0,
-    0x0b, 0x0b,
-    ...lg(6), ...lg(5), 0x4e, 0x04, 0x40, ...lg(5), 0x0f, 0x0b,
-    ...lg(6), ...ic(1), 0x6a, ...ls(7),
-    0x02, 0x40, 0x03, 0x40,
-      ...lg(7), ...lg(5), 0x4e, 0x0d, 1,
-      ...lg(0), ...lg(7), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(8),
-      ...ic(0), 0x4e,
-      0x04, 0x40,
-        ...lg(6), ...ic(3), 0x74, ...ls(9),
-        ...lg(7), ...ic(3), 0x74, ...ls(10),
-        ...lg(1), ...lg(9), 0x6a, ...lg(1), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
-        ...lg(2), ...lg(9), 0x6a, ...lg(2), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
-        ...lg(3), ...lg(9), 0x6a, ...lg(3), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
-        ...lg(4), ...lg(9), 0x6a, ...lg(4), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
-        ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
-        ...lg(6), ...ic(1), 0x6a, ...ls(6),
+  const vc32f = (v) => [0xfd, 0x0c, ...f32Bytes(v), ...f32Bytes(v), ...f32Bytes(v), ...f32Bytes(v)];
+
+  // Function 8 / 14: compactRocksWasm / compactRocksWasmF32 (pPtr, xPtr, yPtr, vxPtr, vyPtr, len) -> newLen
+  const makeCompactRocksWasmBody = (isF32) => {
+    const shift = isF32 ? 2 : 3;
+    const ldOp = isF32 ? 0x28 : 0x29;
+    const stOp = isF32 ? 0x36 : 0x37;
+    const align = isF32 ? 0x02 : 0x03;
+    return [
+      1,
+      5, 0x7f, // 6=write, 7=read, 8=p, 9=wOff, 10=rOff
+      ...ic(0), ...ls(6),
+      0x02, 0x40, 0x03, 0x40,
+        ...lg(6), ...lg(5), 0x4e, 0x0d, 1,
+        ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ic(0), 0x48, 0x0d, 1,
+        ...lg(6), ...ic(1), 0x6a, ...ls(6), 0x0c, 0,
+      0x0b, 0x0b,
+      ...lg(6), ...lg(5), 0x4e, 0x04, 0x40, ...lg(5), 0x0f, 0x0b,
+      ...lg(6), ...ic(1), 0x6a, ...ls(7),
+      0x02, 0x40, 0x03, 0x40,
+        ...lg(7), ...lg(5), 0x4e, 0x0d, 1,
+        ...lg(0), ...lg(7), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(8),
+        ...ic(0), 0x4e,
+        0x04, 0x40,
+          ...lg(6), ...ic(shift), 0x74, ...ls(9),
+          ...lg(7), ...ic(shift), 0x74, ...ls(10),
+          ...lg(1), ...lg(9), 0x6a, ...lg(1), ...lg(10), 0x6a, ldOp, align, 0x00, stOp, align, 0x00,
+          ...lg(2), ...lg(9), 0x6a, ...lg(2), ...lg(10), 0x6a, ldOp, align, 0x00, stOp, align, 0x00,
+          ...lg(3), ...lg(9), 0x6a, ...lg(3), ...lg(10), 0x6a, ldOp, align, 0x00, stOp, align, 0x00,
+          ...lg(4), ...lg(9), 0x6a, ...lg(4), ...lg(10), 0x6a, ldOp, align, 0x00, stOp, align, 0x00,
+          ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+          ...lg(6), ...ic(1), 0x6a, ...ls(6),
+        0x0b,
+        ...lg(7), ...ic(1), 0x6a, ...ls(7), 0x0c, 0,
+      0x0b, 0x0b,
+      ...lg(6),
       0x0b,
-      ...lg(7), ...ic(1), 0x6a, ...ls(7), 0x0c, 0,
-    0x0b, 0x0b,
-    ...lg(6),
+    ];
+  };
+  const compactRocksWasmBody = makeCompactRocksWasmBody(false);
+  const compactRocksWasmF32Body = makeCompactRocksWasmBody(true);
+
+  // Function 9 (internal): stepOneScalarF32(xPtr, yPtr, vxPtr, vyPtr, pPtr, idx) -> isDead
+  // Locals: 6=off4, 7=p, 8=ixB, 9=iyB, 10=wx, 11=wy, 12=h (i32); 13=x, 14=y (f32)
+  const stepOneScalarF32Body = [
+    2,
+    7, 0x7f,
+    2, 0x7d,
+    ...lg(5), ...ic(2), 0x74, ...lt(6),
+    ...lg(4), 0x6a, 0x28, 0x02, 0x00, ...lt(7),
+    ...ic(0), 0x48,
+    0x04, 0x40, ...ic(1), 0x0f, 0x0b,
+    // x = f32.load(xPtr + off4) + f32.load(vxPtr + off4)
+    ...lg(0), ...lg(6), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(2), ...lg(6), 0x6a, 0x2a, 0x02, 0x00,
+    0x92, ...lt(13),
+    ...fc32(128.5), 0x92, 0xfc, 0x00, ...lt(8),
+    ...ic(ROCK_PACK_BIAS), 0x48,
+    0x04, 0x7f, ...ic(VIRTUAL_WIDTH),
+    0x05, ...lg(8), ...ic(ROCK_PACK_BIAS + VIRTUAL_WIDTH), 0x4e,
+      0x04, 0x7f, ...ic(-VIRTUAL_WIDTH), 0x05, ...ic(0), 0x0b,
+    0x0b, ...ls(10),
+    ...lg(0), ...lg(6), 0x6a, ...lg(13), ...lg(10), 0xb2, 0x92, 0x38, 0x02, 0x00,
+    ...lg(8), ...lg(10), 0x6a, ...ls(8),
+    // h = (0x40302018 >>> (((p >>> 20) & 3) << 3)) & 255
+    ...ic(0x40302018), ...lg(7), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(12),
+    // y = f32.load(yPtr + off4) - f32.load(vyPtr + off4)
+    ...lg(1), ...lg(6), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(3), ...lg(6), 0x6a, 0x2a, 0x02, 0x00,
+    0x93, ...lt(14),
+    ...fc32(128.5), 0x92, 0xfc, 0x00, ...lt(9),
+    ...ic(ROCK_PACK_BIAS), ...lg(12), 0x6a, 0x6b, ...lt(11),
+    ...ic(0), 0x48,
+    0x04, 0x7f, ...ic(VIRTUAL_HEIGHT),
+    0x05, ...lg(11), ...ic(VIRTUAL_HEIGHT), 0x4e,
+      0x04, 0x7f, ...ic(-VIRTUAL_HEIGHT), 0x05, ...ic(0), 0x0b,
+    0x0b, ...ls(11),
+    ...lg(1), ...lg(6), 0x6a, ...lg(14), ...lg(11), 0xb2, 0x92, 0x38, 0x02, 0x00,
+    ...lg(9), ...lg(11), 0x6a, ...ls(9),
+    // packed[idx]
+    ...lg(4), ...lg(6), 0x6a,
+    ...lg(7), ...ic(-131072000), 0x71,
+    ...lg(7), ...ic(22), 0x76, ...ic(31), 0x71,
+    ...lg(7), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b,
+    0x6a, ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+    ...lg(8), ...ic(10), 0x74, 0x72, ...lg(9), 0x72,
+    0x36, 0x02, 0x00,
+    ...ic(0),
     0x0b,
   ];
 
-  const t32 = buildTile32Functions(9, types.length);
+  // Function 10 (exported): stepRocksSimdF32(xPtr, yPtr, vxPtr, vyPtr, pPtr, len) -> anyDead
+  // Locals:
+  //   i32 (4): 6=i, 7=anyDead, 8=limit4, 9=off4
+  //   v128 (18): 10=vp, 11=vx4, 12=vy4, 13=vh, 14=vwx, 15=vwy, 16=vix, 17=viy,
+  //              18=v1285, 19=v128, 20=v628, 21=v500, 22=v400, 23=vm400, 24=vSizes, 25=vBias, 26=vm500, 27=v0
+  const stepRocksSimdF32Body = [
+    2,
+    4, 0x7f,
+    18, 0x7b,
+    ...lg(5), ...ic(-4), 0x71, ...ls(8),
+    ...vc32f(128.5), ...ls(18),
+    ...vc32f(128.0), ...ls(19),
+    ...vc32f(628.0), ...ls(20),
+    ...vc32f(500.0), ...ls(21),
+    ...vc32f(400.0), ...ls(22),
+    ...vc32f(-400.0), ...ls(23),
+    ...vc32(0x40302018, 0, 0, 0), ...ls(24),
+    ...vc32(128, 128, 128, 128), ...ls(25),
+    ...vc32f(-500.0), ...ls(26),
+    ...vc32f(0.0), ...ls(27),
+
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(6), ...lg(8), 0x48, 0x45, 0x0d, 1,
+      ...lg(6), ...ic(2), 0x74, ...lt(9),
+      ...lg(4), 0x6a, 0xfd, 0x00, 0x02, 0x00, ...lt(10),
+      0xfd, 0xa4, 0x01, 0x45, 0x45,
+      0x04, 0x40,
+        // Scalar fallback for 4-rock chunk containing dead rock(s)
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(6), 0x10, 9, ...lg(7), 0x72, ...ls(7),
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(6), ...ic(1), 0x6a, 0x10, 9, ...lg(7), 0x72, ...ls(7),
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(6), ...ic(2), 0x6a, 0x10, 9, ...lg(7), 0x72, ...ls(7),
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(6), ...ic(3), 0x6a, 0x10, 9, ...lg(7), 0x72, ...ls(7),
+      0x05,
+        // 4-wide f32x4 SIMD step + repack
+        ...lg(0), ...lg(9), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(2), ...lg(9), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        0xfd, 0xe4, 0x01, ...ls(11),
+        ...lg(1), ...lg(9), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(3), ...lg(9), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        0xfd, 0xe5, 0x01, ...ls(12),
+
+        // xB = vx4 + 128.5; vix = trunc_sat_f32x4_s(xB)
+        ...lg(11), ...lg(18), 0xfd, 0xe4, 0x01, ...lt(14),
+        0xfd, 0xf8, 0x01, ...ls(16),
+        ...lg(21),
+        ...lg(26), ...lg(27), ...lg(14), ...lg(20), 0xfd, 0x46, 0xfd, 0x52,
+        ...lg(14), ...lg(19), 0xfd, 0x43,
+        0xfd, 0x52, ...ls(14),
+        ...lg(0), ...lg(9), 0x6a, ...lg(11), ...lg(14), 0xfd, 0xe4, 0x01, 0xfd, 0x0b, 0x02, 0x00,
+        ...lg(16), ...lg(14), 0xfd, 0xf8, 0x01, 0xfd, 0xae, 0x01, ...ls(16),
+
+        // vh = f32x4(128 + h)
+        ...lg(24),
+        ...lg(10), ...ic(20), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e,
+        0xfd, 0x0e, ...ic(255), 0xfd, 0x11, 0xfd, 0x4e,
+        ...lg(25), 0xfd, 0xae, 0x01, 0xfd, 0xfa, 0x01, ...ls(13),
+
+        // yB = vy4 + 128.5; viy = trunc_sat_f32x4_s(yB)
+        ...lg(12), ...lg(18), 0xfd, 0xe4, 0x01, ...lt(15),
+        0xfd, 0xf8, 0x01, ...ls(17),
+        ...lg(22),
+        ...lg(23), ...lg(27), ...lg(15), ...lg(13), ...lg(22), 0xfd, 0xe4, 0x01, 0xfd, 0x46, 0xfd, 0x52,
+        ...lg(15), ...lg(13), 0xfd, 0x43,
+        0xfd, 0x52, ...ls(15),
+        ...lg(1), ...lg(9), 0x6a, ...lg(12), ...lg(15), 0xfd, 0xe4, 0x01, 0xfd, 0x0b, 0x02, 0x00,
+        ...lg(17), ...lg(15), 0xfd, 0xf8, 0x01, 0xfd, 0xae, 0x01, ...ls(17),
+
+        // SIMD 4-lane metadata repack
+        ...lg(4), ...lg(9), 0x6a,
+        ...lg(10), ...vc32(-131072000, -131072000, -131072000, -131072000), 0xfd, 0x4e,
+        ...lg(10), ...ic(22), 0xfd, 0xad, 0x01, ...ic(31), 0xfd, 0x11, 0xfd, 0x4e,
+        ...lg(10), ...ic(27), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e, ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01,
+        0xfd, 0xae, 0x01, ...ic(31), 0xfd, 0x11, 0xfd, 0x4e, ...ic(22), 0xfd, 0xab, 0x01, 0xfd, 0x50,
+        ...lg(16), ...ic(10), 0xfd, 0xab, 0x01, 0xfd, 0x50,
+        ...lg(17), 0xfd, 0x50,
+        0xfd, 0x0b, 0x02, 0x00,
+      0x0b,
+      ...lg(6), ...ic(4), 0x6a, ...ls(6), 0x0c, 0,
+    0x0b, 0x0b,
+
+    // Tail 0..3
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(6), ...lg(5), 0x48, 0x45, 0x0d, 1,
+      ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(6), 0x10, 9, ...lg(7), 0x72, ...ls(7),
+      ...lg(6), ...ic(1), 0x6a, ...ls(6), 0x0c, 0,
+    0x0b, 0x0b,
+    ...lg(7),
+    0x0b,
+  ];
+
+  // Function 12 (internal): stepOneEpochScalarF32(xPtr, yPtr, vxPtr, vyPtr, pPtr, idx, dt) -> isDead
+  // Locals: 7=off4, 8=p, 9=ixB, 10=iyB, 11=h, 12=f (i32); 13=x, 14=y, 15=fdt (f32)
+  const stepOneEpochScalarF32Body = [
+    2,
+    6, 0x7f,
+    3, 0x7d,
+    ...lg(5), ...ic(2), 0x74, ...lt(7),
+    ...lg(4), 0x6a, 0x28, 0x02, 0x00, ...lt(8),
+    ...ic(0), 0x48,
+    0x04, 0x40, ...ic(1), 0x0f, 0x0b,
+    ...lg(6), 0xb2, ...ls(15),
+    // x = f32(x + vx*fdt); x = x - floor((x + 0.5) / 500) * 500
+    ...lg(0), ...lg(7), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(2), ...lg(7), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(15), 0x94, 0x92, ...lt(13),
+    ...lg(13), ...fc32(0.5), 0x92, ...fc32(500.0), 0x95, 0x8e, ...fc32(500.0), 0x94,
+    0x93, ...ls(13),
+    ...lg(0), ...lg(7), 0x6a, ...lg(13), 0x38, 0x02, 0x00,
+    ...lg(13), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ls(9),
+
+    // h
+    ...ic(0x40302018), ...lg(8), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(11),
+
+    // y = f32(y - vy*fdt); y = y - floor((y - h + 0.5) / 400) * 400
+    ...lg(1), ...lg(7), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(3), ...lg(7), 0x6a, 0x2a, 0x02, 0x00,
+    ...lg(15), 0x94, 0x93, ...lt(14),
+    ...lg(14), ...lg(11), 0xb2, 0x93, ...fc32(0.5), 0x92, ...fc32(400.0), 0x95, 0x8e, ...fc32(400.0), 0x94,
+    0x93, ...ls(14),
+    ...lg(1), ...lg(7), 0x6a, ...lg(14), 0x38, 0x02, 0x00,
+    ...lg(14), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ls(10),
+
+    // f & repack
+    ...lg(8), ...ic(22), 0x76, ...ic(31), 0x71,
+    ...lg(8), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(6), 0x6c,
+    0x6a, ...ic(31), 0x71, ...ic(22), 0x74, ...ls(12),
+    ...lg(4), ...lg(7), 0x6a,
+    ...lg(8), ...ic(-131072000), 0x71, ...lg(12), 0x72,
+    ...lg(9), ...ic(1023), 0x71, ...ic(10), 0x74, 0x72,
+    ...lg(10), ...ic(1023), 0x71, 0x72,
+    0x36, 0x02, 0x00,
+    ...ic(0),
+    0x0b,
+  ];
+
+  // Function 13 (exported): stepRocksEpochSimdF32(xPtr, yPtr, vxPtr, vyPtr, pPtr, epCount, hotBitsPtr, dt) -> 0
+  // Locals:
+  //   i32 (4): 8=i, 9=limit4, 10=off4, 11=quadHot
+  //   v128 (12): 12=vp, 13=vx4, 14=vy4, 15=vh, 16=vdt, 17=vix, 18=viy, 19=c05, 20=c500, 21=c400, 22=c1285, 23=vSizes
+  const stepRocksEpochSimdF32Body = [
+    2,
+    4, 0x7f,
+    12, 0x7b,
+    ...lg(7), ...ic(0), 0x4c,
+    0x04, 0x40, ...ic(0), 0x0f, 0x0b,
+    ...lg(5), ...ic(-4), 0x71, ...ls(9),
+    ...lg(7), 0xb2, 0xfd, 0x13, ...ls(16),
+    ...vc32f(0.5), ...ls(19),
+    ...vc32f(500.0), ...ls(20),
+    ...vc32f(400.0), ...ls(21),
+    ...vc32f(128.5), ...ls(22),
+    ...vc32(0x40302018, 0, 0, 0), ...ls(23),
+
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(8), ...lg(9), 0x48, 0x45, 0x0d, 1,
+      ...lg(8), ...ic(2), 0x74, ...lt(10),
+      ...lg(4), 0x6a, 0xfd, 0x00, 0x02, 0x00, ...ls(12),
+      ...lg(6), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+      ...lg(8), ...ic(31), 0x71, 0x76, ...ic(15), 0x71, ...lt(11),
+
+      // if (quadHot == 0 && bitmask(vp) == 0) -> 4-wide f32x4 SIMD
+      0x45,
+      ...lg(12), 0xfd, 0xa4, 0x01, 0x45,
+      0x71,
+      0x04, 0x40,
+        // vx4 = x4 + vx4*vdt; vx4 = vx4 - floor((vx4 + 0.5) / 500) * 500
+        ...lg(0), ...lg(10), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(2), ...lg(10), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(16), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, ...ls(13),
+        ...lg(13),
+        ...lg(13), ...lg(19), 0xfd, 0xe4, 0x01, ...lg(20), 0xfd, 0xe7, 0x01, 0xfd, 0x68, ...lg(20), 0xfd, 0xe6, 0x01,
+        0xfd, 0xe5, 0x01, ...ls(13),
+        ...lg(0), ...lg(10), 0x6a, ...lg(13), 0xfd, 0x0b, 0x02, 0x00,
+        ...lg(13), ...lg(22), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...ls(17),
+
+        // vh = f32x4(h)
+        ...lg(23),
+        ...lg(12), ...ic(20), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e,
+        0xfd, 0x0e, ...ic(255), 0xfd, 0x11, 0xfd, 0x4e,
+        0xfd, 0xfa, 0x01, ...ls(15),
+
+        // vy4 = y4 - vy4*vdt; vy4 = vy4 - floor((vy4 - vh + 0.5) / 400) * 400
+        ...lg(1), ...lg(10), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(3), ...lg(10), 0x6a, 0xfd, 0x00, 0x02, 0x00,
+        ...lg(16), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(14),
+        ...lg(14),
+        ...lg(14), ...lg(15), 0xfd, 0xe5, 0x01, ...lg(19), 0xfd, 0xe4, 0x01, ...lg(21), 0xfd, 0xe7, 0x01, 0xfd, 0x68, ...lg(21), 0xfd, 0xe6, 0x01,
+        0xfd, 0xe5, 0x01, ...ls(14),
+        ...lg(1), ...lg(10), 0x6a, ...lg(14), 0xfd, 0x0b, 0x02, 0x00,
+        ...lg(14), ...lg(22), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...ls(18),
+
+        // SIMD 4-lane epoch metadata repack
+        ...lg(4), ...lg(10), 0x6a,
+        ...lg(12), ...vc32(-131072000, -131072000, -131072000, -131072000), 0xfd, 0x4e,
+        ...lg(12), ...ic(22), 0xfd, 0xad, 0x01, ...ic(31), 0xfd, 0x11, 0xfd, 0x4e,
+        ...lg(12), ...ic(27), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e, ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01,
+        ...lg(7), 0xfd, 0x11, 0xfd, 0xb5, 0x01,
+        0xfd, 0xae, 0x01, ...ic(31), 0xfd, 0x11, 0xfd, 0x4e, ...ic(22), 0xfd, 0xab, 0x01, 0xfd, 0x50,
+        ...lg(17), ...ic(1023), 0xfd, 0x11, 0xfd, 0x4e, ...ic(10), 0xfd, 0xab, 0x01, 0xfd, 0x50,
+        ...lg(18), ...ic(1023), 0xfd, 0x11, 0xfd, 0x4e, 0xfd, 0x50,
+        0xfd, 0x0b, 0x02, 0x00,
+      0x05,
+        // Scalar fallback for each non-hot alive rock in the 4-pack
+        ...lg(11), ...ic(1), 0x71, 0x45, 0x04, 0x40, ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...lg(7), 0x10, 12, 0x1a, 0x0b,
+        ...lg(11), ...ic(2), 0x71, 0x45, 0x04, 0x40, ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...ic(1), 0x6a, ...lg(7), 0x10, 12, 0x1a, 0x0b,
+        ...lg(11), ...ic(4), 0x71, 0x45, 0x04, 0x40, ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...ic(2), 0x6a, ...lg(7), 0x10, 12, 0x1a, 0x0b,
+        ...lg(11), ...ic(8), 0x71, 0x45, 0x04, 0x40, ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...ic(3), 0x6a, ...lg(7), 0x10, 12, 0x1a, 0x0b,
+      0x0b,
+      ...lg(8), ...ic(4), 0x6a, ...ls(8), 0x0c, 0,
+    0x0b, 0x0b,
+
+    // Tail 0..3
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(8), ...lg(5), 0x48, 0x45, 0x0d, 1,
+      ...lg(6), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+      ...lg(8), ...ic(31), 0x71, 0x76, ...ic(1), 0x71, 0x45,
+      0x04, 0x40,
+        ...lg(0), ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(8), ...lg(7), 0x10, 12, 0x1a,
+      0x0b,
+      ...lg(8), ...ic(1), 0x6a, ...ls(8), 0x0c, 0,
+    0x0b, 0x0b,
+    ...ic(0),
+    0x0b,
+  ];
+
+  const t32 = buildTile32Functions(16, types.length);
   const allTypes = [...types, ...t32.types];
-  const allFnTypeIndices = [0, 1, 2, 2, 3, 4, 3, 4, 0, ...t32.fnTypeIndices];
+  const allFnTypeIndices = [0, 1, 2, 2, 3, 4, 3, 4, 0, 1, 0, 2, 3, 4, 0, 3, ...t32.fnTypeIndices];
   const allExports = [
     ...asciiStr('stepRocksSimd'), 0x00, 0,
     ...asciiStr('scanActiveRockGrid'), 0x00, 2,
@@ -1147,9 +1455,14 @@ function buildRockSimdWasmBytes() {
     ...asciiStr('scanVisibleRocksEpoch'), 0x00, 6,
     ...asciiStr('buildEpochBucketsWasm'), 0x00, 7,
     ...asciiStr('compactRocksWasm'), 0x00, 8,
+    ...asciiStr('stepRocksSimdF32'), 0x00, 10,
+    ...asciiStr('scanActiveRockGridF32'), 0x00, 11,
+    ...asciiStr('stepRocksEpochSimdF32'), 0x00, 13,
+    ...asciiStr('compactRocksWasmF32'), 0x00, 14,
+    ...asciiStr('scanVisibleRocksEpochF32'), 0x00, 15,
     ...t32.exports.flatMap((e) => [...asciiStr(e.name), 0x00, e.fnIdx]),
   ];
-  const exportCount = 7 + t32.exports.length;
+  const exportCount = 12 + t32.exports.length;
   const allBodies = [
     simdStepBody,
     scalarStepBody,
@@ -1160,6 +1473,13 @@ function buildRockSimdWasmBytes() {
     scanVisibleRocksEpochBody,
     buildEpochBucketsWasmBody,
     compactRocksWasmBody,
+    stepOneScalarF32Body,
+    stepRocksSimdF32Body,
+    scanActiveRockGridF32Body,
+    stepOneEpochScalarF32Body,
+    stepRocksEpochSimdF32Body,
+    compactRocksWasmF32Body,
+    scanVisibleRocksEpochF32Body,
     ...t32.bodies,
   ];
 
@@ -1212,30 +1532,23 @@ function getCompiledRockModule() {
 export const WASM_GRID_PAIR_CAP = 16384;
 export const WASM_VIS_OUT_CAP = 2048;
 
-// Allocate 16-byte-aligned SoA buffers inside a dedicated WebAssembly.Memory for zero-copy
-// SIMD stepping and (for cap >= 1024) WASM scratch buffers for grid collision + occlusion scans.
-export function allocRockPoolMemory(cap) {
-  if (!isWasmSimdEnabled()) return null;
-  const mod = getCompiledRockModule();
-  if (!mod) return null;
-
-  const align16 = (n) => (n + 15) & ~15;
-  const f64BytesLen = align16(cap * 8);
+function computeRockPoolLayout(cap) {
+  const isDenseF32 = cap >= DENSE_F32_THRESHOLD;
+  const coordBytesLen = align16(cap * (isDenseF32 ? 4 : 8));
   const pBytesLen = align16(cap * 4);
   const offsets = {
     x: 0,
-    y: f64BytesLen,
-    vx: f64BytesLen * 2,
-    vy: f64BytesLen * 3,
-    packed: f64BytesLen * 4,
+    y: coordBytesLen,
+    vx: coordBytesLen * 2,
+    vy: coordBytesLen * 3,
+    packed: coordBytesLen * 4,
   };
   let totalBytes = offsets.packed + pBytesLen;
   let scratchOffsets = null;
   let epochOffsets = null;
   const hitsCap = cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384;
   if (cap >= 1024) {
-    const base = align16(totalBytes);
-    let sp = base;
+    let sp = align16(totalBytes);
     const allocS = (bytes) => {
       const ptr = sp;
       sp += align16(bytes);
@@ -1289,8 +1602,9 @@ export function allocRockPoolMemory(cap) {
     };
     epochOffsets = {
       bucketRockIdx: allocE(cap * 4),
-      bucketProxy: cap <= 25165824 ? allocE(cap * 16) : 0,
-      hotBits: allocE(((cap + 31) >>> 5) * 4),
+      // Keep 16B bucketProxy for f64 waves (< 1M); dense f32 waves gather directly in 4-wide SIMD at ~24.1 B/rock.
+      bucketProxy: isDenseF32 ? 0 : allocE(cap * 16),
+      hotBits: allocE(Math.ceil(cap / 32) * 4),
       slabCount: allocE(TILE32_SLAB_CELLS * 4),
       slabStart: allocE((TILE32_SLAB_CELLS + 1) * 4),
       nonEmptyMask: allocE(TILE32_MASK_WORDS * 4),
@@ -1302,13 +1616,53 @@ export function allocRockPoolMemory(cap) {
     };
     totalBytes = ep;
   }
-  const pages = Math.max(1, (totalBytes + 65535) >>> 16);
+  return { offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes };
+}
+
+export function estimateRockPoolBytes(cap) {
+  return computeRockPoolLayout(cap).totalBytes;
+}
+
+let cachedMaxDenseCap = 0;
+export function getMaxDenseRockCap() {
+  if (cachedMaxDenseCap > 0) return cachedMaxDenseCap;
+  let lo = DENSE_F32_THRESHOLD;
+  let hi = 200_000_000;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    if (estimateRockPoolBytes(mid) <= WASM32_MAX_BYTES) lo = mid;
+    else hi = mid - 1;
+  }
+  cachedMaxDenseCap = lo;
+  return cachedMaxDenseCap;
+}
+
+// Allocate 16-byte-aligned SoA buffers inside a dedicated WebAssembly.Memory for zero-copy
+// SIMD stepping and (for cap >= 1024) WASM scratch buffers for grid collision + occlusion scans.
+export function allocRockPoolMemory(cap) {
+  if (!isWasmSimdEnabled()) return null;
+  const mod = getCompiledRockModule();
+  if (!mod) return null;
+
+  const { offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes } = computeRockPoolLayout(cap);
+  const maxCap = getMaxDenseRockCap();
+  if (totalBytes > WASM32_MAX_BYTES) {
+    const reqMiB = (totalBytes / (1024 * 1024)).toFixed(1);
+    const maxMiB = (WASM32_MAX_BYTES / (1024 * 1024)).toFixed(1);
+    throw new RangeError(
+      `RockPool capacity ${cap.toLocaleString()} requires ${reqMiB} MiB, exceeding wasm32 safe limit (${maxMiB} MiB, max ~${maxCap.toLocaleString()} rocks)`
+    );
+  }
+  const pages = Math.max(1, Math.ceil(totalBytes / 65536));
 
   try {
     const memory = new WebAssembly.Memory({ initial: pages });
     const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
-    return { memory, inst, offsets, scratchOffsets, epochOffsets };
-  } catch {
-    return null;
+    return { memory, inst, offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes };
+  } catch (err) {
+    const reqMiB = (totalBytes / (1024 * 1024)).toFixed(1);
+    throw new RangeError(
+      `WebAssembly.Memory allocation failed for ${cap.toLocaleString()} rocks (${reqMiB} MiB, ${pages} pages): ${err?.message || err}`
+    );
   }
 }

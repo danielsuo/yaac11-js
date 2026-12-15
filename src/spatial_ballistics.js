@@ -631,7 +631,10 @@ export function materializeAllEpochRocks(pool, epoch) {
         pool._wasmEpoch.hotBits.set(epoch.hotBits.subarray(0, bitWords));
       }
       const o = pool._wasmOffsets;
-      pool._wasmInst.exports.stepRocksEpochSimd(o.x, o.y, o.vx, o.vy, o.packed, n, pool._wasmEpochOffsets.hotBits, dt | 0);
+      const stepEpochFn = pool.isDenseF32
+        ? pool._wasmInst.exports.stepRocksEpochSimdF32
+        : pool._wasmInst.exports.stepRocksEpochSimd;
+      stepEpochFn(o.x, o.y, o.vx, o.vy, o.packed, n, pool._wasmEpochOffsets.hotBits, dt | 0);
       epoch.dt = 0;
       epoch.active = false;
       return;
@@ -758,6 +761,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     m[9] = eo.cellBounds;
     m[18] = eo.bucketProxy || 0;
     m[19] = eo.cellSlabMask || 0;
+    m[20] = pool.isDenseF32 ? 1 : 0;
     we.epochMetaF64[5] = maxSpeed;
     const hotCount = pool._wasmInst.exports.buildEpochTile32Wasm(
       o.packed, o.x, o.y, o.vx, o.vy, n, we.hotListOut.length, eo.epochMeta
@@ -1128,6 +1132,7 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst
       qmI[22] = eo.cellBounds;
       qmI[23] = outermostFirst ? 1 : 0;
       qmI[24] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
+      qmI[25] = pool.isDenseF32 ? 1 : 0;
       qmF[6] = qx;
       qmF[7] = qy;
       qmF[8] = entR;
@@ -1404,6 +1409,7 @@ export function queryEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
       qmI[11] = 0;
       qmI[22] = eo.cellBounds;
       qmI[24] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
+      qmI[25] = pool.isDenseF32 ? 1 : 0;
       qmF[6] = qx;
       qmF[7] = qy;
       qmF[8] = entR;

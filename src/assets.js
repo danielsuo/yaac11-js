@@ -718,6 +718,7 @@ export class IndexedFramebuffer {
           rmI[58] = epoch.epochRockCount >= 3500000 ? so.tileIdleSlabs : 0;
           rmI[59] = 0;
           rmI[60] = 0;
+          rmI[61] = pool.isDenseF32 ? 1 : 0;
           rmF[10] = maxDrift;
           rmF[11] = maxHalf;
           const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(
@@ -744,6 +745,7 @@ export class IndexedFramebuffer {
       rmI[24] = nextSeenGen;
       rmI[25] = so.tileSeen;
       rmI[26] = tileIterBase;
+      rmI[61] = pool.isDenseF32 ? 1 : 0;
       const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(
         o.packed, o.x, o.y, o.vx, o.vy, 0, count, so.rasterMeta
       );
@@ -1034,7 +1036,9 @@ export class IndexedFramebuffer {
       visMeta[10] = so.visOut;
       visMeta[11] = so.visPackedOut;
 
-      const scanEpochFn = pool._wasmInst.exports.scanVisibleRocksEpoch;
+      const scanEpochFn = pool.isDenseF32
+        ? pool._wasmInst.exports.scanVisibleRocksEpochF32
+        : pool._wasmInst.exports.scanVisibleRocksEpoch;
       let wasmSelectiveTries = 0;
       let wasmLastUncov = this._uncovered;
       while (visMeta[0] >= 0 && this._uncovered > 0) {

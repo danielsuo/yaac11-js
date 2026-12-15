@@ -6,7 +6,12 @@
 // while exposing an Array-compatible facade (`engine.rocks`) for mods and tests.
 
 import { ROCK_TIERS } from './constants.js';
-import { allocRockPoolMemory, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
+import {
+  allocRockPoolMemory,
+  getMaxDenseRockCap,
+  isWasmSimdEnabled,
+  WASM_GRID_PAIR_CAP,
+} from './wasm_simd.js';
 import {
   TILE32_CELLS,
   TILE32_HITS_CAP,
@@ -129,6 +134,7 @@ export class RockPool {
     this.hasDead = false;
     this.hasUnboundedMotion = false;
     this.maxSize = 0;
+    this.isDenseF32 = false;
     this.overflow = null;
     this._onDead = null;
     this._allocArrays(cap);
@@ -147,11 +153,13 @@ export class RockPool {
       this._wasmOffsets = wasmBacking.offsets;
       this._wasmScratchOffsets = wasmBacking.scratchOffsets;
       this._wasmEpochOffsets = wasmBacking.epochOffsets;
+      this.isDenseF32 = Boolean(wasmBacking.isDenseF32);
       const buf = wasmBacking.memory.buffer;
-      this.x = new Float64Array(buf, wasmBacking.offsets.x, cap);
-      this.y = new Float64Array(buf, wasmBacking.offsets.y, cap);
-      this.vx = new Float64Array(buf, wasmBacking.offsets.vx, cap);
-      this.vy = new Float64Array(buf, wasmBacking.offsets.vy, cap);
+      const CoordArray = this.isDenseF32 ? Float32Array : Float64Array;
+      this.x = new CoordArray(buf, wasmBacking.offsets.x, cap);
+      this.y = new CoordArray(buf, wasmBacking.offsets.y, cap);
+      this.vx = new CoordArray(buf, wasmBacking.offsets.vx, cap);
+      this.vy = new CoordArray(buf, wasmBacking.offsets.vy, cap);
       this.packed = new Int32Array(buf, wasmBacking.offsets.packed, cap);
       if (wasmBacking.scratchOffsets) {
         const s = wasmBacking.scratchOffsets;
@@ -217,6 +225,7 @@ export class RockPool {
     this._wasmScratch = null;
     this._wasmEpochOffsets = null;
     this._wasmEpoch = null;
+    this.isDenseF32 = false;
     this.x = new Float64Array(cap);
     this.y = new Float64Array(cap);
     this.vx = new Float64Array(cap);
@@ -257,6 +266,10 @@ export class RockPool {
         // 1.5x growth aligned to 16384-rock (64 KiB for 4B arrays, 256 KiB for 16B bucketProxy) page boundaries.
         cap = (Math.ceil(cap * 1.5) + 16383) & ~16383;
       }
+    }
+    if (this._wasmInst) {
+      const maxCap = getMaxDenseRockCap();
+      if (cap > maxCap && minCap <= maxCap) cap = maxCap;
     }
     this._reallocate(cap);
   }
@@ -589,7 +602,10 @@ export class RockPool {
     const len = this.length;
     if (!this.overflow && this._wasmInst?.exports?.compactRocksWasm && isWasmSimdEnabled()) {
       const o = this._wasmOffsets;
-      const write = this._wasmInst.exports.compactRocksWasm(o.packed, o.x, o.y, o.vx, o.vy, len);
+      const compactFn = this.isDenseF32
+        ? this._wasmInst.exports.compactRocksWasmF32
+        : this._wasmInst.exports.compactRocksWasm;
+      const write = compactFn(o.packed, o.x, o.y, o.vx, o.vy, len);
       this.length = write;
       this.deadCount = 0;
       this.hasDead = false;

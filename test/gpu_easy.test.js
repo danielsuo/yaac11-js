@@ -76,7 +76,14 @@ import {
   queryEpochFirstHit,
   shouldCompactRocks,
 } from '../src/spatial_ballistics.js';
-import { allocRockPoolMemory, isWasmSimdEnabled, setWasmSimdEnabled } from '../src/wasm_simd.js';
+import {
+  DENSE_F32_THRESHOLD,
+  allocRockPoolMemory,
+  estimateRockPoolBytes,
+  getMaxDenseRockCap,
+  isWasmSimdEnabled,
+  setWasmSimdEnabled,
+} from '../src/wasm_simd.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let cachedAssets = null;
@@ -2989,23 +2996,27 @@ test('Wave F2: compact 16B bucketProxy (24M cap), zero persistent subCellOf, 64K
   try {
     setWasmSimdEnabled(true);
 
-    // 1) Compact 16B bucketProxy + zero persistent subCellOf + lifted >= 20M cap (24 Mi = 25,165,824)
+    // 1) Compact 16B bucketProxy for f64 (< 1M), dense f32 (~24.1 B/rock, zero bucketProxy) for >= 1M, zero subCellOf
     {
       const p = new RockPool(4096);
       assert.ok(p._wasmEpoch, 'WASM epoch initialized');
-      assert.equal(p._wasmEpoch.bucketProxy.length, 4096 * 4, 'bucketProxy must be 16 B/rock (4 x u32)');
+      assert.equal(p._wasmEpoch.bucketProxy.length, 4096 * 4, 'bucketProxy must be 16 B/rock (4 x u32) below 1M');
       assert.equal(p._wasmEpoch.subCellOf, undefined, 'WASM epoch must not retain persistent subCellOf');
       const ep = buildCpuEpochState(p, false);
       assert.equal(ep.subCellOf.length, 0, 'epoch.subCellOf must remain 0 bytes on WASM Tile32 path');
 
+      const m512k = allocRockPoolMemory(524_288);
+      assert.ok(m512k && !m512k.isDenseF32 && m512k.epochOffsets.bucketProxy > 0, '512K rocks keep f64 + 16B bucketProxy');
+      assert.equal(m512k.epochOffsets.subCellOf, undefined, '512K alloc omits subCellOf');
+
       const m10 = allocRockPoolMemory(10_000_000);
-      assert.ok(m10 && m10.epochOffsets.bucketProxy > 0, '10M rocks keep compact bucketProxy');
+      assert.ok(m10 && m10.isDenseF32 && m10.epochOffsets.bucketProxy === 0, '10M rocks use dense f32 without bucketProxy');
       assert.equal(m10.epochOffsets.subCellOf, undefined, '10M alloc omits subCellOf');
-      assert.ok(m10.memory.buffer.byteLength < 560 * 1024 * 1024, `10M WASM memory ${m10.memory.buffer.byteLength} < 560 MB`);
+      assert.ok(m10.memory.buffer.byteLength < 260 * 1024 * 1024, `10M dense f32 WASM memory ${m10.memory.buffer.byteLength} < 260 MB`);
 
       const m24 = allocRockPoolMemory(25_165_824);
-      assert.ok(m24 && m24.epochOffsets.bucketProxy > 0, '24 Mi (25,165,824) rocks retain 16B bucketProxy above 12M cap');
-      assert.ok(m24.memory.buffer.byteLength < 1500 * 1024 * 1024, '24 Mi WASM memory stays well below 2 GiB');
+      assert.ok(m24 && m24.isDenseF32 && m24.epochOffsets.bucketProxy === 0, '24 Mi (25,165,824) rocks use dense f32 without cliff');
+      assert.ok(m24.memory.buffer.byteLength < 620 * 1024 * 1024, '24 Mi dense f32 WASM memory stays < 620 MiB');
     }
 
     // 2) RockPool._ensureCapacity() uses 64 KiB-page (16,384-rock) aligned 1.5x growth above 2M rocks
@@ -4112,6 +4123,224 @@ test('Wave G1: SIMD 4-wide epoch query parity (wraps/high-speed/dead/outermost) 
       }
     }
     assert.ok(coveredInHole >= 200, `deeper rocks fill cleared edge tile without tombstones (covered=${coveredInHole}/256)`);
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
+});
+
+test('Wave G2: dense f32 rock pool removes 25.16M cliff (>=100M cap, ~24.1 B/rock) with full WASM/JS parity', async () => {
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  const makePrng = (seed = 0x7a2b4c91) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  try {
+    setWasmSimdEnabled(true);
+
+    // 1) Capacity & footprint checks: < 1M stays f64, >= 1M switches to dense f32 (~24.1 B/rock), >= 100M fits cleanly
+    assert.equal(DENSE_F32_THRESHOLD, 1_000_000);
+    const maxCap = getMaxDenseRockCap();
+    assert.ok(maxCap >= 100_000_000, `max dense f32 rock cap must be >= 100M (got ${maxCap})`);
+    assert.ok(
+      estimateRockPoolBytes(100_000_000) < 2500 * 1024 * 1024,
+      `100M dense f32 layout must be < 2.5 GiB (got ${estimateRockPoolBytes(100_000_000)})`
+    );
+    const m100 = allocRockPoolMemory(100_000_000);
+    assert.ok(m100 && m100.isDenseF32 && m100.epochOffsets.bucketProxy === 0, '100M rocks allocate in dense f32');
+    assert.throws(() => allocRockPoolMemory(maxCap + 100_000), RangeError);
+
+    // 2) Dense f32 parity across SIMD step, compaction, active grid scan, Tile32 epoch queries, and front-to-back raster
+    {
+      const p = new RockPool(1_048_576);
+      assert.equal(p.isDenseF32, true, '1M+ pool uses Float32Array SoA');
+      assert.ok(p.x instanceof Float32Array && p.y instanceof Float32Array);
+      assert.ok(p.vx instanceof Float32Array && p.vy instanceof Float32Array);
+      assert.equal(p._wasmEpoch.bucketProxy, null, 'dense f32 omits bucketProxy');
+
+      const rnd = makePrng(0x20261215);
+      // Populate 102,403 rocks (odd tail % 4 = 3) with mixed radii, wraps, dead entries, and spawn-band edges
+      for (let i = 0; i < 102_403; i++) {
+        const sz = [24, 32, 48, 64][i & 3];
+        const x = (i < 400 ? -64 + rnd() * 628 : (i % 7 === 0 ? (rnd() < 0.5 ? -0.48 : 499.48) : rnd() * 500));
+        const y = (i < 400 ? -64 + rnd() * 528 : (i % 9 === 0 ? (rnd() < 0.5 ? 31.52 : 463.48) : rnd() * 400));
+        const vx = i % 37 === 0 ? (rnd() - 0.5) * 26 : (rnd() - 0.5) * 4.5;
+        const vy = i % 37 === 0 ? (rnd() - 0.5) * 26 : (rnd() - 0.5) * 4.5;
+        const idx = p.add(sz, x, y, vx, vy, (i & 31) + 1, i % 6 === 0 ? 1 : 0, false);
+        if (i % 19 === 0) p.setDead(idx, true);
+      }
+
+      // Build reference f64 pool with identical f32-quantized coordinates/velocities & dead bits
+      const pRef = new RockPool(524_288);
+      assert.equal(pRef.isDenseF32, false);
+      for (let i = 0; i < p.length; i++) {
+        pRef.x[i] = p.x[i];
+        pRef.y[i] = p.y[i];
+        pRef.vx[i] = p.vx[i];
+        pRef.vy[i] = p.vy[i];
+        pRef.packed[i] = p.packed[i];
+      }
+      pRef.length = p.length;
+      pRef.deadCount = p.deadCount;
+      pRef.hasDead = p.hasDead;
+      pRef.maxSize = p.maxSize;
+
+      // 2a) Active grid scan parity (multi-chunk > 16k + ship mask)
+      const o = p._wasmOffsets;
+      const so = p._wasmScratchOffsets;
+      const oRef = pRef._wasmOffsets;
+      const soRef = pRef._wasmScratchOffsets;
+      const mask = new Uint32Array(32).fill(0xffffffff);
+      p._wasmScratch.activeMask.set(mask);
+      pRef._wasmScratch.activeMask.set(mask);
+      const hitsF32 = [];
+      let cur = p.length - 1;
+      while (cur >= 0) {
+        const nH = p._wasmInst.exports.scanActiveRockGridF32(
+          o.packed, o.x, o.y, cur, 0xffffffff, 0xffffffff, so.activeMask, so.gridPairs, 16384, so.visMeta
+        );
+        for (let k = 0; k < nH; k++) hitsF32.push(p._wasmScratch.gridPairs[k * 2 + 1]);
+        cur = p._wasmScratch.visMeta[0];
+      }
+      const hitsF64 = [];
+      cur = pRef.length - 1;
+      while (cur >= 0) {
+        const nH = pRef._wasmInst.exports.scanActiveRockGrid(
+          oRef.packed, oRef.x, oRef.y, cur, 0xffffffff, 0xffffffff, soRef.activeMask, soRef.gridPairs, 16384, soRef.visMeta
+        );
+        for (let k = 0; k < nH; k++) hitsF64.push(pRef._wasmScratch.gridPairs[k * 2 + 1]);
+        cur = pRef._wasmScratch.visMeta[0];
+      }
+      assert.deepEqual(hitsF32, hitsF64, 'scanActiveRockGridF32 matches f64 across multi-chunk active scan');
+
+      // 2b) stepRocksSimdF32 matches JS step (with f32 rounding) on wraps/dead/tail (x, y, packed bit-for-bit)
+      p._wasmInst.exports.stepRocksSimdF32(o.x, o.y, o.vx, o.vy, o.packed, p.length);
+      for (let i = 0; i < pRef.length; i++) {
+        const pr = pRef.packed[i];
+        if (pr < 0) continue;
+        const nx = Math.fround(pRef.x[i] + pRef.vx[i]);
+        const ny = Math.fround(pRef.y[i] - pRef.vy[i]);
+        let ixB = Math.trunc(Math.fround(nx + 128.5));
+        const wx = ixB < 128 ? 500 : (ixB >= 628 ? -500 : 0);
+        pRef.x[i] = Math.fround(nx + wx);
+        ixB += wx;
+        const sc = (pr >>> 20) & 3;
+        const h = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+        let iyB = Math.trunc(Math.fround(ny + 128.5));
+        const top = iyB - (128 + h);
+        const wy = top < 0 ? 400 : (top >= 400 ? -400 : 0);
+        pRef.y[i] = Math.fround(ny + wy);
+        iyB += wy;
+        const f = (((pr >>> 22) & 31) + (((pr >>> 27) & 3) - 1)) & 31;
+        pRef.packed[i] = (pr & 0xf8300000) | (f << 22) | (ixB << 10) | iyB;
+      }
+      let stepDiffs = 0;
+      for (let i = 0; i < p.length; i++) {
+        if (p.x[i] !== pRef.x[i] || p.y[i] !== pRef.y[i] || p.packed[i] !== pRef.packed[i]) stepDiffs++;
+      }
+      assert.equal(stepDiffs, 0, 'stepRocksSimdF32 matches f32-rounded wrap kinematics bit-for-bit');
+
+      // 2c) compactRocksWasmF32 matches compactRocksWasm
+      const w32 = p.compact();
+      const w64 = pRef.compact();
+      assert.equal(w32, w64, 'compactRocksWasmF32 survivor count parity');
+      for (let i = 0; i < w32; i++) {
+        assert.equal(p.x[i], pRef.x[i]);
+        assert.equal(p.y[i], pRef.y[i]);
+        assert.equal(p.packed[i], pRef.packed[i]);
+      }
+
+      // 2d) Tile32 epoch build, queries (normal + outermostFirst), hot materialization, and pixel-exact raster across dt=0..16
+      const ep = buildCpuEpochState(p, false);
+      assert.equal(ep.useWasmTile32, true);
+      assert.equal(ep.bucketProxy, null, 'dense f32 epoch has null bucketProxy');
+      const epRef = buildCpuEpochState(pRef, false);
+      assert.ok(epRef.bucketProxy, 'f64 reference epoch retains bucketProxy');
+
+      const rockSet = assets.rockSets[0];
+      const fb32 = new IndexedFramebuffer(assets.palette);
+      const fb64 = new IndexedFramebuffer(assets.palette);
+      for (let dt = 0; dt <= 12; dt += 4) {
+        ep.dt = dt;
+        epRef.dt = dt;
+        // Mark a few rocks hot mid-epoch
+        if (dt === 4) {
+          markEpochRockHot(ep, 7, p);
+          markEpochRockHot(epRef, 7, pRef);
+          markEpochRockHot(ep, 50_001, p);
+          markEpochRockHot(epRef, 50_001, pRef);
+        }
+        // First-hit normal & outermostFirst + All-hits parity
+        for (const [qx, qy, qr, outer] of [[250, 200, 12, false], [4, 200, 10, true], [496, 395, 14, true]]) {
+          const r32 = queryEpochFirstHit(p, ep, dt, qx, qy, qr, outer);
+          const r64 = queryEpochFirstHit(pRef, epRef, dt, qx, qy, qr, outer);
+          assert.equal(r32, r64, `dense f32 queryEpochFirstHit parity dt=${dt} q=(${qx},${qy}) outer=${outer}`);
+          const a32 = [];
+          queryEpochAllHits(p, ep, dt, qx, qy, qr, a32);
+          a32.sort((a, b) => a - b);
+          const a64 = [];
+          queryEpochAllHits(pRef, epRef, dt, qx, qy, qr, a64);
+          a64.sort((a, b) => a - b);
+          assert.deepEqual(a32, a64, `dense f32 queryEpochAllHits parity dt=${dt} q=(${qx},${qy})`);
+        }
+        // Pixel-exact framebuffer parity (Tile32 SIMD gather vs JS reference)
+        setWasmSimdEnabled(true);
+        fb32.clear();
+        fb32.beginOccludedBatch();
+        fb32.drawRocksSoAFrontToBack(p, rockSet, ep);
+        setWasmSimdEnabled(false);
+        fb64.clear();
+        fb64.beginOccludedBatch();
+        fb64.drawRocksSoAFrontToBack(p, rockSet, ep);
+        setWasmSimdEnabled(true);
+        let pxDiff = 0;
+        for (let k = 0; k < fb32.indices.length; k++) if (fb32.indices[k] !== fb64.indices[k]) pxDiff++;
+        assert.equal(pxDiff, 0, `dense f32 raster parity dt=${dt} (${pxDiff} px diff)`);
+      }
+
+      // 3) Mid-epoch _reallocate crossing DENSE_F32_THRESHOLD (900K f64 -> 1.35M f32) preserves epoch queries & raster
+      const pCross = new RockPool(900_000);
+      assert.equal(pCross.isDenseF32, false);
+      for (let i = 0; i < 4096; i++) {
+        pCross.add(48, 100 + (i % 300), 100 + ((i * 7) % 250), 0.5, -0.25, 1, 0, false);
+      }
+      const epCross = buildCpuEpochState(pCross, false);
+      epCross.dt = 3;
+      const beforeFirst = queryEpochFirstHit(pCross, epCross, 3, 150, 150, 12, true);
+      pCross._ensureCapacity(900_001);
+      assert.equal(pCross.isDenseF32, true, 'crossing 1M threshold switches pool to dense f32');
+      assert.equal(pCross._wasmEpoch.bucketProxy, null, 'crossed pool drops bucketProxy');
+      const afterFirst = queryEpochFirstHit(pCross, epCross, 3, 150, 150, 12, true);
+      assert.equal(afterFirst, beforeFirst, 'mid-epoch f64->f32 reallocation preserves queryEpochFirstHit');
+
+      // 4) Dense wave _initWave +15% split headroom prevents mid-frame reallocation on EASY tick-1 splits & high-speed hotList parity
+      const engHeadroom = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(0x11223344) });
+      const easy = createEasyController({ engine: engHeadroom, storage: null });
+      easy.toggle();
+      const scH = createUnboundedScoreController({ engine: engHeadroom, storage: null });
+      scH.startAtWave(400_000); // 1,000,015 rocks -> pre-reserves ~1.15M in dense f32
+      assert.equal(engHeadroom._rockPool.isDenseF32, true);
+      assert.ok(engHeadroom._rockPool.capacity >= 1_146_880, `expected +15% split headroom (got ${engHeadroom._rockPool.capacity})`);
+      const memBefore = engHeadroom._rockPool._wasmMemory;
+      // Place ship near edge to force Destructo Shield splits on tick 1
+      engHeadroom.ship.x = 12;
+      engHeadroom.ship.y = 36;
+      engHeadroom.stepTick();
+      assert.equal(engHeadroom._rockPool._wasmMemory, memBefore, 'EASY tick-1 splits must not trigger RockPool reallocation');
+      // High-speed rock (|vx| > 8) routed through hotList in dense f32 epoch
+      const fastIdx = 10;
+      const pH = engHeadroom._rockPool;
+      pH.setAt(fastIdx, { size: 32, x: 240, y: 200, vx: 12.5, vy: -9.25, frame: 1, spin: 0, dead: false });
+      markEpochRockHot(engHeadroom._epoch, fastIdx, pH);
+      const fastHit = queryEpochFirstHit(pH, engHeadroom._epoch, engHeadroom._epoch.dt, 240 + 16, 200 - 16, 8, false);
+      assert.equal(fastHit, fastIdx, 'high-speed hotList rock hit matches in dense f32 epoch');
+    }
   } finally {
     setWasmSimdEnabled(prevSimd);
   }

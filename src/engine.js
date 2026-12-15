@@ -24,7 +24,7 @@ import {
 } from './constants.js';
 import { IndexedFramebuffer } from './assets.js';
 import { DEFAULT_PARTICLE_CAPS, VisualParticlePool } from './particles.js';
-import { isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
+import { getMaxDenseRockCap, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
 import {
   RockPool,
   ROCK_PACK_BIAS,
@@ -1160,7 +1160,13 @@ export class YaacEngine {
 
     let count = Math.trunc(waveNum / 2) + 3;
     if (this.babyRocks) count *= 5;
-    this._rockPool.reserve(count);
+    let reserveCount = count;
+    if (count >= 500_000) {
+      const withHeadroom = (Math.ceil(count * 1.15) + 16383) & ~16383;
+      const maxCap = getMaxDenseRockCap();
+      reserveCount = count <= maxCap ? Math.min(withHeadroom, maxCap) : count;
+    }
+    this._rockPool.reserve(reserveCount);
     for (let i = 0; i < count; i++) {
       this._spawnEdgeRockFast();
     }
@@ -1831,7 +1837,9 @@ export class YaacEngine {
     const o = pool._wasmOffsets;
     const pairs = ws.gridPairs;
     const visMeta = ws.visMeta;
-    const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
+    const scanFn = pool.isDenseF32
+      ? pool._wasmInst.exports.scanActiveRockGridF32
+      : pool._wasmInst.exports.scanActiveRockGrid;
     let cursor = rockCount - 1;
     let multiChunk = false;
     while (cursor >= 0) {
@@ -1892,7 +1900,9 @@ export class YaacEngine {
           const o = pool._wasmOffsets;
           const pairs = ws.gridPairs;
           const visMeta = ws.visMeta;
-          const scanFn = pool._wasmInst.exports.scanActiveRockGrid;
+          const scanFn = pool.isDenseF32
+            ? pool._wasmInst.exports.scanActiveRockGridF32
+            : pool._wasmInst.exports.scanActiveRockGrid;
           let cursor = count - 1;
           while (cursor >= 0) {
             const hits = scanFn(
@@ -2179,10 +2189,13 @@ export class YaacEngine {
         const tailLen = pool.length - epCount;
         if (tailLen > 0) {
           const o = pool._wasmOffsets;
-          const ep8 = epCount * 8;
+          const epOff = epCount * (pool.isDenseF32 ? 4 : 8);
+          const stepFn = pool.isDenseF32
+            ? pool._wasmInst.exports.stepRocksSimdF32
+            : pool._wasmInst.exports.stepRocksSimd;
           if (
-            pool._wasmInst.exports.stepRocksSimd(
-              o.x + ep8, o.y + ep8, o.vx + ep8, o.vy + ep8, o.packed + epCount * 4, tailLen
+            stepFn(
+              o.x + epOff, o.y + epOff, o.vx + epOff, o.vy + epOff, o.packed + epCount * 4, tailLen
             ) !== 0
           ) {
             anyDead = true;
@@ -2212,7 +2225,10 @@ export class YaacEngine {
         anyDead = false;
       } else if (pool._wasmInst && isWasmSimdEnabled()) {
         const o = pool._wasmOffsets;
-        anyDead = pool._wasmInst.exports.stepRocksSimd(o.x, o.y, o.vx, o.vy, o.packed, len) !== 0;
+        const stepFn = pool.isDenseF32
+          ? pool._wasmInst.exports.stepRocksSimdF32
+          : pool._wasmInst.exports.stepRocksSimd;
+        anyDead = stepFn(o.x, o.y, o.vx, o.vy, o.packed, len) !== 0;
       } else {
         anyDead = stepRocksSoAFast(xArr, yArr, vxArr, vyArr, packed, len);
       }
