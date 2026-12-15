@@ -1223,6 +1223,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
             if (typeof engine.renderPlayfield === 'function') {
               engine.renderPlayfield();
             }
+            engine?._gpuEasyBridge?.markFreshCpuWave?.(waveN);
             expectedPeakRocks = initCachedRocksFromWaveStart(engine?._rockPool);
           }
           counters = createEmptyRunCounters();
@@ -1675,6 +1676,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } finally {
         insideModStart = false;
         if (preserveGpu && engine?.state !== GameState.START_NEW_FADE_OUT) {
+          if (engine?.state === GameState.PLAYING) {
+            engine._gpuEasyBridge.activatePendingGpuWaveSpawn?.();
+          }
           engine._gpuEasyBridge.setWaveJumpPreservingGpu(false);
         }
       }

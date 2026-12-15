@@ -10,6 +10,7 @@ import {
   allocRockPoolMemory,
   getMaxDenseRockCap,
   isWasmSimdEnabled,
+  spawnEdgeRocksJs,
   WASM_GRID_PAIR_CAP,
 } from './wasm_simd.js';
 import {
@@ -496,6 +497,25 @@ export class RockPool {
     }
     this.length = idx + 1;
     return idx;
+  }
+
+  spawnEdgeRocksBatch(count, seed, fastRocks, babyRocks) {
+    const n = Math.max(0, count | 0);
+    this._ensureCapacity(n);
+    this.clear();
+    if (n === 0) return 0;
+    this.maxSize = babyRocks ? 24 : 64;
+    if (this._wasmInst?.exports.spawnEdgeRocksWasm && isWasmSimdEnabled()) {
+      const o = this._wasmOffsets;
+      const flags = (fastRocks ? 1 : 0) | (babyRocks ? 2 : 0) | (this.isDenseF32 ? 4 : 0);
+      this._wasmInst.exports.spawnEdgeRocksWasm(
+        o.x, o.y, o.vx, o.vy, o.packed, n, seed | 0, flags
+      );
+    } else {
+      spawnEdgeRocksJs(this, n, seed, fastRocks, babyRocks);
+    }
+    this.length = n;
+    return n;
   }
 
   push(obj) {

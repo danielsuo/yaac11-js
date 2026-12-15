@@ -2926,8 +2926,8 @@ function buildPhase1BBlock(fnBase) {
               0x04, 0x40,
                 ...lg(58), ...lg(58), ...fc32(0.5), 0x92, ...fc32(500.0), 0x95, 0x8e, ...fc32(500.0), 0x94, 0x93, ...ls(58),
               0x0b,
-              // Exact f64 fallback if x32 is within 0.01px of wrap seam [-0.5, 499.5)
-              ...lg(58), ...fc32(-0.49), 0x5d, ...lg(58), ...fc32(499.49), 0x60, 0x72,
+              // Exact f64 fallback if x32 is within 0.015px of wrap seam [-0.5, 499.5)
+              ...lg(58), ...fc32(-0.485), 0x5d, ...lg(58), ...fc32(499.485), 0x60, 0x72,
               0x04, 0x40,
                 ...emitLoadCoordF64(1, 19), ...emitLoadCoordF64(3, 19), ...lg(38), 0xa2, 0xa0, ...lt(39),
                 ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
@@ -2995,8 +2995,8 @@ function buildPhase1BBlock(fnBase) {
                   0x04, 0x40,
                     ...lg(59), ...lg(61), ...fc32(0.5), 0x92, ...fc32(400.0), 0x95, 0x8e, ...fc32(400.0), 0x94, 0x93, ...ls(59),
                   0x0b,
-                  // Exact f64 fallback if y32 - sz32 is within 0.01px of wrap seam [-0.5, 399.5)
-                  ...lg(59), ...lg(60), 0x93, ...lt(61), ...fc32(-0.49), 0x5d, ...lg(61), ...fc32(399.49), 0x60, 0x72,
+                  // Exact f64 fallback if y32 - sz32 is within 0.015px of wrap seam [-0.5, 399.5)
+                  ...lg(59), ...lg(60), 0x93, ...lt(61), ...fc32(-0.485), 0x5d, ...lg(61), ...fc32(399.485), 0x60, 0x72,
                   0x04, 0x40,
                     ...lg(23), 0xb7, ...ls(41),
                     ...emitLoadCoordF64(2, 19), ...emitLoadCoordF64(4, 19), ...lg(38), 0xa2, 0xa1, ...lt(40),
@@ -3035,7 +3035,9 @@ function buildPhase1BBlock(fnBase) {
                   ...lg(21), ...ic(0), 0x4e, ...lg(21), ...lg(23), 0x6b, ...ic(1), 0x6a, ...lt(35), ...ic(400), 0x48, 0x71,
                 ]),
         0x04, 0x40,
-          ...lg(35), ...ic(0), 0x48, 0x04, 0x7f, ...ic(0), 0x05, ...lg(35), 0x0b, ...ic(4), 0x75, ...ls(25), // ty0 in 25
+          ...(mode === 'proxy'
+            ? [...lg(35), ...ic(1), 0x6b, ...lt(25), ...ic(0), 0x48, 0x04, 0x7f, ...ic(0), 0x05, ...lg(25), 0x0b, ...ic(4), 0x75, ...ls(25)]
+            : [...lg(35), ...ic(0), 0x48, 0x04, 0x7f, ...ic(0), 0x05, ...lg(35), 0x0b, ...ic(4), 0x75, ...ls(25)]), // ty0 in 25
           ...(mode === 'proxy'
             ? [...lg(21), ...ic(1), 0x6a, ...lt(35), ...ic(399), 0x4a, 0x04, 0x7f, ...ic(399), 0x05, ...lg(35), 0x0b, ...ic(4), 0x75, ...ls(35)]
             : [...lg(21), ...ic(399), 0x4a, 0x04, 0x7f, ...ic(399), 0x05, ...lg(21), 0x0b, ...ic(4), 0x75, ...ls(35)]), // ty1 in 35
@@ -3094,9 +3096,9 @@ function buildPhase1BBlock(fnBase) {
                       ] : [...ic(1)]),
                       0x04, 0x40,
                         ...(mode === 'proxy' ? [
-                          // Exact f64 guard for X (only if frac(x32+0.5) near 0/1 within qvx16*dt tolerance <= 0.004px)
+                          // Exact f64 guard for X (only if frac(x32+0.5) near 0/1 within qvx16*dt tolerance <= 0.015px for dt<=64)
                           ...lg(58), ...fc32(0.5), 0x92, ...lt(61), ...lg(61), 0x8e, 0x93, ...lt(61),
-                          ...fc32(0.005), 0x5d, ...lg(61), ...fc32(0.995), 0x5e, 0x72,
+                          ...fc32(0.015), 0x5d, ...lg(61), ...fc32(0.985), 0x5e, 0x72,
                           0x04, 0x40,
                             ...emitLoadCoordF64(1, 19), ...emitLoadCoordF64(3, 19), ...lg(38), 0xa2, 0xa0, ...lt(39),
                             ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
@@ -3108,7 +3110,7 @@ function buildPhase1BBlock(fnBase) {
                           0x0b,
                           // Exact f64 guard for Y
                           ...lg(59), ...fc32(0.5), 0x92, ...lt(61), ...lg(61), 0x8e, 0x93, ...lt(61),
-                          ...fc32(0.005), 0x5d, ...lg(61), ...fc32(0.995), 0x5e, 0x72,
+                          ...fc32(0.015), 0x5d, ...lg(61), ...fc32(0.985), 0x5e, 0x72,
                           0x04, 0x40,
                             ...lg(23), 0xb7, ...ls(41),
                             ...emitLoadCoordF64(2, 19), ...emitLoadCoordF64(4, 19), ...lg(38), 0xa2, 0xa1, ...lt(40),
@@ -3288,9 +3290,9 @@ function buildPhase1BBlock(fnBase) {
                   // ix4 -> 53 (y0_4 -> 55 before overwriting 53!)
                   ...lg(53), ...ls(55),
                   ...lg(52), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(53),
-                  // seamX_mask in local 35: abs(x4 - 249.5) >= 249.99 <=> x4 <= -0.49 || x4 >= 499.49
+                  // seamX_mask in local 35: abs(x4 - 249.5) >= 249.985 <=> x4 <= -0.485 || x4 >= 499.485
                   ...lg(52), ...fc32(249.5), 0xfd, 0x13, 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01,
-                  ...fc32(249.99), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...ls(35),
+                  ...fc32(249.985), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...ls(35),
                   // Coarse X check vs [0..500) & unionBox[cell] X (ub0=metaPtr[51], ub1=metaPtr[52]) | seamX_mask
                   ...lg(53), ...ic(64), 0xfd, 0x11, 0xfd, 0xae, 0x01, ...vc32(0, 0, 0, 0), 0xfd, 0x3f,
                   ...lg(53), ...ic(501), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
@@ -3315,9 +3317,9 @@ function buildPhase1BBlock(fnBase) {
                       ...lg(55), ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(50), 0xfd, 0xe4, 0x01, ...lg(45), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
                       ...lg(45), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(55),
                     0x0b,
-                    // seam_mask = seamX_mask | (abs((y4 - vszF32) - 199.5) >= 199.99) before iy4 overwrites 54
+                    // seam_mask = seamX_mask | (abs((y4 - vszF32) - 199.5) >= 199.985) before iy4 overwrites 54
                     ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...fc32(199.5), 0xfd, 0x13, 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01,
-                    ...fc32(199.99), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...lg(35), 0x72, ...ls(35),
+                    ...fc32(199.985), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...lg(35), 0x72, ...ls(35),
                     // iy4 -> 54
                     ...lg(55), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(54),
                     // Exact X & Y check vs [0..500), [-1..400), unionBox[cell] | seam_mask -> hitMask4 in metaPtr[53] (0xd4 0x01)
@@ -3353,7 +3355,7 @@ function buildPhase1BBlock(fnBase) {
                         ...lg(20), ...ic(25), 0x76, ...ic(3), 0x71, ...ls(22), // sc
                         ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
                         // Exact f64 X/Y fallback if lane entered near wrap seam
-                        ...lg(58), ...fc32(-0.49), 0x5d, ...lg(58), ...fc32(499.49), 0x60, 0x72,
+                        ...lg(58), ...fc32(-0.485), 0x5d, ...lg(58), ...fc32(499.485), 0x60, 0x72,
                         0x04, 0x40,
                           ...emitLoadCoordF64(1, 19), ...emitLoadCoordF64(3, 19), ...lg(38), 0xa2, 0xa0, ...lt(39),
                           ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
@@ -3363,7 +3365,7 @@ function buildPhase1BBlock(fnBase) {
                           ...lg(39), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(128), 0x6b, ...ls(37),
                           ...lg(39), 0xb6, ...ls(58),
                         0x0b,
-                        ...lg(59), ...lg(23), 0xb2, 0x93, ...lt(61), ...fc32(-0.49), 0x5d, ...lg(61), ...fc32(399.49), 0x60, 0x72,
+                        ...lg(59), ...lg(23), 0xb2, 0x93, ...lt(61), ...fc32(-0.485), 0x5d, ...lg(61), ...fc32(399.485), 0x60, 0x72,
                         0x04, 0x40,
                           ...lg(23), 0xb7, ...ls(41),
                           ...emitLoadCoordF64(2, 19), ...emitLoadCoordF64(4, 19), ...lg(38), 0xa2, 0xa1, ...lt(40),
@@ -3492,7 +3494,7 @@ function buildPhase1BBlock(fnBase) {
                           ...ic(20), 0x76, ...ic(3), 0x71, ...ls(22), // sc
                           ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
                           // Exact f64 X/Y fallback if lane entered near wrap seam
-                          ...lg(58), ...fc32(-0.49), 0x5d, ...lg(58), ...fc32(499.49), 0x60, 0x72,
+                          ...lg(58), ...fc32(-0.485), 0x5d, ...lg(58), ...fc32(499.485), 0x60, 0x72,
                           0x04, 0x40,
                             ...emitLoadCoordF64(1, 19), ...emitLoadCoordF64(3, 19), ...lg(38), 0xa2, 0xa0, ...lt(39),
                             ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
@@ -3502,7 +3504,7 @@ function buildPhase1BBlock(fnBase) {
                             ...lg(39), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(128), 0x6b, ...ls(37),
                             ...lg(39), 0xb6, ...ls(58),
                           0x0b,
-                          ...lg(59), ...lg(23), 0xb2, 0x93, ...lt(61), ...fc32(-0.49), 0x5d, ...lg(61), ...fc32(399.49), 0x60, 0x72,
+                          ...lg(59), ...lg(23), 0xb2, 0x93, ...lt(61), ...fc32(-0.485), 0x5d, ...lg(61), ...fc32(399.485), 0x60, 0x72,
                           0x04, 0x40,
                             ...lg(23), 0xb7, ...ls(41),
                             ...emitLoadCoordF64(2, 19), ...emitLoadCoordF64(4, 19), ...lg(38), 0xa2, 0xa1, ...lt(40),

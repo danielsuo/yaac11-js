@@ -4345,3 +4345,222 @@ test('Wave G2: dense f32 rock pool removes 25.16M cliff (>=100M cap, ~24.1 B/roc
     setWasmSimdEnabled(prevSimd);
   }
 });
+
+test('Wave G3: WASM edge-rock spawn parity, wide dense CPU epoch horizon parity, /8 compaction, and instant GPU wave jump', async () => {
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  const { RockPool, packRockMeta, unpackRockFrame, unpackRockIx, unpackRockIy, unpackRockSize } = await import('../src/rocks.js');
+  const { buildCpuEpochState, computeEpochInterval, queryEpochAllHits, queryEpochFirstHit } = await import('../src/spatial_ballistics.js');
+  const { IndexedFramebuffer } = await import('../src/assets.js');
+  const { GameState } = await import('../src/constants.js');
+  const { createEasyController, EASY_DEFAULT_SETTINGS } = await import('../mods/easy-button.js');
+  const { createUnboundedScoreController } = await import('../mods/unbounded-score.js');
+
+  try {
+    // 1) spawnEdgeRocksBatch WASM vs JS bit-for-bit parity (f64 20k + dense f32 1M, normal & fast+baby)
+    for (const [count, fast, baby] of [[20_000, false, false], [20_000, true, true], [1_000_000, true, false]]) {
+      setWasmSimdEnabled(true);
+      const pWasm = new RockPool(count);
+      await pWasm._wasmPromise;
+      const pJs = new RockPool(count);
+      await pJs._wasmPromise;
+      pWasm.spawnEdgeRocksBatch(count, 0x13572468, fast, baby);
+
+      setWasmSimdEnabled(false);
+      pJs.spawnEdgeRocksBatch(count, 0x13572468, fast, baby);
+      setWasmSimdEnabled(true);
+
+      assert.equal(pWasm.length, count);
+      assert.equal(pJs.length, count);
+      for (const i of [0, 1, 7, 123, 9999, count - 1]) {
+        assert.equal(pWasm.x[i], pJs.x[i], `spawn x[${i}] parity (N=${count})`);
+        assert.equal(pWasm.y[i], pJs.y[i], `spawn y[${i}] parity (N=${count})`);
+        assert.equal(pWasm.vx[i], pJs.vx[i], `spawn vx[${i}] parity (N=${count})`);
+        assert.equal(pWasm.vy[i], pJs.vy[i], `spawn vy[${i}] parity (N=${count})`);
+        assert.equal(pWasm.packed[i], pJs.packed[i], `spawn packed[${i}] parity (N=${count})`);
+        const sz = unpackRockSize(pWasm.packed[i]);
+        assert.equal(sz, baby ? 24 : 64);
+        const ix = unpackRockIx(pWasm.packed[i]);
+        const iy = unpackRockIy(pWasm.packed[i]);
+        assert.equal(ix, Math.round(pWasm.x[i]));
+        assert.equal(iy, Math.round(pWasm.y[i]));
+        const frame = unpackRockFrame(pWasm.packed[i]);
+        assert.ok(frame >= 1 && frame <= 32);
+        const spCode = (pWasm.packed[i] >>> 27) & 3;
+        const spin = spCode === 0 ? -1 : (spCode === 1 ? 0 : 1);
+        assert.equal(pWasm.packed[i], packRockMeta(sz, ix, iy, frame, spin, false));
+      }
+    }
+
+    // 1b) Wave modifiers (%3/%4/%5/%11) & edge-spawn distribution on dense wave (Wave 33,000 = 82,515 rocks)
+    {
+      setWasmSimdEnabled(true);
+      const eMod = new YaacEngine(assets, { instantTransitions: true });
+      eMod.startNewGame();
+      eMod.wave = 33_000;
+      eMod._initWave(33_000);
+      assert.equal(eMod.fastRocks, true);
+      assert.equal(eMod.babyRocks, true);
+      assert.equal(eMod.justMiners, true);
+      assert.equal(eMod.bonusORama, true);
+      assert.equal(eMod._rockPool.length, 82_515);
+      let leftCount = 0;
+      let topCount = 0;
+      const pMod = eMod._rockPool;
+      for (let i = 0; i < 2000; i++) {
+        const x = pMod.x[i];
+        const y = pMod.y[i];
+        const vx = pMod.vx[i];
+        const vy = pMod.vy[i];
+        assert.ok(vx >= -5.0 && vx <= 5.0, `fastRocks vx in [-5, 5] (got ${vx})`);
+        assert.ok(vy >= -5.0 && vy <= 5.0, `fastRocks vy in [-5, 5] (got ${vy})`);
+        assert.equal(unpackRockSize(pMod.packed[i]), 24, 'babyRocks size=24');
+        if (x >= -32.01 && x <= 32.01 && y >= 0 && y < 400) leftCount++;
+        else if (x >= 0 && x < 500 && y >= -32.01 && y <= 32.01) topCount++;
+        else assert.fail(`rock[${i}] outside edge strip: (${x}, ${y})`);
+      }
+      assert.ok(leftCount > 800 && topCount > 800, `balanced left/top edge distribution (${leftCount}/${topCount})`);
+    }
+
+    // 2) Wide dense CPU epoch horizon (n >= 100k): 48..64 normal / 24..32 fast with 0-px + collision parity
+    setWasmSimdEnabled(true);
+    for (const [fastRocks, minExp, maxExp] of [[false, 48, 64], [true, 24, 32]]) {
+      const n = 100_000;
+      const pool = new RockPool(n);
+      await pool._wasmPromise;
+      pool.spawnEdgeRocksBatch(n, fastRocks ? 0x22334455 : 0x66778899, fastRocks, false);
+      const ep = buildCpuEpochState(pool, fastRocks, null);
+      assert.equal(ep.active, true);
+      assert.ok(ep.horizon >= minExp && ep.horizon <= maxExp, `wide horizon ${ep.horizon} must be in [${minExp},${maxExp}]`);
+      assert.ok(ep.horizon * ep.actualMaxSpeed <= 220, `displacement ${ep.horizon * ep.actualMaxSpeed} must stay <= 220`);
+      assert.equal(ep.horizon, computeEpochInterval(fastRocks, ep.actualMaxSpeed));
+
+      const dt = ep.horizon;
+      ep.dt = dt;
+      // Collision parity across screen interior and edge wrap seams at dt = ep.horizon
+      const bruteFirst = (qx, qy, qr, outer) => {
+        const start = outer ? pool.length - 1 : 0;
+        const end = outer ? -1 : pool.length;
+        const step = outer ? -1 : 1;
+        for (let j = start; j !== end; j += step) {
+          const p = pool.packed[j];
+          if (p < 0) continue;
+          const sz = 64;
+          const x = pool.x[j] + pool.vx[j] * dt;
+          const wx = x - Math.floor((x + 0.5) / 500) * 500;
+          const y = pool.y[j] - pool.vy[j] * dt;
+          const wy = y - Math.floor((y - sz + 0.5) / 400) * 400;
+          const dx = qx - (wx + 32);
+          const dy = qy - (wy - 32);
+          const r = qr + 28;
+          if (dx * dx + dy * dy < r * r) return j;
+        }
+        return -1;
+      };
+      const bruteAll = (qx, qy, qr) => {
+        const out = [];
+        for (let j = 0; j < pool.length; j++) {
+          const p = pool.packed[j];
+          if (p < 0) continue;
+          const sz = 64;
+          const x = pool.x[j] + pool.vx[j] * dt;
+          const wx = x - Math.floor((x + 0.5) / 500) * 500;
+          const y = pool.y[j] - pool.vy[j] * dt;
+          const wy = y - Math.floor((y - sz + 0.5) / 400) * 400;
+          const dx = qx - (wx + 32);
+          const dy = qy - (wy - 32);
+          const r = qr + 28;
+          if (dx * dx + dy * dy < r * r) out.push(j);
+        }
+        return out;
+      };
+      for (const [qx, qy, qr] of [[12, 18, 12], [492, 390, 12], [250, 200, 14], [488, 12, 10]]) {
+        assert.equal(queryEpochFirstHit(pool, ep, dt, qx, qy, qr, false), bruteFirst(qx, qy, qr, false));
+        assert.equal(queryEpochFirstHit(pool, ep, dt, qx, qy, qr, true), bruteFirst(qx, qy, qr, true));
+        const gotAll = queryEpochAllHits(pool, ep, dt, qx, qy, qr, []).slice().sort((a, b) => a - b);
+        const expAll = bruteAll(qx, qy, qr);
+        assert.deepEqual(gotAll, expAll);
+      }
+
+      // Render parity at dt = ep.horizon
+      const fbEpoch = new IndexedFramebuffer(assets.palette);
+      fbEpoch.clear();
+      fbEpoch.beginOccludedBatch();
+      fbEpoch.drawRocksSoAFrontToBack(pool, assets.rockSets[0], ep);
+      setWasmSimdEnabled(false);
+      const fbJs = new IndexedFramebuffer(assets.palette);
+      fbJs.clear();
+      fbJs.beginOccludedBatch();
+      fbJs.drawRocksSoAFrontToBack(pool, assets.rockSets[0], ep);
+      setWasmSimdEnabled(true);
+      assert.equal(Buffer.compare(Buffer.from(fbEpoch.indices), Buffer.from(fbJs.indices)), 0);
+    }
+
+    // 3) Dense wave compaction uses shouldCompactRocks (/8 for >= 100k, not /16)
+    {
+      const eComp = new YaacEngine(assets, { instantTransitions: true });
+      eComp.startNewGame();
+      eComp.wave = 40_000;
+      eComp._initWave(40_000); // 100,015 rocks
+      eComp._epoch = null;
+      const len = eComp._rockPool.length;
+      const sixPercent = len >>> 4; // 6.25%: below 1/8 threshold
+      for (let i = 0; i < sixPercent; i++) eComp._rockPool.setDead(i, true);
+      eComp._updateRocks();
+      assert.equal(eComp._rockPool.length, len, '6.25% dead must not compact at N >= 100k');
+      eComp._materializeEpoch();
+      const eighth = len >>> 3;
+      for (let i = sixPercent; i < eighth; i++) eComp._rockPool.setDead(i, true);
+      eComp._updateRocks();
+      assert.equal(eComp._rockPool.length, len - eighth, '12.5% dead must compact via shouldCompactRocks');
+    }
+
+    // 4) Instant-transition startAtWave activates GPU spawnWave directly from TITLE and post-jump engage
+    {
+      const mockGpu = makeMockGpuEngine();
+      const eGpu = new YaacEngine(assets, { instantTransitions: true });
+      const easy = createEasyController({
+        engine: eGpu,
+        gpuEngine: mockGpu,
+        settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true },
+        storage: null,
+      });
+      const sc = createUnboundedScoreController({ engine: eGpu, storage: null });
+      eGpu.stepTick();
+      assert.equal(eGpu.state, GameState.TITLE);
+      easy.engage();
+      assert.equal(easy.isGpuActive(), false);
+      sc.startAtWave(500_000);
+      assert.equal(eGpu.state, GameState.PLAYING);
+      assert.equal(easy.isGpuActive(), true, 'instant startAtWave with EASY+GPU on TITLE must activate GPU mode immediately');
+      assert.equal(eGpu.rocks.length, 0);
+      assert.equal(mockGpu.spawnCalls.length, 1);
+      assert.equal(mockGpu.spawnCalls[0].wave, 500_000);
+      sc.destroy();
+      easy.destroy();
+
+      // Jump to Wave 500k on CPU first, then immediately engage EASY+GPU -> spawns on GPU instead of uploadFromRocks
+      const mockGpu2 = makeMockGpuEngine();
+      const eCpuFirst = new YaacEngine(assets, { instantTransitions: true });
+      const easy2 = createEasyController({
+        engine: eCpuFirst,
+        gpuEngine: mockGpu2,
+        settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true },
+        storage: null,
+      });
+      const sc2 = createUnboundedScoreController({ engine: eCpuFirst, storage: null });
+      sc2.startAtWave(500_000);
+      assert.equal(eCpuFirst.rocks.length, 1_250_015);
+      easy2.engage();
+      assert.equal(easy2.isGpuActive(), true);
+      assert.equal(mockGpu2.uploadCalls.length, 0, 'fresh CPU startAtWave jump must spawnWave on GPU without uploadFromRocks');
+      assert.equal(mockGpu2.spawnCalls.length, 1);
+      assert.equal(mockGpu2.spawnCalls[0].wave, 500_000);
+      assert.equal(eCpuFirst.rocks.length, 0);
+      sc2.destroy();
+      easy2.destroy();
+    }
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
+});

@@ -19,6 +19,7 @@ const VIRTUAL_WIDTH = 500;
 const VIRTUAL_HEIGHT = 400;
 
 export const DENSE_F32_THRESHOLD = 1_000_000;
+export const DENSE_WASM_SPAWN_THRESHOLD = 10_000;
 export const WASM32_MAX_BYTES = Math.floor(3.8 * 1024 * 1024 * 1024);
 
 const align16 = (n) => Math.ceil(n / 16) * 16;
@@ -1444,9 +1445,117 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
+  const xorShiftStep = (dstLoc) => [
+    ...lg(6), ...lg(6), ...ic(13), 0x74, 0x73, ...ls(6),
+    ...lg(6), ...lg(6), ...ic(17), 0x76, 0x73, ...ls(6),
+    ...lg(6), ...lg(6), ...ic(5), 0x74, 0x73, ...lt(6), ...ls(dstLoc),
+  ];
+
+  // Exported (post-t32): spawnEdgeRocksWasm(xPtr, yPtr, vxPtr, vyPtr, pPtr, count, seed, flags) -> count
+  // flags: bit0=fastRocks, bit1=babyRocks, bit2=isDenseF32
+  // Locals:
+  //   8..18 (11 i32): i, off4, offC, r0, r1, r2, r3, ixB, iyB, metaPrefix, isF32
+  //   19..24 (6 f64): x64, y64, vx64, vy64, velScale64, depth64
+  //   25..30 (6 f32): x32, y32, vx32, vy32, velScale32, depth32
+  const spawnEdgeRocksWasmBody = [
+    3,
+    11, 0x7f,
+    6, 0x7c,
+    6, 0x7d,
+    // if (seed === 0) seed = 0x9e3779b9
+    ...lg(6), 0x45,
+    0x04, 0x40, ...ic(-1640531527), ...ls(6), 0x0b,
+    // isF32 = (flags >>> 2) & 1
+    ...lg(7), ...ic(2), 0x76, ...ic(1), 0x71, ...ls(18),
+    // metaPrefix = ((flags & 2) ? 0 : 3) << 20
+    ...lg(7), ...ic(2), 0x71, 0x04, 0x7f, ...ic(0), 0x05, ...ic(3 << 20), 0x0b, ...ls(17),
+    // velScale = (flags & 1) ? 2.0 : 1.0
+    ...lg(7), ...ic(1), 0x71,
+    0x04, 0x7c, ...fc(2.0), 0x05, ...fc(1.0), 0x0b, ...ls(23),
+    ...lg(7), ...ic(1), 0x71,
+    0x04, 0x7d, ...fc32(2.0), 0x05, ...fc32(1.0), 0x0b, ...ls(29),
+
+    ...ic(0), ...ls(8),
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(8), ...lg(5), 0x4e, 0x0d, 1,
+      ...xorShiftStep(11),
+      ...xorShiftStep(12),
+      ...xorShiftStep(13),
+      ...xorShiftStep(14),
+      ...lg(8), ...ic(2), 0x74, ...ls(9),
+      // uDepth = (r0 >>> 8) || 1 -> local 15 (ixB temp)
+      ...lg(11), ...ic(8), 0x76, ...lt(15), 0x45,
+      0x04, 0x40, ...ic(1), ...ls(15), 0x0b,
+
+      ...lg(18),
+      0x04, 0x40,
+        // f32 dense path
+        ...fc32(32.0), ...lg(15), 0xb2, ...fc32(64.0 / 16777216.0), 0x94, 0x93, ...ls(30),
+        ...lg(11), ...ic(1), 0x71, 0x45,
+        0x04, 0x40,
+          ...lg(30), ...ls(25),
+          ...lg(12), ...ic(16), 0x76, ...ic(400), 0x6c, ...ic(16), 0x76, ...lt(16),
+          0xb2, ...ls(26),
+          ...lg(25), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ls(15),
+          ...lg(16), ...ic(128), 0x6a, ...ls(16),
+        0x05,
+          ...lg(12), ...ic(16), 0x76, ...ic(500), 0x6c, ...ic(16), 0x76, ...lt(15),
+          0xb2, ...ls(25),
+          ...lg(30), ...ls(26),
+          ...lg(15), ...ic(128), 0x6a, ...ls(15),
+          ...lg(26), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ls(16),
+        0x0b,
+        ...lg(13), ...ic(8), 0x76, 0xb2, ...fc32(5.0 / 16777216.0), 0x94, ...fc32(2.5), 0x93, ...lg(29), 0x94, ...ls(27),
+        ...lg(14), ...ic(8), 0x76, 0xb2, ...fc32(5.0 / 16777216.0), 0x94, ...fc32(2.5), 0x93, ...lg(29), 0x94, ...ls(28),
+        ...lg(0), ...lg(9), 0x6a, ...lg(25), 0x38, 0x02, 0x00,
+        ...lg(1), ...lg(9), 0x6a, ...lg(26), 0x38, 0x02, 0x00,
+        ...lg(2), ...lg(9), 0x6a, ...lg(27), 0x38, 0x02, 0x00,
+        ...lg(3), ...lg(9), 0x6a, ...lg(28), 0x38, 0x02, 0x00,
+      0x05,
+        // f64 path
+        ...lg(8), ...ic(3), 0x74, ...ls(10),
+        ...fc(32.0), ...lg(15), 0xb7, ...fc(64.0 / 16777216.0), 0xa2, 0xa1, ...ls(24),
+        ...lg(11), ...ic(1), 0x71, 0x45,
+        0x04, 0x40,
+          ...lg(24), ...ls(19),
+          ...lg(12), ...ic(16), 0x76, ...ic(400), 0x6c, ...ic(16), 0x76, ...lt(16),
+          0xb7, ...ls(20),
+          ...lg(19), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ls(15),
+          ...lg(16), ...ic(128), 0x6a, ...ls(16),
+        0x05,
+          ...lg(12), ...ic(16), 0x76, ...ic(500), 0x6c, ...ic(16), 0x76, ...lt(15),
+          0xb7, ...ls(19),
+          ...lg(24), ...ls(20),
+          ...lg(15), ...ic(128), 0x6a, ...ls(15),
+          ...lg(20), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ls(16),
+        0x0b,
+        ...lg(13), ...ic(8), 0x76, 0xb7, ...fc(5.0 / 16777216.0), 0xa2, ...fc(2.5), 0xa1, ...lg(23), 0xa2, ...ls(21),
+        ...lg(14), ...ic(8), 0x76, 0xb7, ...fc(5.0 / 16777216.0), 0xa2, ...fc(2.5), 0xa1, ...lg(23), 0xa2, ...ls(22),
+        ...lg(0), ...lg(10), 0x6a, ...lg(19), 0x39, 0x03, 0x00,
+        ...lg(1), ...lg(10), 0x6a, ...lg(20), 0x39, 0x03, 0x00,
+        ...lg(2), ...lg(10), 0x6a, ...lg(21), 0x39, 0x03, 0x00,
+        ...lg(3), ...lg(10), 0x6a, ...lg(22), 0x39, 0x03, 0x00,
+      0x0b,
+
+      // packed[i] = (((r1 >>> 5) & 1) << 28) | ((r1 & 31) << 22) | metaPrefix | (ixB << 10) | iyB
+      ...lg(4), ...lg(9), 0x6a,
+      ...lg(12), ...ic(5), 0x76, ...ic(1), 0x71, ...ic(28), 0x74,
+      ...lg(12), ...ic(31), 0x71, ...ic(22), 0x74, 0x72,
+      ...lg(17), 0x72,
+      ...lg(15), ...ic(10), 0x74, 0x72,
+      ...lg(16), 0x72,
+      0x36, 0x02, 0x00,
+
+      ...lg(8), ...ic(1), 0x6a, ...ls(8), 0x0c, 0,
+    0x0b, 0x0b,
+    ...lg(5),
+    0x0b,
+  ];
+
   const t32 = buildTile32Functions(16, types.length);
+  const spawnFnIdx = 16 + t32.bodies.length;
   const allTypes = [...types, ...t32.types];
-  const allFnTypeIndices = [0, 1, 2, 2, 3, 4, 3, 4, 0, 1, 0, 2, 3, 4, 0, 3, ...t32.fnTypeIndices];
+  const allFnTypeIndices = [0, 1, 2, 2, 3, 4, 3, 4, 0, 1, 0, 2, 3, 4, 0, 3, ...t32.fnTypeIndices, 4];
   const allExports = [
     ...asciiStr('stepRocksSimd'), 0x00, 0,
     ...asciiStr('scanActiveRockGrid'), 0x00, 2,
@@ -1461,8 +1570,9 @@ function buildRockSimdWasmBytes() {
     ...asciiStr('compactRocksWasmF32'), 0x00, 14,
     ...asciiStr('scanVisibleRocksEpochF32'), 0x00, 15,
     ...t32.exports.flatMap((e) => [...asciiStr(e.name), 0x00, e.fnIdx]),
+    ...asciiStr('spawnEdgeRocksWasm'), 0x00, spawnFnIdx,
   ];
-  const exportCount = 12 + t32.exports.length;
+  const exportCount = 13 + t32.exports.length;
   const allBodies = [
     simdStepBody,
     scalarStepBody,
@@ -1481,6 +1591,7 @@ function buildRockSimdWasmBytes() {
     compactRocksWasmF32Body,
     scanVisibleRocksEpochF32Body,
     ...t32.bodies,
+    spawnEdgeRocksWasmBody,
   ];
 
   return new Uint8Array([
@@ -1665,4 +1776,77 @@ export function allocRockPoolMemory(cap) {
       `WebAssembly.Memory allocation failed for ${cap.toLocaleString()} rocks (${reqMiB} MiB, ${pages} pages): ${err?.message || err}`
     );
   }
+}
+
+export function spawnEdgeRocksJs(pool, count, seed, fastRocks, babyRocks) {
+  let s = (seed | 0) || -1640531527;
+  const isF32 = Boolean(pool.isDenseF32);
+  const metaPrefix = (babyRocks ? 0 : 3) << 20;
+  const xArr = pool.x;
+  const yArr = pool.y;
+  const vxArr = pool.vx;
+  const vyArr = pool.vy;
+  const packed = pool.packed;
+  const velScale = fastRocks ? 2.0 : 1.0;
+
+  if (isF32) {
+    const dStep = Math.fround(64.0 / 16777216.0);
+    const vStep = Math.fround(5.0 / 16777216.0);
+    for (let i = 0; i < count; i++) {
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r0 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r1 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r2 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r3 = s;
+      const uDepth = (r0 >>> 8) || 1;
+      const depth = Math.fround(32.0 - Math.fround(uDepth * dStep));
+      let ixB;
+      let iyB;
+      if ((r0 & 1) === 0) {
+        const yInt = ((r1 >>> 16) * 400) >>> 16;
+        xArr[i] = depth;
+        yArr[i] = yInt;
+        ixB = Math.trunc(Math.fround(depth + 128.5));
+        iyB = yInt + 128;
+      } else {
+        const xInt = ((r1 >>> 16) * 500) >>> 16;
+        xArr[i] = xInt;
+        yArr[i] = depth;
+        ixB = xInt + 128;
+        iyB = Math.trunc(Math.fround(depth + 128.5));
+      }
+      vxArr[i] = Math.fround(Math.fround(Math.fround((r2 >>> 8) * vStep) - 2.5) * velScale);
+      vyArr[i] = Math.fround(Math.fround(Math.fround((r3 >>> 8) * vStep) - 2.5) * velScale);
+      packed[i] = (((r1 >>> 5) & 1) << 28) | ((r1 & 31) << 22) | metaPrefix | (ixB << 10) | iyB;
+    }
+  } else {
+    const dStep = 64.0 / 16777216.0;
+    const vStep = 5.0 / 16777216.0;
+    for (let i = 0; i < count; i++) {
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r0 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r1 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r2 = s;
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; const r3 = s;
+      const uDepth = (r0 >>> 8) || 1;
+      const depth = 32.0 - uDepth * dStep;
+      let ixB;
+      let iyB;
+      if ((r0 & 1) === 0) {
+        const yInt = ((r1 >>> 16) * 400) >>> 16;
+        xArr[i] = depth;
+        yArr[i] = yInt;
+        ixB = Math.trunc(depth + 128.5);
+        iyB = yInt + 128;
+      } else {
+        const xInt = ((r1 >>> 16) * 500) >>> 16;
+        xArr[i] = xInt;
+        yArr[i] = depth;
+        ixB = xInt + 128;
+        iyB = Math.trunc(depth + 128.5);
+      }
+      vxArr[i] = ((r2 >>> 8) * vStep - 2.5) * velScale;
+      vyArr[i] = ((r3 >>> 8) * vStep - 2.5) * velScale;
+      packed[i] = (((r1 >>> 5) & 1) << 28) | ((r1 & 31) << 22) | metaPrefix | (ixB << 10) | iyB;
+    }
+  }
+  return count;
 }

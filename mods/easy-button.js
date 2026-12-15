@@ -310,6 +310,7 @@ export function createEasyController({
   let readbackPending = false;
   let readbackToken = 0;
   let gpuPendingWaveSpawn = false;
+  let freshCpuWave = null;
   let preserveOnWaveJump = false;
   let nextGpuBulletId = 1;
   let gpuStatusText = gpuEngine?.ready ? 'Ready' : 'Checking...';
@@ -460,7 +461,15 @@ export function createEasyController({
     }
 
     let ok = false;
-    if (spawnWave || gpuPendingWaveSpawn) {
+    const isFreshCpuWave = Boolean(
+      freshCpuWave &&
+      freshCpuWave.wave > 1 &&
+      freshCpuWave.wave === engine.wave &&
+      freshCpuWave.tick === engine.tick &&
+      freshCpuWave.len === (engine._rockPool?.length || engine.rocks?.length || 0)
+    );
+    freshCpuWave = null;
+    if (spawnWave || gpuPendingWaveSpawn || isFreshCpuWave) {
       gpuPendingWaveSpawn = false;
       ok = gpuEngine.spawnWave(engine.wave);
     } else {
@@ -866,6 +875,19 @@ export function createEasyController({
       setWaveJumpPreservingGpu: (v) => { preserveOnWaveJump = Boolean(v); },
       isPreservingWaveJump: () => Boolean(preserveOnWaveJump && active && currentSettings.gpuWgsl && gpuEngine?.ready && !gpuEngine.lost),
       markPendingGpuWaveSpawn: () => { gpuPendingWaveSpawn = true; },
+      markFreshCpuWave: (waveNum) => {
+        freshCpuWave = waveNum > 1
+          ? { wave: waveNum, tick: engine.tick, len: engine._rockPool?.length || engine.rocks?.length || 0 }
+          : null;
+      },
+      activatePendingGpuWaveSpawn: () => {
+        if (!active || !currentSettings.gpuWgsl || !gpuEngine?.ready || gpuEngine.lost) return false;
+        if (engine.state !== GameState.PLAYING || !gpuPendingWaveSpawn) return false;
+        preserveOnWaveJump = false;
+        applyEasySettings(engine, currentSettings);
+        engageVirtualInputs({ triggerEdge: true });
+        return enterGpuMode({ spawnWave: true });
+      },
       consumePendingGpuWaveSpawn: () => {
         if (!gpuPendingWaveSpawn) return false;
         gpuPendingWaveSpawn = false;

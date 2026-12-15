@@ -24,7 +24,12 @@ import {
 } from './constants.js';
 import { IndexedFramebuffer } from './assets.js';
 import { DEFAULT_PARTICLE_CAPS, VisualParticlePool } from './particles.js';
-import { getMaxDenseRockCap, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
+import {
+  DENSE_WASM_SPAWN_THRESHOLD,
+  getMaxDenseRockCap,
+  isWasmSimdEnabled,
+  WASM_GRID_PAIR_CAP,
+} from './wasm_simd.js';
 import {
   RockPool,
   ROCK_PACK_BIAS,
@@ -205,7 +210,8 @@ function stepRocksSoAFast(xArr, yArr, vxArr, vyArr, packed, len) {
 export class YaacEngine {
   constructor(assets, options = {}) {
     this.assets = assets;
-    this.rng = typeof options.rng === 'function' ? options.rng : Math.random;
+    this._hasCustomRng = typeof options.rng === 'function';
+    this.rng = this._hasCustomRng ? options.rng : Math.random;
     this.onSfx = typeof options.onSfx === 'function' ? options.onSfx : () => {};
     this.onMusic = typeof options.onMusic === 'function' ? options.onMusic : () => {};
     this.onHighScore = typeof options.onHighScore === 'function' ? options.onHighScore : () => {};
@@ -1167,8 +1173,13 @@ export class YaacEngine {
       reserveCount = count <= maxCap ? Math.min(withHeadroom, maxCap) : count;
     }
     this._rockPool.reserve(reserveCount);
-    for (let i = 0; i < count; i++) {
-      this._spawnEdgeRockFast();
+    if (count >= DENSE_WASM_SPAWN_THRESHOLD && (!this._hasCustomRng || count >= 2_000_000)) {
+      const seed = (this.randInt(0x7fffffff) ^ Math.imul(waveNum | 0, 0x9e3779b9)) >>> 0;
+      this._rockPool.spawnEdgeRocksBatch(count, seed, this.fastRocks, this.babyRocks);
+    } else {
+      for (let i = 0; i < count; i++) {
+        this._spawnEdgeRockFast();
+      }
     }
 
     this._initStars();
@@ -2162,7 +2173,7 @@ export class YaacEngine {
       }
     }
     if ((!this._epoch || !this._epoch.active)) {
-      if (pool.deadCount > 0 && pool.deadCount >= (pool.length >>> 4)) {
+      if (shouldCompactRocks(pool.deadCount, pool.length)) {
         pool.compact();
         this._rockGridValid = false;
       }

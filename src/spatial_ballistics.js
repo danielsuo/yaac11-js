@@ -98,6 +98,8 @@ export const TEMPORAL_SUB_CELLS = TEMPORAL_SUB_COLS * TEMPORAL_SUB_ROWS; // 3328
 export const TEMPORAL_EPOCH_NORMAL = 16; // v_max = 2.5 px/tick -> 40 px horizon
 export const TEMPORAL_EPOCH_FAST = 8;    // v_max = 5.0 px/tick -> 40 px horizon
 export const TEMPORAL_BUCKET_THRESHOLD = 4096;
+export const TEMPORAL_WIDE_EPOCH_THRESHOLD = 100_000;
+export const TEMPORAL_EPOCH_MAX_DISPLACEMENT = 200;
 
 export const MAX_ROCK_SPEED_NORMAL = 2.5;
 export const MAX_ROCK_SPEED_FAST = 5.0;
@@ -113,7 +115,14 @@ export const ROCK_POS_VEL_RATIO = 4;
 export const WRAP_QX = VIRTUAL_WIDTH * ROCK_POS_SCALE;   // 64000
 export const WRAP_QY = VIRTUAL_HEIGHT * ROCK_POS_SCALE;  // 51200
 
-export function computeEpochInterval(fastRocks) {
+export function computeEpochInterval(fastRocks, actualMaxSpeed = null) {
+  if (Number.isFinite(actualMaxSpeed) && actualMaxSpeed >= 0) {
+    const maxT = fastRocks ? 32 : 64;
+    if (actualMaxSpeed === 0) return maxT;
+    let t = Math.min(maxT, Math.floor(TEMPORAL_EPOCH_MAX_DISPLACEMENT / actualMaxSpeed));
+    if (t * actualMaxSpeed > 220) t = Math.floor(220 / actualMaxSpeed);
+    return Math.max(1, t);
+  }
   return fastRocks ? TEMPORAL_EPOCH_FAST : TEMPORAL_EPOCH_NORMAL;
 }
 
@@ -786,6 +795,9 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
       st._hotInCount = hotInCount;
       st.actualMaxSpeed = Math.hypot(we.epochMetaF64[6], we.epochMetaF64[7]);
       st.maxHalf = we.epochMetaF64[8] || 32;
+      if (n >= TEMPORAL_WIDE_EPOCH_THRESHOLD) {
+        st.horizon = computeEpochInterval(fastRocks, st.actualMaxSpeed);
+      }
       builtWithWasm = true;
     }
   }
@@ -907,6 +919,9 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
       if (half > subMaxHalf[sub]) subMaxHalf[sub] = half;
     }
     st.actualMaxSpeed = Math.hypot(obsMaxVx, obsMaxVy);
+    if (n >= TEMPORAL_WIDE_EPOCH_THRESHOLD) {
+      st.horizon = computeEpochInterval(fastRocks, st.actualMaxSpeed);
+    }
 
     let offset = 0;
     for (let sub = 0; sub < TEMPORAL_SUB_CELLS; sub++) {
