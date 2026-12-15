@@ -1284,9 +1284,8 @@ export function allocRockPoolMemory(cap) {
       return ptr;
     };
     epochOffsets = {
-      subCellOf: allocE(cap * 2),
       bucketRockIdx: allocE(cap * 4),
-      bucketProxy: cap <= 12000000 ? allocE(cap * 24) : 0,
+      bucketProxy: cap <= 25165824 ? allocE(cap * 16) : 0,
       hotBits: allocE(((cap + 31) >>> 5) * 4),
       slabCount: allocE(TILE32_SLAB_CELLS * 4),
       slabStart: allocE((TILE32_SLAB_CELLS + 1) * 4),

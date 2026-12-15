@@ -746,7 +746,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     const eo = pool._wasmEpochOffsets;
     const o = pool._wasmOffsets;
     const m = we.epochMetaI32;
-    m[0] = eo.subCellOf;
+    m[0] = 0;
     m[1] = eo.bucketRockIdx;
     m[2] = eo.hotBits;
     m[3] = eo.slabCount;
@@ -766,7 +766,6 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
       st._wasmPool = pool;
       st._wasmMemory = pool._wasmMemory;
       st.useWasmTile32 = true;
-      st.subCellOf = we.subCellOf;
       st.bucketRockIdx = we.bucketRockIdx;
       st.bucketProxy = we.bucketProxy;
       st.hotBits = we.hotBits;
@@ -1003,7 +1002,7 @@ export function syncEpochTile32Wasm(pool, epoch) {
       we.bucketRockIdx.set(epoch.bucketRockIdx.subarray(0, epCount));
       we.hotBits.set(epoch.hotBits.subarray(0, bitWords));
       if (we.bucketProxy && epoch.bucketProxy) {
-        we.bucketProxy.set(epoch.bucketProxy.subarray(0, epCount * 6));
+        we.bucketProxy.set(epoch.bucketProxy.subarray(0, epCount * 4));
       }
     }
     if (epoch.slabStart) we.slabStart.set(epoch.slabStart);
@@ -1011,7 +1010,7 @@ export function syncEpochTile32Wasm(pool, epoch) {
     if (epoch.cellSlabMask && we.cellSlabMask) we.cellSlabMask.set(epoch.cellSlabMask);
     if (epoch.cellBounds && we.cellBounds) we.cellBounds.set(epoch.cellBounds);
     epoch.bucketRockIdx = we.bucketRockIdx;
-    epoch.bucketProxy = we.bucketProxy;
+    epoch.bucketProxy = (we.bucketProxy && epoch.bucketProxy) ? we.bucketProxy : null;
     epoch.slabStart = we.slabStart;
     epoch.nonEmptyMask = we.nonEmptyMask;
     epoch.cellSlabMask = we.cellSlabMask;

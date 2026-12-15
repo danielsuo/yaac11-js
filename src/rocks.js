@@ -187,9 +187,8 @@ export class RockPool {
         const e = wasmBacking.epochOffsets;
         const hotWords = (cap + 31) >>> 5;
         this._wasmEpoch = {
-          subCellOf: new Uint16Array(buf, e.subCellOf, cap),
           bucketRockIdx: new Int32Array(buf, e.bucketRockIdx, cap),
-          bucketProxy: e.bucketProxy ? new Uint32Array(buf, e.bucketProxy, cap * 6) : null,
+          bucketProxy: e.bucketProxy ? new Uint32Array(buf, e.bucketProxy, cap * 4) : null,
           hotBits: new Uint32Array(buf, e.hotBits, hotWords),
           slabCount: new Int32Array(buf, e.slabCount, TILE32_SLAB_CELLS),
           slabStart: new Int32Array(buf, e.slabStart, TILE32_SLAB_CELLS + 1),
@@ -247,7 +246,12 @@ export class RockPool {
     if (minCap <= this.capacity) return;
     let cap = this.capacity;
     while (cap < minCap) {
-      cap = cap < 65536 ? cap * 2 : Math.ceil(cap * 1.5);
+      if (cap < 65536) {
+        cap = cap * 2;
+      } else {
+        // 1.5x growth aligned to 16384-rock (64 KiB for 4B arrays, 256 KiB for 16B bucketProxy) page boundaries.
+        cap = (Math.ceil(cap * 1.5) + 16383) & ~16383;
+      }
     }
     this._reallocate(cap);
   }

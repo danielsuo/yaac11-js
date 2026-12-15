@@ -450,7 +450,7 @@ function buildCircleHitBody() {
 }
 
 // Exported 0 (fnBase + 3): buildEpochTile32Wasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, n, hotListCap, metaPtr) -> hotCount
-// metaPtr: i32[0..8]=subCellOfPtr, bucketPtr, hotBitsPtr, slabCountPtr, slabStartPtr, hotOutPtr, nonEmptyMaskPtr, overflowFlag, hasHotOut
+// metaPtr: i32[0..8]=unused, bucketPtr, hotBitsPtr, slabCountPtr, slabStartPtr, hotOutPtr, nonEmptyMaskPtr, overflowFlag, hasHotOut
 //          f64[5..8]=maxSpeed(in), obsMaxVx(out), obsMaxVy(out), maxHalf(out)
 function buildEpochTile32Body() {
   // Locals 8..25 (18 i32), 26..35 (10 f64)
@@ -458,10 +458,10 @@ function buildEpochTile32Body() {
     2,
     18, 0x7f,
     10, 0x7c,
-    // 8=i, 9=subCellOfPtr, 10=bucketPtr, 11=hotBitsPtr, 12=slabCountPtr, 13=slabStartPtr, 14=hotOutPtr, 15=nonEmptyPtr
-    // 16=p, 17=bitWords, 18=slab, 19=slabAcc, 20=gx, 21=gy, 22=cell, 23=scell, 24=hotCount, 25=hasHot
-    // 26=maxSpeed, 27=negMaxSpeed, 28=obsMaxVx, 29=obsMaxVy, 30=maxHalf, 31=vx, 32=vy, 33=half
-    ...lg(7), 0x28, 0x02, 0x00, ...ls(9),
+    // 8=i, 9=bpPtr, 10=bucketPtr, 11=hotBitsPtr, 12=slabCountPtr, 13=slabStartPtr, 14=hotOutPtr, 15=nonEmptyPtr
+    // 16=p, 17=bitWords/off8, 18=slab, 19=slabAcc, 20=gx, 21=gy, 22=cell/dst, 23=scell, 24=hotCount, 25=hasHot
+    // 26=maxSpeed, 27=negMaxSpeed, 28=obsMaxVx, 29=obsMaxVy, 30=maxHalf, 31=vx, 32=vy, 33=half, 34=x, 35=y
+    ...lg(7), 0x28, 0x02, 0x48, ...ls(9), // bpPtr (metaPtr[18] = 0x48)
     ...lg(7), 0x28, 0x02, 0x04, ...ls(10),
     ...lg(7), 0x28, 0x02, 0x08, ...ls(11),
     ...lg(7), 0x28, 0x02, 0x0c, ...ls(12),
@@ -533,9 +533,15 @@ function buildEpochTile32Body() {
         ...lg(8), ...ic(3), 0x74, ...ls(17), // off8 in 17 (bitWords unused now)
         ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(31), // vx
         ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(32), // vy
-        // if !(vx >= -maxSpeed && vx <= maxSpeed && vy >= -maxSpeed && vy <= maxSpeed) -> hot!
+        ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(34), // x
+        ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(35), // y
+        // if !(vx >= -maxSpeed && vx <= maxSpeed && vy >= -maxSpeed && vy <= maxSpeed && (bpPtr == 0 || (|vx| <= 7.99 && |vy| <= 7.99))) -> hot!
         ...lg(31), ...lg(27), 0x66, ...lg(31), ...lg(26), 0x65, 0x71,
-        ...lg(32), ...lg(27), 0x66, ...lg(32), ...lg(26), 0x65, 0x71, 0x71, 0x45,
+        ...lg(32), ...lg(27), 0x66, ...lg(32), ...lg(26), 0x65, 0x71, 0x71,
+        ...lg(9), 0x45,
+        ...lg(31), ...fc(-7.99), 0x66, ...lg(31), ...fc(7.99), 0x65, 0x71,
+        ...lg(32), ...fc(-7.99), 0x66, ...lg(32), ...fc(7.99), 0x65, 0x71, 0x71,
+        0x72, 0x71, 0x45,
         0x04, 0x40,
           ...ic(1), ...ls(25),
           ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(20),
@@ -554,16 +560,14 @@ function buildEpochTile32Body() {
           // half = [12, 16, 24, 32][sc]
           ...ic(0x2018100c), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, ...lt(33),
           ...lg(30), 0xa5, ...ls(30),
-          // gx = clamp((trunc_sat(x[i] + half) >> 4), 0, 31)
-          ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...lg(33), 0xa0, ...lt(34), 0xfc, 0x02, ...ic(4), 0x75, ...lt(20),
-          ...ic(0), 0x48, 0x04, 0x7f, ...ic(0), 0x05,
-            ...lg(20), ...ic(31), 0x4a, 0x04, 0x7f, ...ic(31), 0x05, ...lg(20), 0x0b,
-          0x0b, ...ls(20),
-          // gy = clamp((trunc_sat(y[i] - half) >> 4), 0, 24)
-          ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...lg(33), 0xa1, ...lt(35), 0xfc, 0x02, ...ic(4), 0x75, ...lt(21),
-          ...ic(0), 0x48, 0x04, 0x7f, ...ic(0), 0x05,
-            ...lg(21), ...ic(24), 0x4a, 0x04, 0x7f, ...ic(24), 0x05, ...lg(21), 0x0b,
-          0x0b, ...ls(21),
+          // gx = clamp((trunc_sat(x + half) >> 4), 0, 31); keep cx0=x+half in 34 for cellBounds
+          ...lg(34), ...lg(33), 0xa0, ...lt(34), 0xfc, 0x02, ...ic(4), 0x75, ...ls(20),
+          ...ic(0), ...lg(20), ...lg(20), ...ic(0), 0x48, 0x1b, ...ls(20),
+          ...ic(31), ...lg(20), ...lg(20), ...ic(31), 0x4a, 0x1b, ...ls(20),
+          // gy = clamp((trunc_sat(y - half) >> 4), 0, 24); keep cy0=y-half in 35 for cellBounds
+          ...lg(35), ...lg(33), 0xa1, ...lt(35), 0xfc, 0x02, ...ic(4), 0x75, ...ls(21),
+          ...ic(0), ...lg(21), ...lg(21), ...ic(0), 0x48, 0x1b, ...ls(21),
+          ...ic(24), ...lg(21), ...lg(21), ...ic(24), 0x4a, 0x1b, ...ls(21),
           // cell = (gy << 5) + gx; nonEmptyMask[gy] |= (1 << gx)
           ...lg(21), ...ic(5), 0x74, ...lg(20), 0x6a, ...ls(22),
           ...lg(15), ...lg(21), ...ic(2), 0x74, 0x6a, ...lt(23),
@@ -582,9 +586,8 @@ function buildEpochTile32Body() {
             ...lg(23), ...lg(23), 0x2a, 0x02, 0x1c, ...lg(32), 0xb6, 0x97, 0x38, 0x02, 0x1c,
             ...lg(23), ...lg(23), 0x2a, 0x02, 0x20, ...ic(0x1c150e0b), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, 0xb6, 0x97, 0x38, 0x02, 0x20,
           0x0b,
-          // scell = slab * 800 + cell; subCellOf[i] = scell; slabCount[scell]++
+          // scell = slab * 800 + cell; slabCount[scell]++ (no subCellOf write!)
           ...lg(18), ...ic(TILE32_CELLS), 0x6c, ...lg(22), 0x6a, ...ls(23),
-          ...lg(9), ...lg(8), ...ic(1), 0x74, 0x6a, ...lg(23), 0x3b, 0x01, 0x00,
           ...lg(12), ...lg(23), ...ic(2), 0x74, 0x6a, ...lt(20),
           0x28, 0x02, 0x00, ...ls(21), // oldCnt in 21
           ...lg(20), ...lg(21), ...ic(1), 0x6a, 0x36, 0x02, 0x00,
@@ -618,31 +621,57 @@ function buildEpochTile32Body() {
       ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_SLAB_CELLS), 0x48, 0x0d, 0,
     0x0b,
     ...lg(13), ...ic(TILE32_SLAB_CELLS * 4), 0x6a, ...lg(18), 0x36, 0x02, 0x00,
-    // Pass 2: scatter into bucketPtr (+ optional 24B bucketProxy at metaPtr[18] = 0x48)
-    ...lg(7), 0x28, 0x02, 0x48, ...ls(17), // bpPtr in 17
-    ...ic(0), ...ls(8),
+    // Pass 2: scatter into bucketPtr (+ optional 16B bucketProxy in local 9) computing scell inline (0B subCellOf)
+    ...ic(0), ...ls(8), ...ic(0), ...ls(18), ...ic(0), ...ls(19),
     0x02, 0x40, 0x03, 0x40,
       ...lg(8), ...lg(5), 0x4e, 0x0d, 1,
       ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
       ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x71, 0x45,
       0x04, 0x40,
-        ...lg(9), ...lg(8), ...ic(1), 0x74, 0x6a, 0x2f, 0x01, 0x00, ...ls(23),
+        ...lg(0), ...lg(8), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ls(16), // p
+        ...lg(8), ...ic(3), 0x74, ...ls(17), // off8
+        ...ic(0x2018100c), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, ...ls(33), // half
+        ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(34), // x
+        ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(35), // y
+        // gx = clamp((trunc_sat(x + half) >> 4), 0, 31)
+        ...lg(34), ...lg(33), 0xa0, 0xfc, 0x02, ...ic(4), 0x75, ...ls(20),
+        ...ic(0), ...lg(20), ...lg(20), ...ic(0), 0x48, 0x1b, ...ls(20),
+        ...ic(31), ...lg(20), ...lg(20), ...ic(31), 0x4a, 0x1b, ...ls(20),
+        // gy = clamp((trunc_sat(y - half) >> 4), 0, 24)
+        ...lg(35), ...lg(33), 0xa1, 0xfc, 0x02, ...ic(4), 0x75, ...ls(21),
+        ...ic(0), ...lg(21), ...lg(21), ...ic(0), 0x48, 0x1b, ...ls(21),
+        ...ic(24), ...lg(21), ...lg(21), ...ic(24), 0x4a, 0x1b, ...ls(21),
+        // scell = slab * 800 + (gy << 5) + gx
+        ...lg(18), ...ic(TILE32_CELLS), 0x6c, ...lg(21), ...ic(5), 0x74, 0x6a, ...lg(20), 0x6a, ...ls(23),
         ...lg(12), ...lg(23), ...ic(2), 0x74, 0x6a, ...lt(20), 0x28, 0x02, 0x00, ...ls(21),
         ...lg(20), ...lg(21), ...ic(1), 0x6a, 0x36, 0x02, 0x00,
         ...lg(10), ...lg(21), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
-        ...lg(17), ...ic(0), 0x47,
+        ...lg(9), ...ic(0), 0x47,
         0x04, 0x40,
-          // dst = bpPtr + pos * 24 (in 22), off8 = i << 3 (in 20)
-          ...lg(17), ...lg(21), ...ic(24), 0x6c, 0x6a, ...ls(22),
-          ...lg(8), ...ic(3), 0x74, ...ls(20),
-          ...lg(22), ...lg(1), ...lg(20), 0x6a, 0x2b, 0x03, 0x00, 0xb6, 0x38, 0x02, 0x00,
-          ...lg(22), ...lg(2), ...lg(20), 0x6a, 0x2b, 0x03, 0x00, 0xb6, 0x38, 0x02, 0x04,
-          ...lg(22), ...lg(3), ...lg(20), 0x6a, 0x2b, 0x03, 0x00, 0xb6, 0x38, 0x02, 0x08,
-          ...lg(22), ...lg(4), ...lg(20), 0x6a, 0x2b, 0x03, 0x00, 0xb6, 0x38, 0x02, 0x0c,
-          ...lg(22), ...lg(0), ...lg(8), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, 0x36, 0x02, 0x10,
-          ...lg(22), ...lg(8), 0x36, 0x02, 0x14,
+          // dst = bpPtr + (pos << 4)
+          ...lg(9), ...lg(21), ...ic(4), 0x74, 0x6a, ...ls(22),
+          // bp[0] = f32(x), bp[4] = f32(y)
+          ...lg(22), ...lg(34), 0xb6, 0x38, 0x02, 0x00,
+          ...lg(22), ...lg(35), 0xb6, 0x38, 0x02, 0x04,
+          // bp[8] = (trunc_sat(vx * 4096) & 0xffff) | (trunc_sat(vy * 4096) << 16)
+          ...lg(22),
+          ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...fc(4096.0), 0xa2, 0xfc, 0x02, ...ic(0xffff), 0x71,
+          ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...fc(4096.0), 0xa2, 0xfc, 0x02, ...ic(16), 0x74, 0x72,
+          0x36, 0x02, 0x08,
+          // bp[12] = i | (((p >>> 20) & 3) << 25) (rIdx in bits 0..24, sc in bits 25..26)
+          ...lg(22),
+          ...lg(8), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(25), 0x74, 0x72,
+          0x36, 0x02, 0x0c,
         0x0b,
       0x0b,
+      // slabAcc += 32; while (slabAcc >= n) { slabAcc -= n; slab++; }
+      ...lg(19), ...ic(TILE32_SLABS), 0x6a, ...ls(19),
+      0x02, 0x40, 0x03, 0x40,
+        ...lg(19), ...lg(5), 0x48, 0x0d, 1,
+        ...lg(19), ...lg(5), 0x6b, ...ls(19),
+        ...lg(18), ...ic(1), 0x6a, ...ls(18),
+        0x0c, 0,
+      0x0b, 0x0b,
       ...lg(8), ...ic(1), 0x6a, ...ls(8),
       0x0c, 0,
     0x0b, 0x0b,
@@ -866,7 +895,7 @@ function buildQueryEpochAllHitsBody(fnBase) {
     ...lg(7), 0x2b, 0x03, 0x30, ...ls(28),
     ...lg(7), 0x2b, 0x03, 0x38, ...ls(29),
     ...lg(7), 0x2b, 0x03, 0x40, ...ls(30),
-    ...lg(8), 0xb2, ...ls(31),
+    ...lg(8), 0xb2, ...fc32(1 / 4096), 0x94, ...ls(31), // fdtScaled32 (dt / 4096.0)
     ...lg(28), 0xb6, ...ls(32),
     ...lg(29), 0xb6, ...ls(33),
     ...lg(30), 0xb6, ...ls(34),
@@ -911,17 +940,19 @@ function buildQueryEpochAllHitsBody(fnBase) {
           ...lg(14), ...lg(24), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lg(23), 0x6a, ...ic(2), 0x74, ...lg(10), 0x6a, ...lt(27),
           0x28, 0x02, 0x00, ...ls(25),
           ...lg(27), 0x28, 0x02, 0x04, ...ls(26),
-          // Use sequential 24B bucketProxy (metaPtr[24] = 0x60) when available for fast L1/L2 sweep!
+          // Use sequential 16B bucketProxy (metaPtr[24] = 0x60) when available for fast L1/L2 sweep!
           ...lg(7), 0x28, 0x02, 0x60, ...lt(27), ...ic(0), 0x47,
           0x04, 0x40,
-            ...lg(27), ...lg(25), ...ic(24), 0x6c, 0x6a, ...ls(19), // bp
-            ...lg(27), ...lg(26), ...ic(24), 0x6c, 0x6a, ...ls(26), // bpEnd
+            ...lg(27), ...lg(25), ...ic(4), 0x74, 0x6a, ...ls(19), // bp
+            ...lg(27), ...lg(26), ...ic(4), 0x74, 0x6a, ...ls(26), // bpEnd
             0x02, 0x40, 0x03, 0x40,
               ...lg(19), ...lg(26), 0x4e, 0x0d, 1,
-              ...lg(19), 0x28, 0x02, 0x10, ...ls(21), // p0
-              ...ic(0x40302018), ...lg(21), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb2, ...ls(37), // sz32
-              // x32 = bp[0] + bp[8]*fdt32; wrap only when dt > 0 (matching buildRockHitEpochFunc)
-              ...lg(19), 0x2a, 0x02, 0x00, ...lg(19), 0x2a, 0x02, 0x08, ...lg(31), 0x94, 0x92, ...ls(35),
+              ...lg(19), 0x28, 0x02, 0x0c, ...ls(21), // w3 (origIdx25 | sc2<<25)
+              ...ic(0x40302018), ...lg(21), ...ic(25), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb2, ...ls(37), // sz32
+              // w2 = bp[8] (qvx16|qvy16) -> local 27; x32 = f32(bp[0]) + qvx16 * fdtScaled32
+              ...lg(19), 0x28, 0x02, 0x08, ...ls(27),
+              ...lg(19), 0x2a, 0x02, 0x00,
+              ...lg(27), ...ic(16), 0x74, ...ic(16), 0x75, 0xb2, ...lg(31), 0x94, 0x92, ...ls(35),
               ...lg(8), ...ic(0), 0x4a,
               0x04, 0x40,
                 ...lg(35), ...fc32(500.0), 0x92, ...lg(35), ...lg(35), ...fc32(-0.5), 0x5d, 0x1b, ...ls(35),
@@ -931,13 +962,15 @@ function buildQueryEpochAllHitsBody(fnBase) {
                   ...lg(35), ...lg(35), ...fc32(0.5), 0x92, ...fc32(500.0), 0x95, 0x8e, ...fc32(500.0), 0x94, 0x93, ...ls(35),
                 0x0b,
               0x0b,
-              // dx = abs(x32 + sz32*0.5 - qx32) <= sz32*0.5 + entR32 + 1.5
-              ...lg(35), ...lg(37), ...fc32(0.5), 0x94, 0x92, ...lg(32), 0x93, 0x8b,
+              // dx = abs(x32 + sz32*0.5 - qx32); wrap toroidal distance across 500px seam
+              ...lg(35), ...lg(37), ...fc32(0.5), 0x94, 0x92, ...lg(32), 0x93, 0x8b, ...ls(39),
+              ...lg(39), ...fc32(250.0), 0x60, 0x04, 0x7d, ...fc32(500.0), ...lg(39), 0x93, 0x8b, 0x05, ...lg(39), 0x0b,
               ...lg(37), ...fc32(0.5), 0x94, ...lg(34), 0x92, ...fc32(1.5), 0x92, ...lt(39),
               0x5f,
               0x04, 0x40,
-                // y32 = bp[4] - bp[12]*fdt32; wrap only when dt > 0
-                ...lg(19), 0x2a, 0x02, 0x04, ...lg(19), 0x2a, 0x02, 0x0c, ...lg(31), 0x94, 0x93, ...ls(36),
+                // y32 = f32(bp[4]) - qvy16 * fdtScaled32; wrap only when dt > 0
+                ...lg(19), 0x2a, 0x02, 0x04,
+                ...lg(27), ...ic(16), 0x75, 0xb2, ...lg(31), 0x94, 0x93, ...ls(36),
                 ...lg(8), ...ic(0), 0x4a,
                 0x04, 0x40,
                   ...lg(36), ...lg(37), 0x93, ...ls(38),
@@ -948,10 +981,12 @@ function buildQueryEpochAllHitsBody(fnBase) {
                     ...lg(36), ...lg(38), ...fc32(0.5), 0x92, ...fc32(400.0), 0x95, 0x8e, ...fc32(400.0), 0x94, 0x93, ...ls(36),
                   0x0b,
                 0x0b,
-                // dy = abs(y32 - sz32*0.5 - qy32) <= thresh
-                ...lg(36), ...lg(37), ...fc32(0.5), 0x94, 0x93, ...lg(33), 0x93, 0x8b, ...lg(39), 0x5f,
+                // dy = abs(y32 - sz32*0.5 - qy32); wrap toroidal distance across 400px seam
+                ...lg(36), ...lg(37), ...fc32(0.5), 0x94, 0x93, ...lg(33), 0x93, 0x8b, ...ls(38),
+                ...lg(38), ...fc32(200.0), 0x60, 0x04, 0x7d, ...fc32(400.0), ...lg(38), 0x93, 0x8b, 0x05, ...lg(38), 0x0b,
+                ...lg(39), 0x5f,
                 0x04, 0x40,
-                  ...lg(19), 0x28, 0x02, 0x14, ...ls(20),
+                  ...lg(21), ...ic(0x01ffffff), 0x71, ...ls(20),
                   ...lg(9), ...lg(20), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
                   ...ic(1), ...lg(20), ...ic(31), 0x71, 0x74, 0x71, 0x45,
                   0x04, 0x40,
@@ -969,7 +1004,7 @@ function buildQueryEpochAllHitsBody(fnBase) {
                   0x0b,
                 0x0b,
               0x0b,
-              ...lg(19), ...ic(24), 0x6a, ...ls(19), 0x0c, 0,
+              ...lg(19), ...ic(16), 0x6a, ...ls(19), 0x0c, 0,
             0x0b, 0x0b,
           0x05,
             ...lg(25), ...ls(19),
@@ -2187,24 +2222,44 @@ function buildPhase1BBlock(fnBase) {
   // Helper to check activeRowMask + queryMask and blit rock (rIdx in 19, p in 20, mode: 'hot'|'soa'|'proxy' where proxyPtr is in 35)
   // When skipXY=true (mode === 'proxy'), locals 22=sc, 23=sz, 37=ix, 21=iy, 58=x32, 59=y32 are already precomputed by the 4-wide SIMD pass.
   const emitCheckAndBlitRock = (mode, skipXY = false) => [
-    ...(skipXY ? [] : [
-      ...lg(20), ...ic(20), 0x76, ...ic(3), 0x71, ...ls(22), // sc
-      ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
-    ]),
+    ...(skipXY
+      ? []
+      : mode === 'proxy'
+        ? [
+            ...lg(20), ...ic(25), 0x76, ...ic(3), 0x71, ...ls(22), // sc
+            ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
+          ]
+        : [
+            ...lg(20), ...ic(20), 0x76, ...ic(3), 0x71, ...ls(22), // sc
+            ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
+          ]),
     ...(skipXY
       ? []
       : mode === 'hot'
         ? [...lg(20), ...ic(10), 0x76, ...ic(1023), 0x71, ...ic(ROCK_PACK_BIAS), 0x6b, ...ls(37)]
         : mode === 'proxy'
           ? [
-              // Branchless pure-f32 proxy X (fdt32 in local 57; handle up to 2 wraps for negative x0 + negative vx*dt!)
-              ...lg(35), 0x2a, 0x02, 0x00, ...lg(35), 0x2a, 0x02, 0x08, ...lg(57), 0x94, 0x92, ...ls(58),
+              // Load w2 = bp[8] (qvx16|qvy16) into local 27; exact f32 x0 from bp[0] + qvx16 * fdtScaled32 (57)
+              ...lg(35), 0x28, 0x02, 0x08, ...ls(27),
+              ...lg(35), 0x2a, 0x02, 0x00,
+              ...lg(27), ...ic(16), 0x74, ...ic(16), 0x75, 0xb2, ...lg(57), 0x94, 0x92, ...ls(58),
               // x = select(x + 500, x, x < -0.5); x = select(x - 500, x, x >= 499.5)
               ...lg(58), ...fc32(500.0), 0x92, ...lg(58), ...lg(58), ...fc32(-0.5), 0x5d, 0x1b, ...ls(58),
               ...lg(58), ...fc32(500.0), 0x93, ...lg(58), ...lg(58), ...fc32(499.5), 0x60, 0x1b, ...lt(58),
               ...fc32(-0.5), 0x5d, ...lg(58), ...fc32(499.5), 0x60, 0x72,
               0x04, 0x40,
                 ...lg(58), ...lg(58), ...fc32(0.5), 0x92, ...fc32(500.0), 0x95, 0x8e, ...fc32(500.0), 0x94, 0x93, ...ls(58),
+              0x0b,
+              // Exact f64 fallback if x32 is within 0.01px of wrap seam [-0.5, 499.5)
+              ...lg(58), ...fc32(-0.49), 0x5d, ...lg(58), ...fc32(499.49), 0x60, 0x72,
+              0x04, 0x40,
+                ...lg(19), ...ic(3), 0x74, ...ls(37),
+                ...lg(1), ...lg(37), 0x6a, 0x2b, 0x03, 0x00, ...lg(3), ...lg(37), 0x6a, 0x2b, 0x03, 0x00, ...lg(38), 0xa2, 0xa0, ...lt(39),
+                ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
+                0x05, ...lg(39), ...fc(499.5), 0x66, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa1, ...ls(39), 0x0b, 0x0b,
+                ...lg(39), ...fc(-0.5), 0x63, ...lg(39), ...fc(499.5), 0x66, 0x72,
+                0x04, 0x40, ...lg(39), ...lg(39), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9d, ...fc(500.0), 0xa2, 0xa1, ...ls(39), 0x0b,
+                ...lg(39), 0xb6, ...ls(58),
               0x0b,
               ...lg(58), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ic(128), 0x6b, ...ls(37), // approx ix in 37
             ]
@@ -2255,15 +2310,28 @@ function buildPhase1BBlock(fnBase) {
             ? [...lg(20), ...ic(1023), 0x71, ...ic(ROCK_PACK_BIAS), 0x6b, ...ls(21)]
             : mode === 'proxy'
               ? [
-                  // Branchless pure-f32 proxy Y (exact modulo wrap when y - sz still out of [-0.5, 399.5))
+                  // Branchless pure-f32 proxy Y (w2 in local 27, y0 from bp[4], exact modulo wrap when y - sz still out of [-0.5, 399.5))
                   ...lg(23), 0xb2, ...ls(60), // sz32 in 60
-                  ...lg(35), 0x2a, 0x02, 0x04, ...lg(35), 0x2a, 0x02, 0x0c, ...lg(57), 0x94, 0x93, ...lt(59),
+                  ...lg(35), 0x2a, 0x02, 0x04,
+                  ...lg(27), ...ic(16), 0x75, 0xb2, ...lg(57), 0x94, 0x93, ...lt(59),
                   ...lg(60), 0x93, ...ls(61), // y - sz
                   ...lg(59), ...fc32(400.0), 0x92, ...lg(59), ...lg(61), ...fc32(-0.5), 0x5d, 0x1b, ...ls(59),
                   ...lg(59), ...fc32(400.0), 0x93, ...lg(59), ...lg(61), ...fc32(399.5), 0x60, 0x1b, ...lt(59),
                   ...lg(60), 0x93, ...lt(61), ...fc32(-0.5), 0x5d, ...lg(61), ...fc32(399.5), 0x60, 0x72,
                   0x04, 0x40,
                     ...lg(59), ...lg(61), ...fc32(0.5), 0x92, ...fc32(400.0), 0x95, 0x8e, ...fc32(400.0), 0x94, 0x93, ...ls(59),
+                  0x0b,
+                  // Exact f64 fallback if y32 - sz32 is within 0.01px of wrap seam [-0.5, 399.5)
+                  ...lg(59), ...lg(60), 0x93, ...lt(61), ...fc32(-0.49), 0x5d, ...lg(61), ...fc32(399.49), 0x60, 0x72,
+                  0x04, 0x40,
+                    ...lg(23), 0xb7, ...ls(41),
+                    ...lg(19), ...ic(3), 0x74, ...ls(21),
+                    ...lg(2), ...lg(21), 0x6a, 0x2b, 0x03, 0x00, ...lg(4), ...lg(21), 0x6a, 0x2b, 0x03, 0x00, ...lg(38), 0xa2, 0xa1, ...lt(40),
+                    ...lg(41), 0xa1, ...lt(42), ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(40), ...fc(400.0), 0xa0, ...ls(40),
+                    0x05, ...lg(42), ...fc(399.5), 0x66, 0x04, 0x40, ...lg(40), ...fc(400.0), 0xa1, ...ls(40), 0x0b, 0x0b,
+                    ...lg(40), ...lg(41), 0xa1, ...lt(42), ...fc(-0.5), 0x63, ...lg(42), ...fc(399.5), 0x66, 0x72,
+                    0x04, 0x40, ...lg(40), ...lg(42), ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9d, ...fc(400.0), 0xa2, 0xa1, ...ls(40), 0x0b,
+                    ...lg(40), 0xb6, ...ls(59),
                   0x0b,
                   ...lg(59), ...fc32(128.5), 0x92, 0xfc, 0x00, ...ic(128), 0x6b, ...ls(21), // approx iy in 21
                 ]
@@ -2301,9 +2369,11 @@ function buildPhase1BBlock(fnBase) {
           ...ic(2), ...lg(35), 0x74, ...ic(1), 0x6b, ...ic(1), ...lg(25), 0x74, ...ic(1), 0x6b, 0x73,
           ...(mode === 'proxy' ? [...lg(7), 0x28, 0x02, 0xd8, 0x01] : [...lg(33)]), 0x71,
           0x04, 0x40,
-            ...(mode === 'hot'
-              ? [...lg(20), ...ic(22), 0x76, ...ic(31), 0x71, ...ls(20)]
-              : [...lg(20), ...ic(22), 0x76, ...ic(31), 0x71, ...lg(20), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(8), 0x6c, 0x6a, ...ic(31), 0x71, ...ls(20)]), // f0 in 20
+            ...(mode === 'proxy'
+              ? [...lg(0), ...lg(19), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(20), ...ic(22), 0x76, ...ic(31), 0x71, ...lg(20), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(8), 0x6c, 0x6a, ...ic(31), 0x71, ...ls(20)]
+              : mode === 'hot'
+                ? [...lg(20), ...ic(22), 0x76, ...ic(31), 0x71, ...ls(20)]
+                : [...lg(20), ...ic(22), 0x76, ...ic(31), 0x71, ...lg(20), ...ic(27), 0x76, ...ic(3), 0x71, ...ic(1), 0x6b, ...lg(8), 0x6c, 0x6a, ...ic(31), 0x71, ...ls(20)]), // f0 in 20
             // Loop ty = ty0..ty1; if (queryMask[ty] & colBits) blit active tiles in row ty
             0x02, 0x40, 0x03, 0x40,
               ...lg(25), ...lg(35), 0x4a, 0x0d, 1,
@@ -2346,9 +2416,9 @@ function buildPhase1BBlock(fnBase) {
                       ] : [...ic(1)]),
                       0x04, 0x40,
                         ...(mode === 'proxy' ? [
-                          // Exact f64 guard for X (only if frac(x32+0.5) near 0/1 -> <0.4% of ~1% = 0.004% of rocks!)
+                          // Exact f64 guard for X (only if frac(x32+0.5) near 0/1 within qvx16*dt tolerance <= 0.004px)
                           ...lg(58), ...fc32(0.5), 0x92, ...lt(61), ...lg(61), 0x8e, 0x93, ...lt(61),
-                          ...fc32(0.002), 0x5d, ...lg(61), ...fc32(0.998), 0x5e, 0x72,
+                          ...fc32(0.005), 0x5d, ...lg(61), ...fc32(0.995), 0x5e, 0x72,
                           0x04, 0x40,
                             ...lg(19), ...ic(3), 0x74, ...ls(37),
                             ...lg(1), ...lg(37), 0x6a, 0x2b, 0x03, 0x00, ...lg(3), ...lg(37), 0x6a, 0x2b, 0x03, 0x00, ...lg(38), 0xa2, 0xa0, ...lt(39),
@@ -2361,7 +2431,7 @@ function buildPhase1BBlock(fnBase) {
                           0x0b,
                           // Exact f64 guard for Y
                           ...lg(59), ...fc32(0.5), 0x92, ...lt(61), ...lg(61), 0x8e, 0x93, ...lt(61),
-                          ...fc32(0.002), 0x5d, ...lg(61), ...fc32(0.998), 0x5e, 0x72,
+                          ...fc32(0.005), 0x5d, ...lg(61), ...fc32(0.995), 0x5e, 0x72,
                           0x04, 0x40,
                             ...lg(23), 0xb7, ...ls(41),
                             ...lg(19), ...ic(3), 0x74, ...ls(21),
@@ -2426,8 +2496,8 @@ function buildPhase1BBlock(fnBase) {
       0x0b,
       ...lg(7), ...lg(25), 0x36, 0x02, 0x8c, 0x01,
       ...emitBuildUnionCells(),
-      // Init fdt32 in local 57 and f32x4/i32x4 constants in locals 43..51 for Phase 1B 4-wide proxy sweep
-      ...lg(8), 0xb2, ...lt(57), 0xfd, 0x13, ...ls(43),
+      // Init fdtScaled32 (dt / 4096.0) in local 57 and f32x4/i32x4 constants in locals 43..51 for Phase 1B 4-wide proxy sweep
+      ...lg(8), 0xb2, ...fc32(1 / 4096), 0x94, ...lt(57), 0xfd, 0x13, ...ls(43),
       ...fc32(500.0), 0xfd, 0x13, ...ls(44),
       ...fc32(400.0), 0xfd, 0x13, ...ls(45),
       ...fc32(-0.5), 0xfd, 0x13, ...ls(46),
@@ -2480,10 +2550,10 @@ function buildPhase1BBlock(fnBase) {
           ...lg(7), 0x28, 0x02, 0x70, ...lt(25), ...ic(0), 0x47, // bucketProxyPtr (metaPtr[28] = 0x70)
           0x04, 0x40,
             // Backward pointer sweep (outermost -> innermost so inner rocks skip slabBest/fb writes!):
-            // bpStart = bpPtr + s0*24 (in metaPtr[42] = 0xa8), bp = bpPtr + (s1 - 1)*24 (in 18)
-            ...lg(7), ...lg(25), ...lg(36), ...ic(24), 0x6c, 0x6a, 0x36, 0x02, 0xa8, 0x01,
-            ...lg(25), ...lg(18), ...ic(1), 0x6b, ...ic(24), 0x6c, 0x6a, ...ls(18), // bp cursor in 18
-            // 4-wide f32x4 SIMD sweep while bp - 72 >= bpStart
+            // bpStart = bpPtr + s0*16 (in metaPtr[42] = 0xa8), bp = bpPtr + (s1 - 1)*16 (in 18)
+            ...lg(7), ...lg(25), ...lg(36), ...ic(4), 0x74, 0x6a, 0x36, 0x02, 0xa8, 0x01,
+            ...lg(25), ...lg(18), ...ic(1), 0x6b, ...ic(4), 0x74, 0x6a, ...ls(18), // bp cursor in 18
+            // 4-wide f32x4 SIMD sweep while bp - 48 >= bpStart (16B entries: [w0, w1, w2, w3])
             ...(() => {
               const shufI32 = (i0, i1, i2, i3) => [
                 0xfd, 0x0d,
@@ -2494,22 +2564,24 @@ function buildPhase1BBlock(fnBase) {
               ];
               return [
                 0x02, 0x40, 0x03, 0x40,
-                  ...lg(18), ...ic(72), 0x6b, ...lt(35), ...lg(7), 0x28, 0x02, 0xa8, 0x01, 0x48, 0x0d, 1,
-                  // Load 4 x [x0, y0, vx, vy] and 4x4 transpose -> 55=vx0, 53=vy0, 56=vvx, 54=vvy
+                  ...lg(18), ...ic(48), 0x6b, ...lt(35), ...lg(7), 0x28, 0x02, 0xa8, 0x01, 0x48, 0x0d, 1,
+                  // Load 4 x 16B [w0, w1, w2, w3] and 4x4 transpose -> 55=w0_4, 53=w1_4, 56=w2_4, 54=w3_4
                   ...lg(35), 0xfd, 0x00, 0x02, 0, ...ls(52),
-                  ...lg(35), 0xfd, 0x00, 0x02, 24, ...ls(53),
-                  ...lg(35), 0xfd, 0x00, 0x02, 48, ...ls(54),
-                  ...lg(35), 0xfd, 0x00, 0x02, 72, ...ls(55),
+                  ...lg(35), 0xfd, 0x00, 0x02, 16, ...ls(53),
+                  ...lg(35), 0xfd, 0x00, 0x02, 32, ...ls(54),
+                  ...lg(35), 0xfd, 0x00, 0x02, 48, ...ls(55),
                   ...lg(52), ...lg(53), ...shufI32(0, 1, 4, 5), ...ls(56), // t0
                   ...lg(52), ...lg(53), ...shufI32(2, 3, 6, 7), ...ls(52), // t2
                   ...lg(54), ...lg(55), ...shufI32(0, 1, 4, 5), ...ls(53), // t1
                   ...lg(54), ...lg(55), ...shufI32(2, 3, 6, 7), ...ls(54), // t3
-                  ...lg(56), ...lg(53), ...shufI32(0, 2, 4, 6), ...ls(55), // vx0
-                  ...lg(56), ...lg(53), ...shufI32(1, 3, 5, 7), ...ls(53), // vy0
-                  ...lg(52), ...lg(54), ...shufI32(0, 2, 4, 6), ...ls(56), // vvx
-                  ...lg(52), ...lg(54), ...shufI32(1, 3, 5, 7), ...ls(54), // vvy
-                  // x4 = vx0 + vvx * fdt32 -> 52; wrap [-0.5, 499.5)
-                  ...lg(55), ...lg(56), ...lg(43), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, ...ls(52),
+                  ...lg(56), ...lg(53), ...shufI32(0, 2, 4, 6), ...ls(55), // w0_4
+                  ...lg(56), ...lg(53), ...shufI32(1, 3, 5, 7), ...ls(53), // w1_4
+                  ...lg(52), ...lg(54), ...shufI32(0, 2, 4, 6), ...ls(56), // w2_4
+                  ...lg(52), ...lg(54), ...shufI32(1, 3, 5, 7), ...ls(54), // w3_4
+                  // x4 = x0_4 + f32x4((w2_4 << 16) >> 16) * fdtScaled32 -> 52; wrap [-0.5, 499.5)
+                  ...lg(55),
+                  ...lg(56), ...ic(16), 0xfd, 0xab, 0x01, ...ic(16), 0xfd, 0xac, 0x01, 0xfd, 0xfa, 0x01,
+                  ...lg(43), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, ...ls(52),
                   ...lg(52), ...lg(44), 0xfd, 0xe4, 0x01, ...lg(52), ...lg(52), ...lg(46), 0xfd, 0x43, 0xfd, 0x52, ...ls(52),
                   ...lg(52), ...lg(44), 0xfd, 0xe5, 0x01, ...lg(52), ...lg(52), ...lg(47), 0xfd, 0x46, 0xfd, 0x52, ...lt(52),
                   ...lg(46), 0xfd, 0x43, ...lg(52), ...lg(47), 0xfd, 0x46, 0xfd, 0x50, 0xfd, 0xa4, 0x01,
@@ -2517,53 +2589,58 @@ function buildPhase1BBlock(fnBase) {
                     ...lg(52), ...lg(52), ...lg(50), 0xfd, 0xe4, 0x01, ...lg(44), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
                     ...lg(44), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(52),
                   0x0b,
-                  // ix4 -> 55
-                  ...lg(52), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(55),
-                  // Coarse X check vs [0..500) & unionBox[cell] X (ub0=metaPtr[51], ub1=metaPtr[52])
-                  ...lg(55), ...ic(64), 0xfd, 0x11, 0xfd, 0xae, 0x01, ...lt(56),
-                  ...vc32(0, 0, 0, 0), 0xfd, 0x3f,
-                  ...lg(55), ...ic(501), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
-                  ...lg(56), ...lg(7), 0x28, 0x02, 0xcc, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3f, 0xfd, 0x4e,
-                  ...lg(55), ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01, ...lg(7), 0x28, 0x02, 0xd0, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3d, 0xfd, 0x4e,
-                  0xfd, 0xa4, 0x01,
+                  // ix4 -> 53 (y0_4 -> 55 before overwriting 53!)
+                  ...lg(53), ...ls(55),
+                  ...lg(52), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(53),
+                  // seamX_mask in local 35: abs(x4 - 249.5) >= 249.99 <=> x4 <= -0.49 || x4 >= 499.49
+                  ...lg(52), ...fc32(249.5), 0xfd, 0x13, 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01,
+                  ...fc32(249.99), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...ls(35),
+                  // Coarse X check vs [0..500) & unionBox[cell] X (ub0=metaPtr[51], ub1=metaPtr[52]) | seamX_mask
+                  ...lg(53), ...ic(64), 0xfd, 0x11, 0xfd, 0xae, 0x01, ...vc32(0, 0, 0, 0), 0xfd, 0x3f,
+                  ...lg(53), ...ic(501), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
+                  ...lg(53), ...ic(64), 0xfd, 0x11, 0xfd, 0xae, 0x01, ...lg(7), 0x28, 0x02, 0xcc, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3f, 0xfd, 0x4e,
+                  ...lg(53), ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01, ...lg(7), 0x28, 0x02, 0xd0, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3d, 0xfd, 0x4e,
+                  0xfd, 0xa4, 0x01, ...lg(35), 0x72,
                   0x04, 0x40,
-                    // y4 = vy0 - vvy * fdt32 -> 53; load vp -> vsz -> 56
-                    ...lg(53), ...lg(54), ...lg(43), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(53),
-                    ...lg(35), ...vc32(0, 0, 0, 0), 0xfd, 0x56, 0x02, 16, 0, ...ls(54),
-                    ...lg(35), ...lg(54), 0xfd, 0x56, 0x02, 40, 1, ...ls(54),
-                    ...lg(35), ...lg(54), 0xfd, 0x56, 0x02, 64, 2, ...ls(54),
-                    ...lg(35), ...lg(54), 0xfd, 0x56, 0x02, 88, 3,
-                    ...ic(20), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e, ...ls(54),
-                    ...vc32(0x40302018, 0, 0, 0), ...lg(54), 0xfd, 0x0e, ...ic(255), 0xfd, 0x11, 0xfd, 0x4e, ...ls(56), // vsz in 56
+                    // y4 = y0_4 (55) - f32x4(w2_4 >> 16) * fdtScaled32 -> 55; vsz -> 56; vszF32 -> 54
+                    ...lg(55),
+                    ...lg(56), ...ic(16), 0xfd, 0xac, 0x01, 0xfd, 0xfa, 0x01,
+                    ...lg(43), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(55),
+                    ...vc32(0x40302018, 0, 0, 0),
+                    ...lg(54), ...ic(25), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e,
+                    0xfd, 0x0e, ...ic(255), 0xfd, 0x11, 0xfd, 0x4e, ...ls(56), // vsz in 56
                     ...lg(56), 0xfd, 0xfa, 0x01, ...ls(54), // vszF32 in 54
-                    // Wrap y4 (53) against y4 - vszF32 (54) in [-0.5, 399.5)
-                    ...lg(53), ...lg(45), 0xfd, 0xe4, 0x01, ...lg(53), ...lg(53), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(46), 0xfd, 0x43, 0xfd, 0x52, ...ls(53),
-                    ...lg(53), ...lg(45), 0xfd, 0xe5, 0x01, ...lg(53), ...lg(53), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(51), 0xfd, 0x46, 0xfd, 0x52, ...ls(53),
-                    ...lg(53), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(46), 0xfd, 0x43,
-                    ...lg(53), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(51), 0xfd, 0x46, 0xfd, 0x50, 0xfd, 0xa4, 0x01,
+                    // Wrap y4 (55) against y4 - vszF32 (54) in [-0.5, 399.5)
+                    ...lg(55), ...lg(45), 0xfd, 0xe4, 0x01, ...lg(55), ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(46), 0xfd, 0x43, 0xfd, 0x52, ...ls(55),
+                    ...lg(55), ...lg(45), 0xfd, 0xe5, 0x01, ...lg(55), ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(51), 0xfd, 0x46, 0xfd, 0x52, ...ls(55),
+                    ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(46), 0xfd, 0x43,
+                    ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(51), 0xfd, 0x46, 0xfd, 0x50, 0xfd, 0xa4, 0x01,
                     0x04, 0x40,
-                      ...lg(53), ...lg(53), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(50), 0xfd, 0xe4, 0x01, ...lg(45), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
-                      ...lg(45), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(53),
+                      ...lg(55), ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...lg(50), 0xfd, 0xe4, 0x01, ...lg(45), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
+                      ...lg(45), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(55),
                     0x0b,
+                    // seam_mask = seamX_mask | (abs((y4 - vszF32) - 199.5) >= 199.99) before iy4 overwrites 54
+                    ...lg(55), ...lg(54), 0xfd, 0xe5, 0x01, ...fc32(199.5), 0xfd, 0x13, 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01,
+                    ...fc32(199.99), 0xfd, 0x13, 0xfd, 0x46, 0xfd, 0xa4, 0x01, ...lg(35), 0x72, ...ls(35),
                     // iy4 -> 54
-                    ...lg(53), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(54),
-                    // Exact X & Y check vs [0..500), [-1..400), unionBox[cell] -> hitMask4 in metaPtr[53] (0xd4 0x01)
+                    ...lg(55), ...lg(48), 0xfd, 0xe4, 0x01, 0xfd, 0xf8, 0x01, ...lg(49), 0xfd, 0xb1, 0x01, ...ls(54),
+                    // Exact X & Y check vs [0..500), [-1..400), unionBox[cell] | seam_mask -> hitMask4 in metaPtr[53] (0xd4 0x01)
                     ...lg(7),
                     ...lg(54), ...ic(-1), 0xfd, 0x11, 0xfd, 0x3f,
                     ...lg(54), ...ic(1), 0xfd, 0x11, 0xfd, 0xae, 0x01, ...lg(7), 0x28, 0x02, 0xcc, 0x01, ...ic(16), 0x76, 0xfd, 0x11, 0xfd, 0x3f, 0xfd, 0x4e,
                     ...lg(54), ...lg(56), 0xfd, 0xb1, 0x01, ...ic(400), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
                     ...lg(54), ...lg(56), 0xfd, 0xb1, 0x01, ...lg(7), 0x28, 0x02, 0xd0, 0x01, ...ic(16), 0x76, 0xfd, 0x11, 0xfd, 0x3d, 0xfd, 0x4e,
-                    ...lg(55), ...lg(56), 0xfd, 0xae, 0x01, ...lt(56),
+                    ...lg(53), ...lg(56), 0xfd, 0xae, 0x01, ...lt(56),
                     ...vc32(0, 0, 0, 0), 0xfd, 0x3f, 0xfd, 0x4e,
                     ...lg(56), ...lg(7), 0x28, 0x02, 0xcc, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3f, 0xfd, 0x4e,
-                    ...lg(55), ...ic(501), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
-                    ...lg(55), ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01, ...lg(7), 0x28, 0x02, 0xd0, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3d, 0xfd, 0x4e,
-                    0xfd, 0xa4, 0x01, 0x36, 0x02, 0xd4, 0x01,
+                    ...lg(53), ...ic(501), 0xfd, 0x11, 0xfd, 0x39, 0xfd, 0x4e,
+                    ...lg(53), ...ic(1), 0xfd, 0x11, 0xfd, 0xb1, 0x01, ...lg(7), 0x28, 0x02, 0xd0, 0x01, ...ic(0xffff), 0x71, 0xfd, 0x11, 0xfd, 0x3d, 0xfd, 0x4e,
+                    0xfd, 0xa4, 0x01, ...lg(35), 0x72, 0x36, 0x02, 0xd4, 0x01,
                     ...lg(7), 0x28, 0x02, 0xd4, 0x01,
                     0x04, 0x40,
                       ...lg(7), ...lg(52), 0xfd, 0x0b, 0x02, 0x80, 0x02,
-                      ...lg(7), ...lg(53), 0xfd, 0x0b, 0x02, 0x90, 0x02,
-                      ...lg(7), ...lg(55), 0xfd, 0x0b, 0x02, 0xa0, 0x02,
+                      ...lg(7), ...lg(55), 0xfd, 0x0b, 0x02, 0x90, 0x02,
+                      ...lg(7), ...lg(53), 0xfd, 0x0b, 0x02, 0xa0, 0x02,
                       ...lg(7), ...lg(54), 0xfd, 0x0b, 0x02, 0xb0, 0x02,
                       0x02, 0x40, 0x03, 0x40,
                         ...lg(7), 0x28, 0x02, 0xd4, 0x01, ...lt(35), 0x45, 0x0d, 1,
@@ -2574,27 +2651,51 @@ function buildPhase1BBlock(fnBase) {
                         ...lg(35), 0x2a, 0x02, 0x90, 0x02, ...ls(59), // y32
                         ...lg(35), 0x28, 0x02, 0xa0, 0x02, ...ls(37), // ix
                         ...lg(35), 0x28, 0x02, 0xb0, 0x02, ...ls(21), // iy
-                        ...lg(18), ...ic(3), ...lg(36), 0x6b, ...ic(24), 0x6c, 0x6b, ...ls(35), // bp_k
-                        ...lg(35), 0x28, 0x02, 0x10, ...ls(20), // p
-                        ...lg(35), 0x28, 0x02, 0x14, ...ls(19), // rIdx
-                        ...lg(20), ...ic(20), 0x76, ...ic(3), 0x71, ...ls(22), // sc
+                        ...lg(18), ...ic(3), ...lg(36), 0x6b, ...ic(16), 0x6c, 0x6b, ...ls(35), // bp_k
+                        ...lg(35), 0x28, 0x02, 0x0c, ...ls(20), // w3
+                        ...lg(20), ...ic(0x01ffffff), 0x71, ...ls(19), // rIdx
+                        ...lg(20), ...ic(25), 0x76, ...ic(3), 0x71, ...ls(22), // sc
                         ...ic(0x40302018), ...lg(22), ...ic(3), 0x74, 0x76, ...ic(255), 0x71, ...ls(23), // sz
+                        // Exact f64 X/Y fallback if lane entered near wrap seam
+                        ...lg(58), ...fc32(-0.49), 0x5d, ...lg(58), ...fc32(499.49), 0x60, 0x72,
+                        0x04, 0x40,
+                          ...lg(19), ...ic(3), 0x74, ...ls(35),
+                          ...lg(1), ...lg(35), 0x6a, 0x2b, 0x03, 0x00, ...lg(3), ...lg(35), 0x6a, 0x2b, 0x03, 0x00, ...lg(38), 0xa2, 0xa0, ...lt(39),
+                          ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa0, ...ls(39),
+                          0x05, ...lg(39), ...fc(499.5), 0x66, 0x04, 0x40, ...lg(39), ...fc(500.0), 0xa1, ...ls(39), 0x0b, 0x0b,
+                          ...lg(39), ...fc(-0.5), 0x63, ...lg(39), ...fc(499.5), 0x66, 0x72,
+                          0x04, 0x40, ...lg(39), ...lg(39), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9d, ...fc(500.0), 0xa2, 0xa1, ...ls(39), 0x0b,
+                          ...lg(39), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(128), 0x6b, ...ls(37),
+                          ...lg(39), 0xb6, ...ls(58),
+                        0x0b,
+                        ...lg(59), ...lg(23), 0xb2, 0x93, ...lt(61), ...fc32(-0.49), 0x5d, ...lg(61), ...fc32(399.49), 0x60, 0x72,
+                        0x04, 0x40,
+                          ...lg(23), 0xb7, ...ls(41),
+                          ...lg(19), ...ic(3), 0x74, ...ls(35),
+                          ...lg(2), ...lg(35), 0x6a, 0x2b, 0x03, 0x00, ...lg(4), ...lg(35), 0x6a, 0x2b, 0x03, 0x00, ...lg(38), 0xa2, 0xa1, ...lt(40),
+                          ...lg(41), 0xa1, ...lt(42), ...fc(-0.5), 0x63, 0x04, 0x40, ...lg(40), ...fc(400.0), 0xa0, ...ls(40),
+                          0x05, ...lg(42), ...fc(399.5), 0x66, 0x04, 0x40, ...lg(40), ...fc(400.0), 0xa1, ...ls(40), 0x0b, 0x0b,
+                          ...lg(40), ...lg(41), 0xa1, ...lt(42), ...fc(-0.5), 0x63, ...lg(42), ...fc(399.5), 0x66, 0x72,
+                          0x04, 0x40, ...lg(40), ...lg(42), ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9d, ...fc(400.0), 0xa2, 0xa1, ...ls(40), 0x0b,
+                          ...lg(40), ...fc(128.5), 0xa0, 0xfc, 0x02, ...ic(128), 0x6b, ...ls(21),
+                          ...lg(40), 0xb6, ...ls(59),
+                        0x0b,
                         ...emitCheckAndBlitRock('proxy', true),
                         0x0c, 0,
                       0x0b, 0x0b,
                     0x0b,
                   0x0b,
-                  ...lg(18), ...ic(96), 0x6b, ...ls(18), 0x0c, 0,
+                  ...lg(18), ...ic(64), 0x6b, ...ls(18), 0x0c, 0,
                 0x0b, 0x0b,
               ];
             })(),
             0x02, 0x40, 0x03, 0x40,
               ...lg(18), ...lg(7), 0x28, 0x02, 0xa8, 0x01, 0x48, 0x0d, 1,
               ...lg(18), ...ls(35), // bp in 35
-              ...lg(18), 0x28, 0x02, 0x10, ...ls(20), // p in 20
-              ...lg(18), 0x28, 0x02, 0x14, ...ls(19), // rIdx in 19
+              ...lg(18), 0x28, 0x02, 0x0c, ...ls(20), // w3 in 20
+              ...lg(20), ...ic(0x01ffffff), 0x71, ...ls(19), // rIdx in 19
               ...emitCheckAndBlitRock('proxy'),
-              ...lg(18), ...ic(24), 0x6b, ...ls(18), 0x0c, 0,
+              ...lg(18), ...ic(16), 0x6b, ...ls(18), 0x0c, 0,
             0x0b, 0x0b,
           0x05,
             ...lg(7), ...lg(36), 0x36, 0x02, 0xa8, 0x01,

@@ -62,7 +62,7 @@ import {
   queryEpochFirstHit,
   shouldCompactRocks,
 } from '../src/spatial_ballistics.js';
-import { isWasmSimdEnabled, setWasmSimdEnabled } from '../src/wasm_simd.js';
+import { allocRockPoolMemory, isWasmSimdEnabled, setWasmSimdEnabled } from '../src/wasm_simd.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let cachedAssets = null;
@@ -2933,6 +2933,160 @@ test('Wave F1: cellSlabMask, dynamic uncovered-bbox re-cull, tx=31/y=0/ty=24 edg
         }
         assert.equal(diff, 0, `Wave ${wave} ${clearRight ? 'TrueVoid' : 'BlastHoles'} tick ${tick}: ${diff} px diff`);
         assert.equal(eWasm.fb._uncovered, eJs.fb._uncovered, `Wave ${wave} tick ${tick}: _uncovered parity`);
+      }
+    }
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
+});
+
+test('Wave F2: compact 16B bucketProxy (24M cap), zero persistent subCellOf, 64KB-aligned 1.5x growth & wrap-seam/spawn-band parity', async () => {
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  const makePrng = (seed = 0x517cc1b7) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  try {
+    setWasmSimdEnabled(true);
+
+    // 1) Compact 16B bucketProxy + zero persistent subCellOf + lifted >= 20M cap (24 Mi = 25,165,824)
+    {
+      const p = new RockPool(4096);
+      assert.ok(p._wasmEpoch, 'WASM epoch initialized');
+      assert.equal(p._wasmEpoch.bucketProxy.length, 4096 * 4, 'bucketProxy must be 16 B/rock (4 x u32)');
+      assert.equal(p._wasmEpoch.subCellOf, undefined, 'WASM epoch must not retain persistent subCellOf');
+      const ep = buildCpuEpochState(p, false);
+      assert.equal(ep.subCellOf.length, 0, 'epoch.subCellOf must remain 0 bytes on WASM Tile32 path');
+
+      const m10 = allocRockPoolMemory(10_000_000);
+      assert.ok(m10 && m10.epochOffsets.bucketProxy > 0, '10M rocks keep compact bucketProxy');
+      assert.equal(m10.epochOffsets.subCellOf, undefined, '10M alloc omits subCellOf');
+      assert.ok(m10.memory.buffer.byteLength < 560 * 1024 * 1024, `10M WASM memory ${m10.memory.buffer.byteLength} < 560 MB`);
+
+      const m24 = allocRockPoolMemory(25_165_824);
+      assert.ok(m24 && m24.epochOffsets.bucketProxy > 0, '24 Mi (25,165,824) rocks retain 16B bucketProxy above 12M cap');
+      assert.ok(m24.memory.buffer.byteLength < 1500 * 1024 * 1024, '24 Mi WASM memory stays well below 2 GiB');
+    }
+
+    // 2) RockPool._ensureCapacity() uses 64 KiB-page (16,384-rock) aligned 1.5x growth above 2M rocks
+    {
+      const p = new RockPool(2_097_152);
+      assert.equal(p.capacity, 2_097_152);
+      p._ensureCapacity(2_097_153);
+      assert.equal(p.capacity, 3_145_728, '2M -> 3M exact 1.5x 16,384-rock aligned');
+      assert.equal(p.capacity & 16383, 0, 'capacity aligned to 16,384-rock page boundary');
+      p._ensureCapacity(3_145_729);
+      assert.equal(p.capacity, 4_718_592, '3M -> 4.5M exact 1.5x 16,384-rock aligned');
+      assert.equal(p.capacity & 16383, 0, 'capacity aligned to 16,384-rock page boundary');
+    }
+
+    // 3) Mid-epoch _reallocate() crossing proxy & 16B sync + spawn-band, wrap-seam, tiny & extreme velocities parity
+    {
+      const p = new RockPool(8192);
+      const rnd = makePrng(0x20261215);
+      // Fill >= 8192 rocks across spawn band [-64, 564] x [-64, 464] with mixed 4-wide SIMD & scalar tail groups
+      for (let i = 0; i < 8100; i++) {
+        const sz = [24, 32, 48, 64][i & 3];
+        const x = -64 + rnd() * 628;
+        const y = -64 + rnd() * 528;
+        const vx = i % 41 === 0 ? (rnd() - 0.5) * 1e-4 : (i % 53 === 0 ? (rnd() - 0.5) * 28 : (rnd() - 0.5) * 3.8);
+        const vy = i % 41 === 0 ? (rnd() - 0.5) * 1e-4 : (i % 53 === 0 ? (rnd() - 0.5) * 28 : (rnd() - 0.5) * 3.8);
+        p.add(sz, x, y, vx, vy, (i & 31) + 1, i % 5 === 0 ? 1 : 0, false);
+      }
+      // Deliberate wrap-seam stress rocks inside 4-wide SIMD groups (x in [-0.5, -0.45) / [499.45, 499.5), y-sz same)
+      const seamCases = [
+        [32, -0.49, 120.2, 0.002, 0.0],
+        [48, -0.451, 200.4, 0.001, -0.001],
+        [24, 499.48, 80.1, -0.002, 0.0],
+        [64, 499.452, 310.7, -0.001, 0.002],
+        [32, 120.0, 31.51, 0.0, 0.002],
+        [48, 220.0, 47.54, 0.001, 0.001],
+        [24, 320.0, 423.48, 0.0, -0.002],
+        [64, 410.0, 463.452, -0.001, -0.001],
+      ];
+      for (let k = 0; k < seamCases.length; k++) {
+        const [sz, x, y, vx, vy] = seamCases[k];
+        p.add(sz, x, y, vx, vy, ((k * 3) & 31) + 1, 0, false);
+      }
+
+      const ep = buildCpuEpochState(p, false);
+      assert.equal(ep.bucketProxy.length, 8192 * 4);
+      // Force mid-epoch reallocation 8192 -> 12288+ (1.5x)
+      for (let extra = 0; extra < 120; extra++) {
+        const sz = [24, 32, 48, 64][extra & 3];
+        p.add(sz, rnd() * 500, rnd() * 400, (rnd() - 0.5) * 4, (rnd() - 0.5) * 4, (extra & 31) + 1, 0, false);
+      }
+      assert.ok(p.capacity > 8192, 'mid-epoch reallocation grew capacity');
+
+      const fbWasm = new IndexedFramebuffer(assets.palette);
+      const fbJs = new IndexedFramebuffer(assets.palette);
+      const hitsWasm = [];
+      const hitsJs = [];
+      for (const dt of [0, 1, 5, 11, 16]) {
+        ep.dt = dt;
+        setWasmSimdEnabled(true);
+        fbWasm.clear();
+        fbWasm.beginOccludedBatch();
+        fbWasm.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        const fW0 = queryEpochFirstHit(p, ep, dt, 498, 200, 14, false);
+        const fW1 = queryEpochFirstHit(p, ep, dt, 2, 120, 14, true);
+        hitsWasm.length = 0;
+        queryEpochAllHits(p, ep, dt, 250, 200, 24, hitsWasm);
+
+        setWasmSimdEnabled(false);
+        fbJs.clear();
+        fbJs.beginOccludedBatch();
+        fbJs.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        const fJ0 = queryEpochFirstHit(p, ep, dt, 498, 200, 14, false);
+        const fJ1 = queryEpochFirstHit(p, ep, dt, 2, 120, 14, true);
+        hitsJs.length = 0;
+        queryEpochAllHits(p, ep, dt, 250, 200, 24, hitsJs);
+
+        let diff = 0;
+        for (let i = 0; i < fbWasm.indices.length; i++) if (fbWasm.indices[i] !== fbJs.indices[i]) diff++;
+        assert.equal(diff, 0, `Wave F2 dt=${dt} pixel diff (${diff})`);
+        assert.equal(fbWasm._uncovered, fbJs._uncovered, `Wave F2 dt=${dt} _uncovered parity`);
+        assert.equal(fW0, fJ0, `Wave F2 dt=${dt} firstHit normal parity`);
+        assert.equal(fW1, fJ1, `Wave F2 dt=${dt} firstHit outermostFirst parity`);
+        assert.deepEqual(hitsWasm, hitsJs, `Wave F2 dt=${dt} allHits parity`);
+      }
+    }
+
+    // 4) Sparse 4-wide SIMD wrap-seam isolation: cover tx=0..30 or leave tx=31 uncovered so seamX4/seamY4 MUST trigger in 4-wide SIMD
+    {
+      const p = new RockPool(4200);
+      // 4100 tiny rocks packed at (200, 200) -> tx=12..14 covered; put seam rocks at index 0..7 so they sit in the FIRST 4-wide SIMD groups of their cell!
+      p.add(32, -0.495, 100.2, 0.002, 0.0, 7, 0, false);   // x + 0.002*dt crosses -0.5 -> wraps to 499.5!
+      p.add(32, 499.495, 150.4, -0.002, 0.0, 11, 0, false);// wraps near 499.5 / -0.5!
+      p.add(32, 100.2, 31.505, 0.0, 0.002, 13, 0, false);  // y - 32 crosses -0.5 -> wraps to 399.5!
+      p.add(32, 150.4, 431.495, 0.0, -0.002, 17, 0, false);// y - 32 near 399.5!
+      for (let i = 4; i < 4120; i++) {
+        p.add(24, 200 + (i % 64), 200 + ((i >>> 6) % 32), 0.1, 0.1, (i & 31) + 1, 0, false);
+      }
+      const ep = buildCpuEpochState(p, false);
+      const fbWasm = new IndexedFramebuffer(assets.palette);
+      const fbJs = new IndexedFramebuffer(assets.palette);
+      for (const dt of [0, 1, 3, 8, 16]) {
+        ep.dt = dt;
+        setWasmSimdEnabled(true);
+        fbWasm.clear();
+        fbWasm.beginOccludedBatch();
+        fbWasm.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        setWasmSimdEnabled(false);
+        fbJs.clear();
+        fbJs.beginOccludedBatch();
+        fbJs.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        let diff = 0;
+        for (let i = 0; i < fbWasm.indices.length; i++) if (fbWasm.indices[i] !== fbJs.indices[i]) diff++;
+        assert.equal(diff, 0, `Wave F2 sparse seam dt=${dt} pixel diff (${diff})`);
+        assert.equal(fbWasm._uncovered, fbJs._uncovered, `Wave F2 sparse seam dt=${dt} _uncovered parity`);
       }
     }
   } finally {
