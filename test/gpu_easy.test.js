@@ -39,6 +39,7 @@ import {
   SPAWN_WAVE_WGSL,
   STEP_BULLETS_U32_OFFSET,
   STEP_EASY_WGSL,
+  STEP_SHIP_VULN_U32_OFFSET,
   STEP_UNIFORM_BYTES,
   STEP_UNIFORM_HEADER_U32S,
   addCarrySafeScore,
@@ -53,11 +54,20 @@ import {
   sanitizeSyncTicks,
   writePackedRock8,
 } from '../mods/gpu-easy-shaders.js';
-import { STEP_UNIFORM_STRIDE, WebGPUEasyEngine, probeWebGPUAvailability } from '../mods/gpu-easy.js';
+import {
+  DESKTOP_MAX_BIND_BYTES,
+  MOBILE_MAX_BIND_BYTES,
+  STEP_UNIFORM_STRIDE,
+  WebGPUEasyEngine,
+  probeWebGPUAvailability,
+} from '../mods/gpu-easy.js';
 import {
   EASY_DEFAULT_SETTINGS,
   EASY_SETTINGS_STORAGE_KEY,
+  NON_EASY_GPU_MIN_WAVE,
   createEasyController,
+  hasExplicitGpuOptOut,
+  hasForceGpuQueryFlag,
   initEasyButtonMod,
   sanitizeEasySettings,
 } from '../mods/easy-button.js';
@@ -209,6 +219,7 @@ function makeMockGpuEngine() {
     ready: true,
     lost: false,
     active: false,
+    nonEasyMode: false,
     currentWave: 1,
     lastKnownRocksAlive: 0,
     rocks: [],
@@ -220,6 +231,10 @@ function makeMockGpuEngine() {
     onCounterSync: null,
     onWaveCleared: null,
     onDeviceLost: null,
+    onOutOfMemory: null,
+    setNonEasyMode(v) {
+      mock.nonEasyMode = Boolean(v);
+    },
     setSyncTicks(n) {
       syncTicks = sanitizeSyncTicks(n);
       scheduler.setIntervalTicks(syncTicks);
@@ -253,7 +268,7 @@ function makeMockGpuEngine() {
     renderFrame() {
       mock.renderCalls++;
     },
-    emitFakeSync({ deltaScore = 250n, k64 = 0, k48 = 0, k32 = 0, k24 = 1, bulletKills = 1, shieldKills = 0, bulletsHit = 1, rocksAlive = 5 } = {}) {
+    emitFakeSync({ deltaScore = 250n, k64 = 0, k48 = 0, k32 = 0, k24 = 1, bulletKills = 1, shieldKills = 0, bulletsHit = 1, rocksAlive = 5, shipHit = false } = {}) {
       mock.lastKnownRocksAlive = rocksAlive;
       const u32 = new Uint32Array(COUNTERS_U32);
       const lo = Number(deltaScore & 0xFFFFFFFFn) >>> 0;
@@ -267,6 +282,7 @@ function makeMockGpuEngine() {
       u32[6] = bulletKills;
       u32[7] = shieldKills;
       u32[8] = bulletsHit;
+      u32[10] = shipHit ? 1 : 0;
       u32[13] = rocksAlive;
       const folded = foldCounterBlock(u32);
       mock.onCounterSync?.(folded, mock.currentWave);
@@ -1103,7 +1119,7 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
   const makeEngine = async (isMobile) => {
     const writes = [];
     const mockDevice = {
-      limits: { maxStorageBufferBindingSize: 512 * 1024 * 1024 },
+      limits: { maxStorageBufferBindingSize: 2048 * 1024 * 1024 },
       lost: new Promise(() => {}),
       queue: {
         writeTexture() {},
@@ -1136,8 +1152,8 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
     const ok = await ge.init({
       supported: true,
       isMobile,
-      maxStorageBufferBindingSize: 512 * 1024 * 1024,
-      maxBufferSize: 512 * 1024 * 1024,
+      maxStorageBufferBindingSize: 2048 * 1024 * 1024,
+      maxBufferSize: 2048 * 1024 * 1024,
       adapter: { requestDevice: async () => mockDevice },
     });
     assert.equal(ok, true);
@@ -1154,8 +1170,8 @@ test('Regression: WebGPUEasyEngine clamps deviceBindLimit to mobile/desktop VRAM
     const desktop = await makeEngine(false);
     assert.equal(
       desktop.ge.maxRockCapacity,
-      Math.floor((256 * 1024 * 1024) / ROCK_STRIDE_BYTES),
-      'desktop maxRockCapacity must clamp 512 MiB device limit down to 256 MiB',
+      Math.floor((1536 * 1024 * 1024) / ROCK_STRIDE_BYTES),
+      'desktop maxRockCapacity must clamp 2 GiB device limit down to 1536 MiB (supporting Wave 10M+)',
     );
 
     // Verify uploadFromRocks preserves spin === 0 for both array rocks and RockPool!
@@ -4539,18 +4555,19 @@ test('Wave G3: WASM edge-rock spawn parity, wide dense CPU epoch horizon parity,
       sc.destroy();
       easy.destroy();
 
-      // Jump to Wave 500k on CPU first, then immediately engage EASY+GPU -> spawns on GPU instead of uploadFromRocks
+      // Jump to Wave 500k on CPU first (gpuWgsl=false), then enable GPU & engage EASY -> spawns on GPU instead of uploadFromRocks
       const mockGpu2 = makeMockGpuEngine();
       const eCpuFirst = new YaacEngine(assets, { instantTransitions: true });
       const easy2 = createEasyController({
         engine: eCpuFirst,
         gpuEngine: mockGpu2,
-        settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true },
+        settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: false },
         storage: null,
       });
       const sc2 = createUnboundedScoreController({ engine: eCpuFirst, storage: null });
       sc2.startAtWave(500_000);
       assert.equal(eCpuFirst.rocks.length, 1_250_015);
+      easy2.setSettings({ ...easy2.getSettings(), gpuWgsl: true });
       easy2.engage();
       assert.equal(easy2.isGpuActive(), true);
       assert.equal(mockGpu2.uploadCalls.length, 0, 'fresh CPU startAtWave jump must spawnWave on GPU without uploadFromRocks');
@@ -4563,4 +4580,298 @@ test('Wave G3: WASM edge-rock spawn parity, wide dense CPU epoch horizon parity,
   } finally {
     setWasmSimdEnabled(prevSimd);
   }
+});
+
+test('Wave G4: >256 MiB desktop cap (1536 MiB / ~201M rocks), mobile 96 MiB cap, OOM fallback & readBackRocks guard', async () => {
+  const assets = await getAssets();
+  assert.equal(DESKTOP_MAX_BIND_BYTES, 1536 * 1024 * 1024);
+  assert.equal(MOBILE_MAX_BIND_BYTES, 96 * 1024 * 1024);
+
+  const prevBuf = globalThis.GPUBufferUsage;
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevShd = globalThis.GPUShaderStage;
+  const prevMap = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_SRC: 4, COPY_DST: 8, INDIRECT: 16, MAP_READ: 32 };
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 };
+  globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  globalThis.GPUMapMode = { READ: 1 };
+
+  try {
+    let failLargeAlloc = false;
+    let mapReadCreates = 0;
+    const requestedLimitsLog = [];
+    const mockDevice = {
+      limits: {
+        maxStorageBufferBindingSize: 512 * 1024 * 1024,
+        maxBufferSize: 512 * 1024 * 1024,
+      },
+      lost: new Promise(() => {}),
+      queue: {
+        writeTexture() {},
+        writeBuffer() {},
+        submit() {},
+      },
+      createCommandEncoder() {
+        return {
+          clearBuffer() {},
+          copyBufferToBuffer() {},
+          finish() { return {}; },
+        };
+      },
+      createTexture() { return { createView() { return {}; }, destroy() {} }; },
+      createSampler() { return {}; },
+      createBuffer(desc) {
+        if ((desc.usage & globalThis.GPUBufferUsage.MAP_READ) !== 0) {
+          mapReadCreates++;
+        }
+        if (failLargeAlloc && desc.size > 1024 * 1024) {
+          throw new Error('Out of GPU memory');
+        }
+        return {
+          size: desc.size,
+          async mapAsync() {},
+          getMappedRange() {
+            const buf = new ArrayBuffer(64);
+            const u32 = new Uint32Array(buf);
+            u32[13] = 300_000;
+            return buf;
+          },
+          unmap() {},
+          destroy() {},
+        };
+      },
+      createShaderModule() { return {}; },
+      createBindGroupLayout() { return {}; },
+      createPipelineLayout() { return {}; },
+      createComputePipelineAsync: async () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBindGroup() { return {}; },
+    };
+    const mockCanvas = {
+      hidden: true,
+      getContext(type) {
+        return type === 'webgpu' ? { configure() {} } : null;
+      },
+    };
+    const ge = new WebGPUEasyEngine({ canvas: mockCanvas, assets, isMobile: false });
+    const ok = await ge.init({
+      supported: true,
+      isMobile: false,
+      maxStorageBufferBindingSize: 512 * 1024 * 1024,
+      maxBufferSize: 512 * 1024 * 1024,
+      adapter: {
+        requestDevice: async (desc) => {
+          requestedLimitsLog.push(desc?.requiredLimits || null);
+          return mockDevice;
+        },
+      },
+    });
+    assert.equal(ok, true);
+    assert.deepEqual(requestedLimitsLog[0], {
+      maxStorageBufferBindingSize: 512 * 1024 * 1024,
+      maxBufferSize: 512 * 1024 * 1024,
+    });
+    assert.equal(ge.maxRockCapacity, Math.floor((512 * 1024 * 1024) / ROCK_STRIDE_BYTES), '512 MiB adapter yields 67.1M rocks on desktop');
+
+    // readBackRocks guard: returns null immediately when alive > 250k without allocating MAP_READ staging buffer
+    ge.lastKnownRocksAlive = 300_000;
+    ge.scheduler.ticksSinceSync = 0;
+    ge._syncInFlightPromises.clear();
+    mapReadCreates = 0;
+    const rb = await ge.readBackRocks(250_000);
+    assert.equal(rb, null);
+    assert.equal(mapReadCreates, 0, 'readBackRocks >250k guard must not create MAP_READ buffer');
+
+    // OOM on buffer growth steps down maxRockCapacity, fires onOutOfMemory, and falls back cleanly to CPU
+    let oomPayload = null;
+    ge.onOutOfMemory = (info) => { oomPayload = info; };
+    failLargeAlloc = true;
+    const spawned = ge.spawnWave(10_000_000); // 25M rocks -> 200 MiB > 1 MB fail threshold
+    assert.equal(spawned, false);
+    assert.ok(oomPayload && oomPayload.neededRocks >= 25_000_000);
+    assert.ok(ge.maxRockCapacity < Math.floor((512 * 1024 * 1024) / ROCK_STRIDE_BYTES), 'OOM steps down maxRockCapacity');
+
+    ge.destroy();
+  } finally {
+    if (prevBuf === undefined) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = prevBuf;
+    if (prevTex === undefined) delete globalThis.GPUTextureUsage; else globalThis.GPUTextureUsage = prevTex;
+    if (prevShd === undefined) delete globalThis.GPUShaderStage; else globalThis.GPUShaderStage = prevShd;
+    if (prevMap === undefined) delete globalThis.GPUMapMode; else globalThis.GPUMapMode = prevMap;
+  }
+});
+
+test('Wave G4: Hardware auto-probe default skips SwiftShader, auto-enables HW GPU, and honors explicit opt-out', async () => {
+  const assets = await getAssets();
+
+  // 1) probeWebGPUAvailability: software adapter rejected unless allowFallback: true
+  const swNav = {
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: true,
+        info: { vendor: 'Google', architecture: 'SwiftShader', description: 'SwiftShader Device (Subzero)' },
+        limits: { maxStorageBuffersInVertexStage: 8, maxStorageBufferBindingSize: 128 * 1024 * 1024, maxBufferSize: 256 * 1024 * 1024 },
+      }),
+    },
+  };
+  const swDefault = await probeWebGPUAvailability(swNav);
+  assert.equal(swDefault.supported, false);
+  assert.equal(swDefault.isFallback, true);
+  const swForced = await probeWebGPUAvailability(swNav, { allowFallback: true });
+  assert.equal(swForced.supported, true);
+  assert.equal(swForced.isFallback, true);
+
+  // 2) Hardware adapter detected as supported & !isFallback
+  const hwNav = {
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: false,
+        info: { vendor: 'NVIDIA', architecture: 'Ada', description: 'NVIDIA RTX 4090' },
+        limits: { maxStorageBuffersInVertexStage: 8, maxStorageBufferBindingSize: 1024 * 1024 * 1024, maxBufferSize: 2048 * 1024 * 1024 },
+      }),
+    },
+  };
+  const hwProbe = await probeWebGPUAvailability(hwNav);
+  assert.equal(hwProbe.supported, true);
+  assert.equal(hwProbe.isFallback, false);
+  assert.equal(hwProbe.maxStorageBufferBindingSize, 1024 * 1024 * 1024);
+
+  // 3) Explicit opt-out & ?gpu=1 query flag helpers + controller autoEnableGpuWgsl
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  assert.equal(hasExplicitGpuOptOut(storage), false);
+  assert.equal(hasForceGpuQueryFlag({ location: { search: '?gpu=1' } }), true);
+  assert.equal(hasForceGpuQueryFlag({ location: { search: '?wgsl=1' } }), true);
+  assert.equal(hasForceGpuQueryFlag({ location: { search: '?touch=1' } }), false);
+
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const { ui } = makeFakeDom();
+  const mockGpu = makeMockGpuEngine();
+  engine.startNewGame();
+  const ctrl = createEasyController({ engine, ui, storage, gpuEngine: mockGpu });
+  assert.equal(ctrl.hasUserGpuOptOut(), false);
+  assert.equal(ctrl.autoEnableGpuWgsl(), true, 'HW auto-enable sets gpuWgsl=true when no explicit opt-out');
+  assert.equal(ctrl.getSettings().gpuWgsl, true);
+
+  // Engaging now enters GPU automatically; explicit setSettings({ gpuWgsl: false }) records opt-out
+  assert.equal(ctrl.engage(), true);
+  assert.equal(ctrl.isGpuActive(), true);
+  ctrl.setSettings({ ...ctrl.getSettings(), gpuWgsl: false });
+  assert.equal(ctrl.hasUserGpuOptOut(), true);
+  assert.equal(hasExplicitGpuOptOut(storage), true);
+  assert.equal(ctrl.autoEnableGpuWgsl(), false, 'explicit user opt-out blocks autoEnableGpuWgsl');
+  ctrl.destroy();
+
+  // New controller with persisted explicit gpuWgsl: false preserves opt-out
+  const ctrl2 = createEasyController({ engine, ui, storage, gpuEngine: mockGpu });
+  assert.equal(ctrl2.hasUserGpuOptOut(), true);
+  assert.equal(ctrl2.autoEnableGpuWgsl(), false);
+  ctrl2.destroy();
+});
+
+test('Wave G4: Non-EASY WebGPU mode (uniforms, ship_hit decoding, wave > 500 routing, disengage retention & ship death)', async () => {
+  const assets = await getAssets();
+
+  // 1) Shader & counter contract checks
+  assert.ok(STEP_EASY_WGSL.includes('wg_ship_hit'), 'STEP_EASY_WGSL must track wg_ship_hit');
+  assert.ok(STEP_EASY_WGSL.includes('counters.ship_hit'), 'STEP_EASY_WGSL must emit counters.ship_hit');
+  assert.ok(STEP_EASY_WGSL.includes('active_cell_mask[6].y'), 'STEP_EASY_WGSL must read ship_vulnerable in active_cell_mask[6].y');
+
+  const cBuf = new Uint32Array(COUNTERS_U32);
+  cBuf[10] = 1; // ship_hit at word 10
+  cBuf[13] = 42; // tailCount
+  const folded = foldCounterBlock(cBuf);
+  assert.equal(folded.shipHit, true);
+  assert.equal(folded.shipHitCount, 1);
+  assert.equal(folded.rocksAlive, 42);
+
+  // 2) WebGPUEasyEngine packs ship_vulnerable ONLY when nonEasyMode && alive && !shieldOn && tick > respawnEndTick
+  const ge = new WebGPUEasyEngine({ canvas: null, assets, isMobile: false });
+  ge.maxRenderRocks = 4096;
+  ge.rockCapacity = 100;
+  ge.device = { queue: { writeBuffer() {} } };
+  const baseEng = {
+    ship: { x: 250, y: 200, vx: 0, vy: 0, dir: 1, alive: true, shieldOn: false },
+    bullets: [],
+    tick: 100,
+    respawnEndTick: 50,
+    shipDead: false,
+    destructoShield: false,
+    repulsorShield: false,
+    config: { drawShrapnel: false, drawFireball: false },
+  };
+  ge.setNonEasyMode(false);
+  ge.packSubStep(0, baseEng);
+  assert.equal(ge._stepBatchU32[STEP_SHIP_VULN_U32_OFFSET], 0, 'EASY mode keeps ship_vulnerable=0');
+
+  ge.setNonEasyMode(true);
+  ge.packSubStep(0, baseEng);
+  assert.equal(ge._stepBatchU32[STEP_SHIP_VULN_U32_OFFSET], 1, 'Non-EASY mode sets ship_vulnerable=1');
+
+  ge.packSubStep(0, { ...baseEng, tick: 40, respawnEndTick: 50 });
+  assert.equal(ge._stepBatchU32[STEP_SHIP_VULN_U32_OFFSET], 0, 'respawn blink frames keep ship_vulnerable=0');
+
+  ge.packSubStep(0, { ...baseEng, ship: { ...baseEng.ship, shieldOn: true } });
+  assert.equal(ge._stepBatchU32[STEP_SHIP_VULN_U32_OFFSET], 0, 'active shield keeps ship_vulnerable=0');
+
+  // 3) Full lifecycle in Non-EASY WebGPU mode (> wave 500) + engage/disengage + shipHit death -> respawn
+  const engine = new YaacEngine(assets, { instantTransitions: true });
+  const { ui } = makeFakeDom();
+  const audioCalls = [];
+  const audio = { applyConfig: (cfg) => audioCalls.push({ sound: Boolean(cfg.sound), music: Boolean(cfg.music) }) };
+  const mockGpu = makeMockGpuEngine();
+  const easyCtrl = createEasyController({
+    engine,
+    ui,
+    audio,
+    storage: null,
+    gpuEngine: mockGpu,
+    settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: true },
+  });
+  const scoreCtrl = createUnboundedScoreController({ engine, ui, storage: null });
+
+  // Wave <= 500 in Non-EASY mode stays on CPU
+  scoreCtrl.startAtWave(100);
+  assert.equal(engine.wave, 100);
+  assert.equal(easyCtrl.isGpuActive(), false, 'Non-EASY Wave <= 500 stays on CPU');
+  assert.equal(engine.rocks.length, computeWaveRockCount(100));
+
+  // Wave > 500 in Non-EASY mode with gpuWgsl=true activates GPU without EASY engagement!
+  scoreCtrl.startAtWave(NON_EASY_GPU_MIN_WAVE + 500);
+  assert.equal(engine.wave, 1000);
+  assert.equal(easyCtrl.isActive(), false);
+  assert.equal(easyCtrl.isGpuActive(), true, 'Non-EASY Wave > 500 runs on WebGPU');
+  assert.equal(mockGpu.nonEasyMode, true);
+  assert.equal(engine.rocks.length, 0, 'Non-EASY Wave 1000 skips CPU rock allocation');
+  const prevAudioLen = audioCalls.length;
+
+  // Engage EASY on Wave 1000 then disengage -> stays on Non-EASY WebGPU and restores audio!
+  assert.equal(easyCtrl.engage(), true);
+  assert.equal(mockGpu.nonEasyMode, false);
+  assert.equal(easyCtrl.disengage(), true);
+  assert.equal(easyCtrl.isActive(), false);
+  assert.equal(easyCtrl.isGpuActive(), true, 'disengage on Wave > 500 preserves Non-EASY WebGPU');
+  assert.equal(mockGpu.nonEasyMode, true);
+  assert.ok(audioCalls.length > prevAudioLen);
+
+  // GPU shipHit while vulnerable kills ship and triggers RESPAWN on next tick!
+  engine.tick = 100;
+  engine.respawnEndTick = 0;
+  const startShips = engine.ships;
+  mockGpu.emitFakeSync({ shipHit: true, rocksAlive: 500 });
+  assert.equal(engine.ship.hp, 0, 'GPU shipHit zeroes ship.hp in Non-EASY mode');
+  engine.stepTicks(1);
+  assert.equal(engine.shipDead, true, 'ship.hp <= 0 triggers ship explosion');
+  engine.stepTicks(12);
+  assert.equal(engine.ships, startShips - 1, 'Non-EASY ship death decrements life count after fireball animation');
+  assert.equal(engine.state, GameState.RESPAWN, 'ship death enters RESPAWN cleanly');
+  engine.stepTicks(1);
+  assert.equal(engine.state, GameState.PLAYING, 'RESPAWN returns to PLAYING');
+  assert.equal(engine.ship.alive, true);
+  assert.equal(easyCtrl.isGpuActive(), true, 'GPU mode stays active across RESPAWN');
+
+  scoreCtrl.destroy();
+  easyCtrl.destroy();
 });

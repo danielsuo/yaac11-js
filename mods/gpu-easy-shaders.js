@@ -90,6 +90,7 @@ export const BULLET_GRID_CELLS = TILE32_CELLS; // 800 cells (16x16 px)
 export const STEP_UNIFORM_HEADER_U32S = 12;
 export const STEP_EPOCH_META_U32_OFFSET = STEP_UNIFORM_HEADER_U32S; // 12 (epoch_dt, fast_rocks, max_half, flags)
 export const STEP_EPOCH_MASK_U32_OFFSET = STEP_EPOCH_META_U32_OFFSET + 4; // 16 (28 u32 = 7 vec4, first 25 words = 32x25 row masks)
+export const STEP_SHIP_VULN_U32_OFFSET = STEP_EPOCH_MASK_U32_OFFSET + 25; // 41 (active_cell_mask[6].y = ship_vulnerable in Non-EASY mode)
 export const STEP_UNIFORM_BYTES = (STEP_EPOCH_MASK_U32_OFFSET + 28) * 4; // 176 bytes
 export const STEP_UNIFORM_STRIDE = Math.ceil(STEP_UNIFORM_BYTES / 256) * 256; // 256 bytes (256B aligned)
 export const STEP_BULLETS_U32_OFFSET = STEP_UNIFORM_HEADER_U32S + BULLET_GRID_CELLS * 4; // 3212 (legacy grid test helper offset)
@@ -605,7 +606,8 @@ fn main(
   if (rock_is_dead(r.w1)) {
     return;
   }
-  let slab = min((idx * GPU_Z_SLABS_U) / max(snap, 1u), GPU_Z_SLABS_U - 1u);
+  let slab_sz = max((snap + GPU_Z_SLABS_U - 1u) / GPU_Z_SLABS_U, 1u);
+  let slab = min(idx / slab_sz, GPU_Z_SLABS_U - 1u);
   let vx = unpack_vx(r.w1);
   let vy = unpack_vy(r.w1);
   var cell: u32 = TILE32_CELLS_U;
@@ -696,7 +698,8 @@ fn main(
   if (rock_is_dead(r.w1)) {
     return;
   }
-  let slab = min((idx * GPU_Z_SLABS_U) / max(snap, 1u), GPU_Z_SLABS_U - 1u);
+  let slab_sz = max((snap + GPU_Z_SLABS_U - 1u) / GPU_Z_SLABS_U, 1u);
+  let slab = min(idx / slab_sz, GPU_Z_SLABS_U - 1u);
   let vx = unpack_vx(r.w1);
   let vy = unpack_vy(r.w1);
   var cell: u32 = TILE32_CELLS_U;
@@ -1555,10 +1558,10 @@ struct Counters {
   shield_kills: u32,
   bullets_hit: u32,
   shrapnel_head: u32,
+  ship_hit: u32,
   shrapnel_last_tick: u32,
   fireball_head: u32,
   fireball_last_tick: u32,
-  _pad1: u32,
   _pad2: u32,
   _pad3: u32,
 };
@@ -1727,10 +1730,10 @@ struct Counters {
   shield_kills: atomic<u32>,
   bullets_hit: atomic<u32>,
   shrapnel_head: atomic<u32>,
+  ship_hit: atomic<u32>,
   shrapnel_last_tick: atomic<u32>,
   fireball_head: atomic<u32>,
   fireball_last_tick: atomic<u32>,
-  _pad1: u32,
   _pad2: u32,
   _pad3: u32,
 };
@@ -1756,6 +1759,7 @@ var<workgroup> wg_score_sum: atomic<u32>;
 var<workgroup> wg_k01_sum: atomic<u32>;
 var<workgroup> wg_k23_sum: atomic<u32>;
 var<workgroup> wg_bs_sum: atomic<u32>;
+var<workgroup> wg_ship_hit: atomic<u32>;
 var<workgroup> wg_base_out: u32;
 var<workgroup> wg_shrapnel_base: u32;
 var<workgroup> wg_fb_base: u32;
@@ -1806,6 +1810,7 @@ fn main(
     atomicStore(&wg_k01_sum, 0u);
     atomicStore(&wg_k23_sum, 0u);
     atomicStore(&wg_bs_sum, 0u);
+    atomicStore(&wg_ship_hit, 0u);
   }
   workgroupBarrier();
 
@@ -1889,6 +1894,14 @@ fn main(
           killed = true;
           kill_by_shield = true;
         }
+      }
+    } else if (uniforms.active_cell_mask[6].y != 0u) {
+      let sdx = rcx - uniforms.ship_cx;
+      let sdy = rcy - uniforms.ship_cy;
+      let srad = 15.0 + rad;
+      if (sdx * sdx + sdy * sdy < srad * srad) {
+        atomicStore(&wg_any_hit, 1u);
+        atomicStore(&wg_ship_hit, 1u);
       }
     }
 
@@ -2083,6 +2096,9 @@ fn main(
     if (s_kills > 0u) {
       atomicAdd(&counters.shield_kills, s_kills);
     }
+    if (atomicLoad(&wg_ship_hit) != 0u) {
+      atomicAdd(&counters.ship_hit, 1u);
+    }
   }
   workgroupBarrier();
 
@@ -2223,6 +2239,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   if (passParams.pass_kind == 0u) {
     // Ship (instance 0) + Active Bullets (instances 1..bullet_count)
     if (iid == 0u) {
+      if (u._pad_r1 != 0u) { return out; }
       px = round(u.ship_x);
       py = round(u.ship_y) - 32.0;
       w = 32.0;
@@ -2458,6 +2475,8 @@ export function foldCounterBlock(u32View) {
     shieldKills: u32View[7] >>> 0,
     bulletsHit: u32View[8] >>> 0,
     shrapnelHead: u32View[9] >>> 0,
+    shipHit: (u32View[10] >>> 0) > 0,
+    shipHitCount: u32View[10] >>> 0,
     deadCount,
     tailCount,
     rocksAlive,
@@ -2553,6 +2572,13 @@ export function cpuStepEasyReference(rocksIn, uniforms, countersU32, bulletDeadI
           killed = true;
           killByShield = true;
         }
+      }
+    } else if (uniforms.shipVulnerable) {
+      const sdx = rcx - uniforms.shipCx;
+      const sdy = rcy - uniforms.shipCy;
+      const srad = 15 + rad;
+      if (sdx * sdx + sdy * sdy < srad * srad) {
+        countersU32[10] = (countersU32[10] + 1) >>> 0;
       }
     }
 

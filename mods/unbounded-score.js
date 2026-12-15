@@ -1203,7 +1203,12 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           engine.scoreDirty = baseline.score > 0n;
           engine.wave = waveN;
           let expectedPeakRocks = 0;
-          if (engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.()) {
+          const useGpuForWave = Boolean(
+            engine?._gpuEasyBridge?.shouldUseGpuForWave?.(waveN) ??
+            engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.()
+          );
+          let gpuSpawnedOrPending = false;
+          if (useGpuForWave) {
             engine.rocks.length = 0;
             engine.fastRocks = waveN % 3 === 0;
             engine.babyRocks = waveN % 4 === 0;
@@ -1211,12 +1216,16 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
             engine.bonusORama = waveN % 11 === 0;
             engine.rockSetIndex = (waveN - 1) % ROCKSET_COUNT;
             if (engine._gpuEasyBridge.isActive?.()) {
-              engine._gpuEasyBridge.spawnWaveDirect(waveN);
+              gpuSpawnedOrPending = Boolean(engine._gpuEasyBridge.spawnWaveDirect(waveN));
             } else {
               engine._gpuEasyBridge.markPendingGpuWaveSpawn();
+              gpuSpawnedOrPending = true;
             }
-            expectedPeakRocks = computeWaveRockCount(waveN);
-          } else {
+            if (gpuSpawnedOrPending) {
+              expectedPeakRocks = computeWaveRockCount(waveN);
+            }
+          }
+          if (!gpuSpawnedOrPending) {
             if (origInitWave) {
               origInitWave(waveN);
             }
@@ -1666,9 +1675,12 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     pendingFullRestore = null;
     pendingStartWave = waveN === 1 ? null : waveN;
     if (typeof engine?.startNewGame === 'function') {
-      const preserveGpu = Boolean(engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.());
+      const preserveGpu = Boolean(
+        engine?._gpuEasyBridge?.shouldUseGpuForWave?.(waveN) ??
+        engine?._gpuEasyBridge?.isEngagedAndGpuEnabled?.()
+      );
       if (preserveGpu) {
-        engine._gpuEasyBridge.setWaveJumpPreservingGpu(true);
+        engine._gpuEasyBridge.setWaveJumpPreservingGpu(true, waveN > 500);
       }
       insideModStart = true;
       try {
