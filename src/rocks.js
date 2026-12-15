@@ -10,6 +10,7 @@ import { allocRockPoolMemory, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wa
 import {
   TILE32_CELLS,
   TILE32_HITS_CAP,
+  TILE32_HOT_CAP,
   TILE32_MASK_WORDS,
   TILE32_SLAB_CELLS,
 } from './wasm_tile32.js';
@@ -169,7 +170,11 @@ export class RockPool {
           atlasPixels: new Uint8Array(buf, s.atlasPixels, 4 * 32 * 64 * 64),
           atlasRowMasksU32: new Uint32Array(buf, s.atlasRowMasks, 4 * 32 * 64 * 2),
           atlasRowMasks32U32: new Uint32Array(buf, s.atlasRowMasks + 65536, 2 * 32 * 64),
-          hitsOut: new Int32Array(buf, s.hitsOut, TILE32_HITS_CAP),
+          hitsOut: new Int32Array(
+            buf,
+            s.hitsOut,
+            cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384
+          ),
           rasterMetaI32: new Int32Array(buf, s.rasterMeta, 64),
           rasterMetaF64: new Float64Array(buf, s.rasterMeta, 32),
           queryMetaI32: new Int32Array(buf, s.queryMeta, 32),
@@ -194,8 +199,8 @@ export class RockPool {
           slabStart: new Int32Array(buf, e.slabStart, TILE32_SLAB_CELLS + 1),
           nonEmptyMask: new Uint32Array(buf, e.nonEmptyMask, TILE32_MASK_WORDS),
           cellSlabMask: new Uint32Array(buf, e.cellSlabMask, TILE32_CELLS),
-          hotListOut: new Int32Array(buf, e.hotListOut, 4096),
-          hotInEpoch: new Int32Array(buf, e.hotInEpoch, 4096),
+          hotListOut: new Int32Array(buf, e.hotListOut, TILE32_HOT_CAP),
+          hotInEpoch: new Int32Array(buf, e.hotInEpoch, TILE32_HOT_CAP),
           cellBounds: new Float32Array(buf, e.cellBounds, TILE32_CELLS * 9),
           epochMetaI32: new Int32Array(buf, e.epochMeta, 32),
           epochMetaF64: new Float64Array(buf, e.epochMeta, 16),

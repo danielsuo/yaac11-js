@@ -3420,6 +3420,215 @@ test('Wave F3: split StepUniforms/BulletStepUniforms, cellSlabMask O(1) skip + r
   }
 });
 
+test('Wave F4: CPU/WASM hot-path parity — _destroyRocksBatch, repulsor mid-epoch, hotInEpoch/SIMD tail, 16K hot & 512K hits cap', async () => {
+  const assets = await getAssets();
+  const prevWasm = isWasmSimdEnabled();
+  try {
+    setWasmSimdEnabled(true);
+    const makePrng = (seed) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6d2b79f5) | 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    // 1) _destroyRocksBatch exact score (250/150/75/25), split RNG order, dedup, >32 shrapnel cap & SCORE+ parity
+    {
+      const eBatch = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(777) });
+      const eRef = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(777) });
+      const sBatch = createUnboundedScoreController({ engine: eBatch });
+      const sRef = createUnboundedScoreController({ engine: eRef });
+      eBatch.startNewGame();
+      eRef.startNewGame();
+      eBatch.wave = 5000;
+      eRef.wave = 5000;
+      eBatch._rockPool.clear();
+      eRef._rockPool.clear();
+      const tiers = [64, 48, 32, 24];
+      for (let i = 0; i < 6000; i++) {
+        const sz = tiers[i & 3];
+        const x = (i * 19.25) % 480;
+        const y = 64 + ((i * 13.75) % 320);
+        const vx = ((i % 7) - 3) * 0.5;
+        const vy = ((i % 5) - 2) * 0.5;
+        eBatch._rockPool.add(sz, x, y, vx, vy, (i % 32) + 1, i % 2 === 0 ? 1 : -1, false);
+        eRef._rockPool.add(sz, x, y, vx, vy, (i % 32) + 1, i % 2 === 0 ? 1 : -1, false);
+      }
+      eBatch._skipRender = true;
+      eRef._skipRender = true;
+      eBatch.stepTick();
+      eRef.stepTick();
+      assert.equal(eBatch._epoch.active, true);
+
+      // Kill 28 mixed-tier rocks (<= 32 shrapnel cap) including duplicates: RNG, score, splits & SCORE+ match bit-for-bit
+      const killIndices = [];
+      for (let i = 10; i < 38; i++) killIndices.push(i * 10);
+      killIndices.push(100, 200, 300); // duplicates
+      const killedBatch = eBatch._destroyRocksBatch(killIndices, true);
+      let killedRef = 0;
+      for (let k = 0; k < killIndices.length; k++) {
+        const idx = killIndices[k];
+        if (eRef._rockPool.isDead(idx)) continue;
+        eRef._materializeDeadEpochRockPos(eRef._rockPool, eRef._epoch, idx);
+        eRef._destroyRock(eRef._rockPool.scratchView(idx), true, null);
+        killedRef++;
+      }
+      assert.equal(killedBatch, killedRef);
+      assert.equal(eBatch.score, eRef.score, 'batch score must match 25/75/150/250 tiers exactly');
+      assert.equal(eBatch._rockPool.length, eRef._rockPool.length, 'split count must match');
+      assert.equal(eBatch.randInt(100000), eRef.randInt(100000), 'RNG state must stay bit-exact');
+      assert.deepEqual(sBatch.getStats().rocksLeft, sRef.getStats().rocksLeft);
+      assert.deepEqual(sBatch.getStats().rockKills, sRef.getStats().rockKills);
+
+      // Kill > 32 mixed-tier rocks (80): score, split count & SCORE+ still match and shrapnel/fireballs cap at 32
+      const bigKills = [];
+      for (let i = 40; i < 120; i++) bigKills.push(i * 10);
+      const fbBefore = eBatch._fireballPool.length;
+      const bigKilled = eBatch._destroyRocksBatch(bigKills, true);
+      for (let k = 0; k < bigKills.length; k++) {
+        const idx = bigKills[k];
+        if (eRef._rockPool.isDead(idx)) continue;
+        eRef._materializeDeadEpochRockPos(eRef._rockPool, eRef._epoch, idx);
+        eRef._destroyRock(eRef._rockPool.scratchView(idx), true, null);
+      }
+      assert.equal(bigKilled, 80);
+      assert.equal(eBatch.score, eRef.score, 'batch score (>32 kills) must match 25/75/150/250 tiers');
+      assert.equal(eBatch._rockPool.length, eRef._rockPool.length);
+      assert.equal(eBatch._fireballPool.length - fbBefore, 32, 'fireball/shrapnel per-batch cap must hold at 32');
+      assert.deepEqual(sBatch.getStats().rocksLeft, sRef.getStats().rocksLeft);
+      assert.deepEqual(sBatch.getStats().rockKills, sRef.getStats().rockKills);
+
+      // Also test splitsNeeded === 0 fast path (all size-24 rocks)
+      const smallKills = [];
+      for (let i = 3; i < 400; i += 4) smallKills.push(i);
+      const smallKilled = eBatch._destroyRocksBatch(smallKills, true);
+      assert.equal(smallKilled, 100);
+      assert.equal(sBatch.getStats().rocksLeft.bySize[24] >= 0, true);
+      sBatch.destroy();
+      sRef.destroy();
+    }
+
+    // 2) >4096 hot rocks (up to 10,000 < 16,384) stay on WASM Tile32 + SIMD tail without _hotOverflow
+    {
+      const eng = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(99) });
+      await eng._rockPool._wasmPromise;
+      eng.startNewGame();
+      eng.wave = 5000;
+      eng._rockPool.clear();
+      for (let i = 0; i < 12000; i++) {
+        const fast = i < 6000;
+        eng._rockPool.add(
+          24,
+          (i * 7.5) % 480,
+          24 + ((i * 5.25) % 360),
+          fast ? 6.0 : 1.0,
+          fast ? -6.0 : -1.0,
+          1,
+          1,
+          false
+        );
+      }
+      eng._skipRender = true;
+      eng.stepTick();
+      assert.equal(eng._epoch.active, true);
+      assert.equal(eng._epoch.useWasmTile32, true);
+      assert.equal(eng._epoch._hotOverflow, false);
+      assert.equal(eng._epoch._hotInCount, 6000, '6000 fast rocks must fit inside TILE32_HOT_CAP=16384');
+
+      // Step several ticks with odd tail splits + repulsor/destructo ship collision
+      eng.ship = {
+        x: 240, y: 200, ix: 240, iy: 200, vx: 0, vy: 0,
+        width: 24, height: 24, radius: 12, dir: 1, alive: true, hp: 1, shieldOn: true,
+      };
+      eng.destructoShield = true;
+      eng.repulsorShield = true;
+      eng._easyOutermostFirst = true;
+      for (let t = 0; t < 5; t++) eng.stepTick();
+      assert.equal(eng._epoch._hotOverflow, false);
+    }
+
+    // 3) queryEpochAllHits >65536 hits (100,000 overlapping rocks) without brute-force fallback
+    {
+      const { buildCpuEpochState, queryEpochAllHits } = await import('../src/spatial_ballistics.js');
+      const pool = new RockPool(110000);
+      await pool._wasmPromise;
+      for (let i = 0; i < 100000; i++) {
+        pool.add(24, 240 + (i & 3) * 0.1, 200 + ((i >>> 2) & 3) * 0.1, 0.5, -0.5, 1, 1, false);
+      }
+      const epoch = buildCpuEpochState(pool, false, null);
+      assert.equal(epoch.useWasmTile32, true);
+      epoch.dt = 3;
+      const out = [];
+      queryEpochAllHits(pool, epoch, 3, 250, 190, 15, out);
+      assert.equal(out.length, 100000, 'queryEpochAllHits must return all 100k hits via WASM hitsOut');
+      assert.equal(out[0], 0);
+      assert.equal(out[99999], 99999);
+    }
+
+    // 4) queryEpochFirstHit with bucketProxy prefilter matches brute-force across outermostFirst & normal
+    {
+      const { buildCpuEpochState, evalAnalyticalCpuPos, queryEpochFirstHit } = await import('../src/spatial_ballistics.js');
+      const { unpackRockSize } = await import('../src/rocks.js');
+      const { ROCK_TIERS } = await import('../src/constants.js');
+      const rnd = makePrng(2026);
+      const pool = new RockPool(5000);
+      await pool._wasmPromise;
+      const sizes = [24, 32, 48, 64];
+      for (let i = 0; i < 4500; i++) {
+        const sz = sizes[i & 3];
+        pool.add(
+          sz,
+          rnd() * 499,
+          sz + rnd() * 399,
+          (rnd() * 2 - 1) * 2.5,
+          (rnd() * 2 - 1) * 2.5,
+          (i % 32) + 1,
+          i % 2 === 0 ? 1 : -1,
+          false
+        );
+      }
+      const epoch = buildCpuEpochState(pool, false, null);
+      assert.equal(epoch.useWasmTile32, true);
+      assert.ok(epoch.bucketProxy);
+      for (const outermostFirst of [false, true]) {
+        for (const dt of [0, 5, 16]) {
+          epoch.dt = dt;
+          for (let q = 0; q < 30; q++) {
+            const qx = q < 6 ? (q & 1 ? 498 : 2) : rnd() * 500;
+            const qy = q < 6 ? (q & 2 ? 398 : 2) : rnd() * 400;
+            const got = queryEpochFirstHit(pool, epoch, dt, qx, qy, 5, outermostFirst);
+            let exp = -1;
+            const start = outermostFirst ? pool.length - 1 : 0;
+            const end = outermostFirst ? -1 : pool.length;
+            const step = outermostFirst ? -1 : 1;
+            for (let j = start; j !== end; j += step) {
+              const p = pool.packed[j];
+              if (p < 0) continue;
+              const sz = unpackRockSize(p);
+              const ana = dt > 0
+                ? evalAnalyticalCpuPos(pool.x[j], pool.y[j], pool.vx[j], pool.vy[j], sz, 1, 1, dt)
+                : { x: pool.x[j], y: pool.y[j] };
+              const dx = qx - (ana.x + sz * 0.5);
+              const dy = qy - (ana.y - sz * 0.5);
+              const r = 5 + ROCK_TIERS[sz].radius;
+              if (dx * dx + dy * dy < r * r) {
+                exp = j;
+                break;
+              }
+            }
+            assert.equal(got, exp, `firstHit mismatch outermost=${outermostFirst} dt=${dt} q=${q}`);
+          }
+        }
+      }
+    }
+  } finally {
+    setWasmSimdEnabled(prevWasm);
+  }
+});
+
 
 
 

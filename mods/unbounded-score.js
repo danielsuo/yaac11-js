@@ -1436,51 +1436,26 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   }
 
   if (origDestroyRocksBatch) {
+    const batchTierCounts = new Int32Array(5);
     engine._destroyRocksBatch = function wrappedDestroyRocksBatch(indices, awardScore) {
       const pool = engine?._rockPool;
       if (!pool || pool.overflow !== null) {
         return origDestroyRocksBatch(indices, awardScore);
       }
       const lenBefore = pool.length;
-      const packed = pool.packed;
+      batchTierCounts[4] = 0;
+      const killed = origDestroyRocksBatch(indices, awardScore, batchTierCounts);
+      const lenAfter = pool.length;
       let k64 = 0;
       let k48 = 0;
       let k32 = 0;
       let k24 = 0;
-      const nIdx = indices.length;
-      const wasLive = nIdx > 1 ? new Uint8Array(nIdx) : null;
-      for (let k = 0; k < nIdx; k++) {
-        const idx = indices[k];
-        const p = packed[idx];
-        if (p < 0) continue;
-        if (wasLive) wasLive[k] = 1;
-        const sz = unpackRockSize(p);
-        if (sz === 64) k64++;
-        else if (sz === 48) k48++;
-        else if (sz === 32) k32++;
-        else if (sz === 24) k24++;
-      }
-      const killed = origDestroyRocksBatch(indices, awardScore);
-      const lenAfter = pool.length;
-      let totalKilled = k64 + k48 + k32 + k24;
-      if (killed !== totalKilled && wasLive) {
-        k64 = 0;
-        k48 = 0;
-        k32 = 0;
-        k24 = 0;
-        const seen = new Set();
-        const afterPacked = pool.packed;
-        for (let k = 0; k < nIdx; k++) {
-          if (!wasLive[k]) continue;
-          const idx = indices[k];
-          if (seen.has(idx)) continue;
-          seen.add(idx);
-          const sz = unpackRockSize(afterPacked[idx]);
-          if (sz === 64) k64++;
-          else if (sz === 48) k48++;
-          else if (sz === 32) k32++;
-          else if (sz === 24) k24++;
-        }
+      let totalKilled = 0;
+      if (batchTierCounts[4] === 1) {
+        k24 = batchTierCounts[0];
+        k32 = batchTierCounts[1];
+        k48 = batchTierCounts[2];
+        k64 = batchTierCounts[3];
         totalKilled = k64 + k48 + k32 + k24;
       }
       if (killed !== totalKilled) {

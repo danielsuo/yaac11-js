@@ -8,6 +8,7 @@ import {
   buildTile32Functions,
   TILE32_CELLS,
   TILE32_HITS_CAP,
+  TILE32_HOT_CAP,
   TILE32_MASK_WORDS,
   TILE32_SLABS,
   TILE32_SLAB_CELLS,
@@ -1231,6 +1232,7 @@ export function allocRockPoolMemory(cap) {
   let totalBytes = offsets.packed + pBytesLen;
   let scratchOffsets = null;
   let epochOffsets = null;
+  const hitsCap = cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384;
   if (cap >= 1024) {
     const base = align16(totalBytes);
     let sp = base;
@@ -1260,9 +1262,9 @@ export function allocRockPoolMemory(cap) {
       slabBest: allocS(TILE32_CELLS * 256 * 4),
       candCells: allocS(TILE32_CELLS * 4),
       queryMask: allocS(TILE32_MASK_WORDS * 4),
-      hitsOut: allocS(TILE32_HITS_CAP * 4),
+      hitsOut: allocS(hitsCap * 4),
       slabHotHead: allocS(TILE32_SLABS * 4),
-      slabHotNext: allocS(4096 * 4),
+      slabHotNext: allocS(TILE32_HOT_CAP * 4),
       tileSeen: allocS(512 * 8),
       unionCells: allocS(TILE32_CELLS * 4),
       unionFlag: allocS(TILE32_CELLS),
@@ -1291,8 +1293,8 @@ export function allocRockPoolMemory(cap) {
       slabStart: allocE((TILE32_SLAB_CELLS + 1) * 4),
       nonEmptyMask: allocE(TILE32_MASK_WORDS * 4),
       cellSlabMask: allocE(TILE32_CELLS * 4),
-      hotListOut: allocE(4096 * 4),
-      hotInEpoch: allocE(4096 * 4),
+      hotListOut: allocE(TILE32_HOT_CAP * 4),
+      hotInEpoch: allocE(TILE32_HOT_CAP * 4),
       cellBounds: allocE(TILE32_CELLS * 9 * 4),
       epochMeta: allocE(128),
     };

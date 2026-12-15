@@ -760,7 +760,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     m[19] = eo.cellSlabMask || 0;
     we.epochMetaF64[5] = maxSpeed;
     const hotCount = pool._wasmInst.exports.buildEpochTile32Wasm(
-      o.packed, o.x, o.y, o.vx, o.vy, n, 4096, eo.epochMeta
+      o.packed, o.x, o.y, o.vx, o.vy, n, we.hotListOut.length, eo.epochMeta
     );
     if (m[7] === 0) {
       st._wasmPool = pool;
@@ -1034,7 +1034,7 @@ export function syncEpochTile32Wasm(pool, epoch) {
     for (let k = epoch._hotSyncLen; k < hotLen; k++) {
       const idx = hotList[k];
       if (idx < epCount) {
-        if (hotInCount < 4096) {
+        if (hotInCount < we.hotInEpoch.length) {
           we.hotInEpoch[hotInCount++] = idx;
         } else {
           epoch._hotOverflow = true;
@@ -1127,6 +1127,7 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst
       qmI[8] = eo.nonEmptyMask;
       qmI[22] = eo.cellBounds;
       qmI[23] = outermostFirst ? 1 : 0;
+      qmI[24] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
       qmF[6] = qx;
       qmF[7] = qy;
       qmF[8] = entR;
@@ -1399,7 +1400,7 @@ export function queryEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
       qmI[7] = so.candCells;
       qmI[8] = eo.nonEmptyMask;
       qmI[9] = so.hitsOut;
-      qmI[10] = TILE32_HITS_CAP;
+      qmI[10] = ws.hitsOut.length;
       qmI[11] = 0;
       qmI[22] = eo.cellBounds;
       qmI[24] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
@@ -1412,9 +1413,11 @@ export function queryEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
         o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, pool.length, so.queryMeta
       );
       if (qmI[11] === 0) {
+        if (hitCount === 0) return outHits;
         const hitsOut = ws.hitsOut;
-        for (let k = 0; k < hitCount; k++) outHits.push(hitsOut[k]);
-        if (hitCount > 1) outHits.sort((a, b) => a - b);
+        if (hitCount > 1) hitsOut.subarray(0, hitCount).sort();
+        outHits.length = hitCount;
+        for (let k = 0; k < hitCount; k++) outHits[k] = hitsOut[k];
         return outHits;
       }
     }

@@ -36,6 +36,7 @@ import {
 import {
   TEMPORAL_BUCKET_THRESHOLD,
   buildCpuEpochState,
+  ensureEpochHotCapacity,
   markEpochRockHot,
   materializeAllEpochRocks,
   materializeSingleEpochRock,
@@ -43,6 +44,9 @@ import {
   queryEpochFirstHit,
   shouldCompactRocks,
   stepSingleCpuRock,
+  syncEpochTile32Wasm,
+  wrapCpuX,
+  wrapCpuY,
 } from './spatial_ballistics.js';
 import { sanitizeConfig, sanitizeHighScores, sanitizeSaveData } from './storage.js';
 
@@ -317,6 +321,7 @@ export class YaacEngine {
     this._rockGridMaxR = 32;
     this._rocksHasDead = false;
     this._shipRockHits = [];
+    this._batchKilledIdx = new Int32Array(256);
     this._activeCellMask = new Uint32Array(ROCK_GRID_ROWS);
     this._rockGridHasActiveMask = false;
     this._rockGridActiveMask = new Uint32Array(ROCK_GRID_ROWS);
@@ -1229,6 +1234,26 @@ export class YaacEngine {
     }
   }
 
+  _materializeDeadEpochRockPos(pool, epoch, idx) {
+    if (!epoch || !epoch.active || idx >= epoch.epochRockCount) return;
+    const w = idx >>> 5;
+    const bit = 1 << (idx & 31);
+    if ((epoch.hotBits[w] & bit) !== 0) return;
+    const p = pool.packed[idx];
+    if (p >= 0 && epoch.dt > 0) {
+      let sz;
+      if (pool.overflow === null) {
+        const sc = (p >>> 20) & 3;
+        sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+      } else {
+        sz = pool.getSize(idx);
+      }
+      pool.x[idx] = wrapCpuX(pool.x[idx] + pool.vx[idx] * epoch.dt);
+      pool.y[idx] = wrapCpuY(pool.y[idx] - pool.vy[idx] * epoch.dt, sz);
+    }
+    epoch.hotBits[w] |= bit;
+  }
+
   // Destroy rock with score (player bullet / Destructo shield) or without score (alien bullet / mine)
   // (seg2:21b3..24ff & seg3:1b0e..1e25).
   _destroyRock(rock, awardScore, impactSource = null) {
@@ -1251,58 +1276,252 @@ export class YaacEngine {
     this.onSfx('explode');
   }
 
-  _destroyRocksBatch(indices, awardScore) {
+  _destroyRocksBatch(indices, awardScore, outTierCounts = null) {
     const n = indices.length;
-    if (n === 0) return 0;
+    if (n === 0) {
+      if (outTierCounts !== null) outTierCounts[4] = 0;
+      return 0;
+    }
     const pool = this._rockPool;
     if (pool.overflow !== null) {
       let killed = 0;
+      let c0 = 0;
+      let c1 = 0;
+      let c2 = 0;
+      let c3 = 0;
       for (let k = 0; k < n; k++) {
         const idx = indices[k];
         if (pool.isDead(idx)) continue;
+        const sz = pool.getSize(idx);
+        if (sz === 24) c0++;
+        else if (sz === 32) c1++;
+        else if (sz === 48) c2++;
+        else if (sz === 64) c3++;
         this._destroyRock(pool.scratchView(idx), awardScore, null);
         killed++;
       }
+      if (outTierCounts !== null) {
+        outTierCounts[0] = c0;
+        outTierCounts[1] = c1;
+        outTierCounts[2] = c2;
+        outTierCounts[3] = c3;
+        outTierCounts[4] = 1;
+      }
       return killed;
     }
-    let totalScore = 0;
+
+    const packed = pool.packed;
+    if (this._batchKilledIdx.length < n) {
+      let cap = this._batchKilledIdx.length || 256;
+      while (cap < n) cap *= 2;
+      this._batchKilledIdx = new Int32Array(cap);
+    }
+    const killedIdx = this._batchKilledIdx;
     let killed = 0;
+    let splitsNeeded = 0;
+    let c0 = 0;
+    let c1 = 0;
+    let c2 = 0;
+    let c3 = 0;
+
     for (let k = 0; k < n; k++) {
       const idx = indices[k];
-      const packed = pool.packed;
       const p = packed[idx];
       if (p < 0) continue;
       packed[idx] = p | (1 << 31);
-      pool.deadCount++;
-      pool.hasDead = true;
-      this._rocksHasDead = true;
-      const sz = unpackRockSize(p);
-      const rx = pool.x[idx];
-      const ry = pool.y[idx];
-      const rvx = pool.vx[idx];
-      const rvy = pool.vy[idx];
-      if (sz === 32) {
-        this._spawnRockIdx(24, rx, ry, rvx, rvy);
-        this._spawnRockIdx(24, rx + 8, ry - 8, -rvx, -rvy);
-      } else if (sz === 48) {
-        this._spawnRockIdx(32, rx, ry, rvx, -rvy);
-        this._spawnRockIdx(24, rx + 24, ry - 24, -rvx, rvy);
-      } else if (sz === 64) {
-        this._spawnRockIdx(48, rx, ry, rvx, rvy);
-        this._spawnRockIdx(32, rx + 16, ry - 32, rvx, -rvy);
-        this._spawnRockIdx(24, rx + 40, ry - 16, -rvx, rvy);
+      killedIdx[killed++] = idx;
+      const sc = (p >>> 20) & 3;
+      if (sc === 0) {
+        c0++;
+      } else if (sc === 1) {
+        c1++;
+        splitsNeeded += 2;
+      } else if (sc === 2) {
+        c2++;
+        splitsNeeded += 2;
+      } else {
+        c3++;
+        splitsNeeded += 3;
       }
-      const tier = ROCK_TIERS[sz];
-      if (awardScore) totalScore += tier.score;
-      killed++;
-      if (killed <= 32) {
+    }
+    const totalScore = awardScore
+      ? c0 * ROCK_TIERS[24].score +
+        c1 * ROCK_TIERS[32].score +
+        c2 * ROCK_TIERS[48].score +
+        c3 * ROCK_TIERS[64].score
+      : 0;
+
+    if (outTierCounts !== null) {
+      outTierCounts[0] = c0;
+      outTierCounts[1] = c1;
+      outTierCounts[2] = c2;
+      outTierCounts[3] = c3;
+      outTierCounts[4] = 1;
+    }
+    if (killed === 0) return 0;
+
+    pool.deadCount += killed;
+    pool.hasDead = true;
+    this._rocksHasDead = true;
+
+    const epoch = this._epoch && this._epoch.active ? this._epoch : null;
+    const epCount = epoch !== null ? epoch.epochRockCount : 0;
+    const dt = epoch !== null ? epoch.dt : 0;
+
+    if (splitsNeeded === 0) {
+      const xArr = pool.x;
+      const yArr = pool.y;
+      const vxArr = pool.vx;
+      const vyArr = pool.vy;
+      const hotBits = epoch !== null ? epoch.hotBits : null;
+      const shrapnel24 = ROCK_TIERS[24].shrapnel;
+      const shrapLimit = killed < 32 ? killed : 32;
+      for (let k = 0; k < shrapLimit; k++) {
+        const idx = killedIdx[k];
+        let rx = xArr[idx];
+        let ry = yArr[idx];
+        const rvx = vxArr[idx];
+        const rvy = vyArr[idx];
+        if (hotBits !== null && idx < epCount) {
+          const w = idx >>> 5;
+          const bit = 1 << (idx & 31);
+          if ((hotBits[w] & bit) === 0) {
+            if (dt > 0) {
+              rx = wrapCpuX(rx + rvx * dt);
+              ry = wrapCpuY(ry - rvy * dt, 24);
+              xArr[idx] = rx;
+              yArr[idx] = ry;
+            }
+            hotBits[w] |= bit;
+          }
+        }
+        this._spawnShrapnel(rx + 12, ry - 12, shrapnel24, false);
+        this._spawnFireball(rx + 12, ry - 12, rvx, rvy);
+      }
+      if (hotBits !== null) {
+        for (let k = shrapLimit; k < killed; k++) {
+          const idx = killedIdx[k];
+          if (idx < epCount) {
+            hotBits[idx >>> 5] |= 1 << (idx & 31);
+          }
+        }
+      }
+      if (awardScore && totalScore > 0) this.addScore(totalScore);
+      this.onSfx('explode');
+      return killed;
+    }
+
+    const startWrite = pool.length;
+    const endWrite = startWrite + splitsNeeded;
+    pool._ensureCapacity(endWrite);
+    if (epoch !== null) ensureEpochHotCapacity(epoch, endWrite);
+
+    const xArr = pool.x;
+    const yArr = pool.y;
+    const vxArr = pool.vx;
+    const vyArr = pool.vy;
+    const afterPacked = pool.packed;
+    const hotBits = epoch !== null ? epoch.hotBits : null;
+    const hotList = epoch !== null ? epoch.hotList : null;
+    let hWrite = hotList !== null ? hotList.length : 0;
+    const syncHot = epoch !== null && epoch._hotSyncLen === hWrite;
+    if (hotList !== null) hotList.length = hWrite + splitsNeeded;
+    let wIdx = startWrite;
+
+    const emitChild = (cSize, cSzCode, cx, cy, cvx, cvy) => {
+      const frame = this.randInt(DIR_COUNT) + 1;
+      const spin = this.randInt(2) === 0 ? 1 : -1;
+      if (cSize > pool.maxSize) pool.maxSize = cSize;
+      if (!(cvx >= -24 && cvx <= 24 && vyBoundsOk(cvy) && cx >= -64 && cx < 564 && cy >= -64 && cy < 528)) {
+        pool.hasUnboundedMotion = true;
+      }
+      const cix = Math.round(cx);
+      const ciy = Math.round(cy);
+      xArr[wIdx] = cx;
+      yArr[wIdx] = cy;
+      vxArr[wIdx] = cvx;
+      vyArr[wIdx] = cvy;
+      if (
+        cix >= -ROCK_PACK_BIAS &&
+        cix <= 1023 - ROCK_PACK_BIAS &&
+        ciy >= -ROCK_PACK_BIAS &&
+        ciy <= 1023 - ROCK_PACK_BIAS
+      ) {
+        afterPacked[wIdx] =
+          ((spin === -1 ? 0 : 2) << 27) |
+          (((frame - 1) & 31) << 22) |
+          (cSzCode << 20) |
+          (((cix + ROCK_PACK_BIAS) & 1023) << 10) |
+          ((ciy + ROCK_PACK_BIAS) & 1023);
+      } else {
+        afterPacked[wIdx] = 0;
+        if (!pool.overflow) pool.overflow = new Map();
+        pool.overflow.set(wIdx, {
+          size: cSize,
+          ix: cix,
+          iy: ciy,
+          frame,
+          spin,
+          dead: false,
+        });
+      }
+      if (hotBits !== null) {
+        hotBits[wIdx >>> 5] |= 1 << (wIdx & 31);
+        hotList[hWrite++] = wIdx;
+      }
+      wIdx++;
+    };
+    function vyBoundsOk(v) { return v >= -24 && v <= 24; }
+
+    for (let k = 0; k < killed; k++) {
+      const idx = killedIdx[k];
+      const sc = (afterPacked[idx] >>> 20) & 3;
+      if (sc === 0 && k >= 32) {
+        if (hotBits !== null && idx < epCount) {
+          hotBits[idx >>> 5] |= 1 << (idx & 31);
+        }
+        continue;
+      }
+      const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+      let rx = xArr[idx];
+      let ry = yArr[idx];
+      const rvx = vxArr[idx];
+      const rvy = vyArr[idx];
+      if (hotBits !== null && idx < epCount) {
+        const w = idx >>> 5;
+        const bit = 1 << (idx & 31);
+        if ((hotBits[w] & bit) === 0) {
+          if (dt > 0) {
+            rx = wrapCpuX(rx + rvx * dt);
+            ry = wrapCpuY(ry - rvy * dt, sz);
+            xArr[idx] = rx;
+            yArr[idx] = ry;
+          }
+          hotBits[w] |= bit;
+        }
+      }
+      if (sc === 1) {
+        emitChild(24, 0, rx, ry, rvx, rvy);
+        emitChild(24, 0, rx + 8, ry - 8, -rvx, -rvy);
+      } else if (sc === 2) {
+        emitChild(32, 1, rx, ry, rvx, -rvy);
+        emitChild(24, 0, rx + 24, ry - 24, -rvx, rvy);
+      } else if (sc === 3) {
+        emitChild(48, 2, rx, ry, rvx, rvy);
+        emitChild(32, 1, rx + 16, ry - 32, rvx, -rvy);
+        emitChild(24, 0, rx + 40, ry - 16, -rvx, rvy);
+      }
+      if (k < 32) {
         const half = sz * 0.5;
-        this._spawnShrapnel(rx + half, ry - half, tier.shrapnel, false);
+        const shrapnel = ROCK_TIERS[sz].shrapnel;
+        this._spawnShrapnel(rx + half, ry - half, shrapnel, false);
         this._spawnFireball(rx + half, ry - half, rvx, rvy);
       }
     }
+    pool.length = endWrite;
+    if (syncHot) epoch._hotSyncLen = hWrite;
     if (awardScore && totalScore > 0) this.addScore(totalScore);
-    if (killed > 0) this.onSfx('explode');
+    this.onSfx('explode');
     return killed;
   }
 
@@ -1940,11 +2159,40 @@ export class YaacEngine {
       this._initEpochIfEligible();
     }
     if (this._epoch && this._epoch.active) {
-      this._epoch.dt++;
-      const hotList = this._epoch.hotList;
+      const epoch = this._epoch;
+      epoch.dt++;
       let anyDead = false;
-      for (let k = 0; k < hotList.length; k++) {
-        if (stepSingleCpuRock(pool, hotList[k])) anyDead = true;
+      if (
+        epoch.useWasmTile32 &&
+        pool.overflow === null &&
+        !pool.hasUnboundedMotion &&
+        syncEpochTile32Wasm(pool, epoch)
+      ) {
+        const hotInCount = epoch._hotInCount;
+        if (hotInCount > 0) {
+          const hotIn = pool._wasmEpoch.hotInEpoch;
+          for (let k = 0; k < hotInCount; k++) {
+            if (stepSingleCpuRock(pool, hotIn[k])) anyDead = true;
+          }
+        }
+        const epCount = epoch.epochRockCount;
+        const tailLen = pool.length - epCount;
+        if (tailLen > 0) {
+          const o = pool._wasmOffsets;
+          const ep8 = epCount * 8;
+          if (
+            pool._wasmInst.exports.stepRocksSimd(
+              o.x + ep8, o.y + ep8, o.vx + ep8, o.vy + ep8, o.packed + epCount * 4, tailLen
+            ) !== 0
+          ) {
+            anyDead = true;
+          }
+        }
+      } else {
+        const hotList = epoch.hotList;
+        for (let k = 0; k < hotList.length; k++) {
+          if (stepSingleCpuRock(pool, hotList[k])) anyDead = true;
+        }
       }
       this._rockGridValid = false;
       if (anyDead) this._compactRocksIfNeeded(false);
@@ -2103,7 +2351,7 @@ export class YaacEngine {
         // Player bullet vs rocks (seg3:176e..18ea).
         const rIdx = this._findFirstHitRockIdx(b, useGrid, initialRockCount);
         if (rIdx !== -1) {
-          if (epochActive) materializeSingleEpochRock(pool, this._epoch, rIdx, false);
+          if (epochActive) this._materializeDeadEpochRockPos(pool, this._epoch, rIdx);
           b.life = 0;
           const postVx = (pool.vx[rIdx] + b.vx) * 0.5;
           const postVy = (pool.vy[rIdx] + b.vy) * 0.5;
@@ -2130,7 +2378,7 @@ export class YaacEngine {
         // Enemy bullet / mine vs rocks: splits & explodes without score (seg3:1a1f..1e37).
         const rIdx = this._findFirstHitRockIdx(b, useGrid, initialRockCount);
         if (rIdx !== -1) {
-          if (epochActive) materializeSingleEpochRock(pool, this._epoch, rIdx, false);
+          if (epochActive) this._materializeDeadEpochRockPos(pool, this._epoch, rIdx);
           b.life = 0;
           this._destroyRock(pool.scratchView(rIdx), false, b);
           rocksKilled = true;
@@ -2574,13 +2822,16 @@ export class YaacEngine {
         if (this._epoch && this._epoch.active) {
           queryEpochAllHits(pool, this._epoch, this._epoch.dt, sx, sy, sr, hits);
           if (shieldActive && this.destructoShield && this._easyOutermostFirst && hits.length > 0) {
+            const repulsor = this.repulsorShield;
             for (let k = 0; k < hits.length; k++) {
               const rIdx = hits[k];
               if (packed[rIdx] < 0) continue;
-              materializeSingleEpochRock(pool, this._epoch, rIdx, false);
+              if (repulsor) {
+                this._materializeDeadEpochRockPos(pool, this._epoch, rIdx);
+              }
               s.vx = clampSpeed(s.vx + vxArr[rIdx], MAX_SHIP_SPEED);
               s.vy = clampSpeed(s.vy + vyArr[rIdx], MAX_SHIP_SPEED);
-              if (this.repulsorShield) {
+              if (repulsor) {
                 vxArr[rIdx] = clampSpeed(vxArr[rIdx] - s.vx, MAX_SHIELD_IMPULSE_VEL);
                 vyArr[rIdx] = clampSpeed(vyArr[rIdx] - s.vy, MAX_SHIELD_IMPULSE_VEL);
               }
@@ -2591,7 +2842,11 @@ export class YaacEngine {
               const rIdx = hits[k];
               if (packed[rIdx] < 0) continue;
               if (shieldActive) {
-                materializeSingleEpochRock(pool, this._epoch, rIdx, !this.destructoShield);
+                if (this.destructoShield) {
+                  this._materializeDeadEpochRockPos(pool, this._epoch, rIdx);
+                } else {
+                  materializeSingleEpochRock(pool, this._epoch, rIdx, true);
+                }
                 s.vx = clampSpeed(s.vx + vxArr[rIdx], MAX_SHIP_SPEED);
                 s.vy = clampSpeed(s.vy + vyArr[rIdx], MAX_SHIP_SPEED);
                 if (this.repulsorShield) {
