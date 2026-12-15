@@ -34,8 +34,10 @@ import {
   RENDER_EASY_WGSL,
   RENDER_STAR_U32_OFFSET,
   RENDER_UNIFORM_BYTES,
+  REPLENISH_PREPARE_WGSL,
   ROCK_STRIDE_BYTES,
   SHRAPNEL_STRIDE_BYTES,
+  SPAWN_APPEND_WGSL,
   SPAWN_WAVE_WGSL,
   STEP_BULLETS_U32_OFFSET,
   STEP_EASY_WGSL,
@@ -72,6 +74,15 @@ import {
   sanitizeEasySettings,
 } from '../mods/easy-button.js';
 import { createUnboundedScoreController, initUnboundedScoreMod } from '../mods/unbounded-score.js';
+import {
+  DEFAULT_CPU_RESERVOIR_THRESHOLD,
+  DEFAULT_CPU_RESERVOIR_WINDOW,
+  DEFAULT_GPU_RESERVOIR_THRESHOLD,
+  DEFAULT_GPU_RESERVOIR_WINDOW,
+  RockReservoir,
+  computeWaveRockCountBigInt,
+  generateEdgeRockParams,
+} from '../mods/rock-reservoir.js';
 import { rectsOverlap } from '../mods/window-manager.js';
 import { GameState, ROCK_TIERS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from '../src/constants.js';
 import { IndexedFramebuffer, loadGraphicsAssets } from '../src/assets.js';
@@ -5204,4 +5215,529 @@ test('Wave G5: time-sliced double-buffered buildEpoch parity across mid-build ki
   } finally {
     setWasmSimdEnabled(prevSimd);
   }
+});
+
+test('Wave G6: RockReservoir BigInt math, drawBatch replenishment, border PRNG, and JSON round-trip', () => {
+  assert.equal(computeWaveRockCountBigInt(1), 3n);
+  assert.equal(computeWaveRockCountBigInt(10_000_000), 25_000_015n);
+  assert.equal(computeWaveRockCountBigInt(100_000_000), 250_000_015n);
+  assert.equal(computeWaveRockCountBigInt(1_000_000_000), 2_500_000_015n);
+
+  const res = new RockReservoir({
+    threshold: DEFAULT_CPU_RESERVOIR_THRESHOLD,
+    windowSize: DEFAULT_CPU_RESERVOIR_WINDOW,
+  });
+  const initInfo = res.initWave(100_000_000, {
+    threshold: DEFAULT_CPU_RESERVOIR_THRESHOLD,
+    windowSize: DEFAULT_CPU_RESERVOIR_WINDOW,
+    seed: 0x13572468,
+  });
+  assert.equal(initInfo.active, true);
+  assert.equal(initInfo.initialSpawnCount, DEFAULT_CPU_RESERVOIR_WINDOW);
+  assert.equal(res.active, true);
+  assert.equal(res.babyRocks, true);
+  assert.equal(res.fastRocks, false);
+  assert.equal(res.reserveRemaining, 250_000_015n - BigInt(DEFAULT_CPU_RESERVOIR_WINDOW));
+  assert.equal(res.streamSeq, DEFAULT_CPU_RESERVOIR_WINDOW);
+
+  const batch = res.consumeBatch(1000);
+  assert.equal(batch.count, 1000);
+  assert.equal(batch.startSeq, DEFAULT_CPU_RESERVOIR_WINDOW);
+  assert.equal(res.replenishedTotal, 1000n);
+  assert.equal(res.streamSeq, DEFAULT_CPU_RESERVOIR_WINDOW + 1000);
+
+  const json = res.serialize();
+  const roundTrip = new RockReservoir({
+    threshold: DEFAULT_CPU_RESERVOIR_THRESHOLD,
+    windowSize: DEFAULT_CPU_RESERVOIR_WINDOW,
+  });
+  assert.equal(roundTrip.restore(json), true);
+  assert.equal(roundTrip.active, true);
+  assert.equal(roundTrip.waveBigInt, 100_000_000n);
+  assert.equal(roundTrip.reserveRemaining, res.reserveRemaining);
+  assert.equal(roundTrip.replenishedTotal, 1000n);
+  assert.equal(roundTrip.streamSeq, res.streamSeq);
+
+  const p0 = generateEdgeRockParams(100_000_000, 0, 0x13572468, false, true);
+  const p1 = generateEdgeRockParams(100_000_000, 1, 0x13572468, false, true);
+  assert.equal(p0.size, 24);
+  assert.ok(p0.x !== p1.x || p0.y !== p1.y);
+  assert.ok(p0.x >= -32 && p0.x <= VIRTUAL_WIDTH + 32);
+  assert.ok(p0.y >= -32 && p0.y <= VIRTUAL_HEIGHT + 32);
+});
+
+test('Wave G6: CPU Wave 10M/100M/1B virtualized streaming reservoir, exact replenishment & wave-clear boundary, and O(1) Save/Load', async () => {
+  const assets = await getAssets();
+
+  // 1) Wave 10M, Wave 100M, Wave 1B instant start with bounded memory & exact BigInt stats
+  {
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+    const storeMap = new Map();
+    const storage = {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+    };
+    const scoreCtrl = createUnboundedScoreController({ engine, storage });
+    const easyCtrl = createEasyController({ engine });
+
+    for (const [waveN, expectedTotal] of [
+      [10_000_000, 25_000_015],
+      [100_000_000, 250_000_015],
+      [1_000_000_000, 2_500_000_015],
+    ]) {
+      const t0 = performance.now();
+      scoreCtrl.startAtWave(waveN);
+      const jumpMs = performance.now() - t0;
+      assert.ok(jumpMs < 250, `startAtWave(${waveN}) took ${jumpMs.toFixed(1)}ms (>250ms)`);
+      assert.equal(engine.wave, waveN);
+      assert.equal(engine.rocks.length, DEFAULT_CPU_RESERVOIR_WINDOW);
+      const stats = scoreCtrl.getStats();
+      assert.equal(stats.rocksLeft.reservoirActive, true);
+      assert.equal(stats.rocksLeft.materializedLive, DEFAULT_CPU_RESERVOIR_WINDOW);
+      assert.equal(stats.rocksLeft.live, expectedTotal);
+      assert.equal(stats.peakRocks, expectedTotal);
+      assert.equal(typeof stats.startBaselineRocks, waveN >= 100_000_000 ? 'bigint' : 'number');
+    }
+
+    // Kill a rock at Wave 1B (where counters.rocks.total is BigInt > MAX_SAFE_INTEGER) -> zero TypeError!
+    easyCtrl.toggle();
+    engine.setAction('fire', true);
+    engine.setAction('shield', true);
+    const beforeTotal = BigInt(scoreCtrl.getStats().rocks.total);
+    engine._destroyRock(engine.rocks[0], true, { alive: true });
+    assert.equal(BigInt(scoreCtrl.getStats().rocks.total), beforeTotal + 1n);
+    assert.equal(scoreCtrl.getStats().earnedRocks, 1);
+
+    // Step ticks at Wave 1B stay < 20ms/tick
+    for (let i = 0; i < 3; i++) {
+      engine.stepTick();
+      engine.getFrameRgba();
+      scoreCtrl.getStats();
+    }
+    const tPlay = performance.now();
+    for (let i = 0; i < 6; i++) {
+      engine.stepTick();
+      engine.getFrameRgba();
+      scoreCtrl.getStats();
+    }
+    const avgPlayMs = (performance.now() - tPlay) / 6;
+    assert.ok(avgPlayMs < 20, `Wave 1B streaming CPU avg ${avgPlayMs.toFixed(2)}ms exceeded 20ms`);
+
+    // O(1) Save/Load at Wave 1B: payload omits rocks[], preserves BigInt reserve & telemetry!
+    const preSaveLive = scoreCtrl.getStats().rocksLeft.live;
+    const preSaveScore = scoreCtrl.getScore();
+    const saveRes = scoreCtrl.saveSlot(0);
+    assert.equal(saveRes.ok, true);
+    assert.equal(saveRes.payload.engineState.rocks.length, 0);
+    assert.equal(saveRes.payload.engineState.reservoir.compactO1, true);
+    const jsonText = scoreCtrl.exportSaveJson(0);
+    assert.ok(jsonText.length < 100_000, `O(1) save JSON must be compact (<100KB, got ${jsonText.length})`);
+
+    scoreCtrl.startAtWave(1);
+    assert.equal(engine.rocks.length, 3);
+    assert.equal(scoreCtrl.getCpuReservoirState(), null);
+
+    const loadRes = scoreCtrl.loadSlot(0);
+    assert.equal(loadRes.ok, true);
+    assert.equal(engine.wave, 1_000_000_000);
+    assert.equal(engine.rocks.length, DEFAULT_CPU_RESERVOIR_WINDOW);
+    assert.equal(scoreCtrl.getScore(), preSaveScore);
+    assert.equal(scoreCtrl.getStats().rocksLeft.live, preSaveLive);
+    assert.equal(scoreCtrl.getStats().rocksLeft.reservoirActive, true);
+
+    easyCtrl.destroy();
+    scoreCtrl.destroy();
+  }
+
+  // 2) Exact replenishment & wave-clear boundary on Normal (4-tier split) and Baby waves
+  for (const [testWave, expectedInitRocks, remPerRoot] of [
+    [200, 515, 1n], // BABY ROCKS: 103*5 = 515
+    [401, 203, 10n], // Normal 64px rocks: 203*10 = 2030 total kills
+  ]) {
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.25 });
+    engine.cpuReservoirThreshold = 100;
+    engine.cpuReservoirWindow = 32;
+    const scoreCtrl = createUnboundedScoreController({ engine, storage: null });
+    scoreCtrl.startAtWave(testWave);
+
+    assert.equal(engine.rocks.length, 32);
+    assert.equal(scoreCtrl.getCpuReservoirState().reserveRemaining, String(expectedInitRocks - 32));
+    assert.equal(scoreCtrl.getStats().rocksLeft.live, expectedInitRocks);
+    assert.equal(scoreCtrl.getStats().rocksLeft.total, Number(BigInt(expectedInitRocks) * remPerRoot));
+
+    // Destroy all 32 materialized rocks in one burst while reserveRemaining > 0:
+    // _checkAlienSpawns hook must replenish BEFORE wave-clear check so wave stays on testWave!
+    for (let i = 0; i < engine.rocks.length; i++) {
+      if (!engine.rocks[i].dead) {
+        engine._destroyRock(engine.rocks[i], true, { alive: true });
+      }
+    }
+    engine._fireballPool.clear();
+    engine._fireballTicksRemaining = 0;
+    engine.stepTick();
+    assert.equal(engine.wave, testWave, `Wave ${testWave} must NOT advance while reservoir has remaining rocks`);
+    assert.ok(engine._rockPool.aliveCount > 0, `Wave ${testWave} replenished active rocks before wave-clear check`);
+
+    // Drain the rest of the wave cleanly and verify it advances to testWave + 1 once empty
+    let guard = 0;
+    while (engine.wave === testWave && guard++ < 500) {
+      for (let i = 0; i < engine.rocks.length; i++) {
+        if (!engine.rocks[i].dead) {
+          engine._destroyRock(engine.rocks[i], true, { alive: true });
+        }
+      }
+      engine._fireballPool.clear();
+      engine._fireballTicksRemaining = 0;
+      engine.stepTick();
+    }
+    assert.equal(engine.wave, testWave + 1, `Wave ${testWave} must advance cleanly once reservoir + materialized rocks reach 0`);
+
+    scoreCtrl.destroy();
+  }
+
+  // 3) DOM SCORE+ renders Wave 10M rocksLeft with active window without error
+  {
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+    const dom = makeFakeDom();
+    const scoreMod = initUnboundedScoreMod({ engine, ui: dom.ui, doc: dom.doc, win: dom.win, storage: null });
+    scoreMod.controller.startAtWave(10_000_000);
+    const stats = scoreMod.controller.getStats();
+    assert.equal(stats.rocksLeft.live, 25_000_015);
+    assert.equal(stats.rocksLeft.materializedLive, DEFAULT_CPU_RESERVOIR_WINDOW);
+    scoreMod.destroy();
+  }
+});
+
+test('Wave G6: WebGPU SPAWN_APPEND_WGSL + SPAWN_WAVE_WGSL + foldCounterBlock(replenishedCount) + bridge O(1) save', async () => {
+  const assets = await getAssets();
+  assert.match(SPAWN_APPEND_WGSL, /fn pack_rock/);
+  assert.match(SPAWN_APPEND_WGSL, /ReplenishScratch/);
+  assert.match(REPLENISH_PREPARE_WGSL, /replenished_count/);
+  assert.match(SPAWN_WAVE_WGSL, /fn pack_rock/);
+
+  // Verify foldCounterBlock decodes replenishedCount at word 11 (bytes 44..47 in staging buffer)
+  const sampleView = new Uint32Array(16);
+  sampleView[0] = 250;
+  sampleView[5] = 1; // kills_24
+  sampleView[11] = 42; // replenishedCount
+  sampleView[13] = 512; // tailCount (rocksAlive = tailCount - deadCount)
+  const folded = foldCounterBlock(sampleView);
+  assert.equal(folded.replenishedCount, 42);
+  assert.equal(folded.rocksAlive, 512);
+
+  // Mock WebGPU engine exercising reservoir spawn, staging sync feedback, O(1) save, and GPU->CPU handoff
+  const prevBuf = globalThis.GPUBufferUsage;
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevShd = globalThis.GPUShaderStage;
+  const prevMap = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage = { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4, UNIFORM: 8, INDIRECT: 16, MAP_READ: 32 };
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 1, COPY_DST: 2 };
+  globalThis.GPUShaderStage = { COMPUTE: 1, VERTEX: 2, FRAGMENT: 4 };
+  globalThis.GPUMapMode = { READ: 1 };
+
+  try {
+    let nextReplenishedWord = 0;
+    let nextAliveWord = 512;
+    const mockDevice = {
+      limits: {
+        maxStorageBufferBindingSize: 512 * 1024 * 1024,
+        maxBufferSize: 512 * 1024 * 1024,
+      },
+      lost: new Promise(() => {}),
+      queue: { writeTexture() {}, writeBuffer() {}, submit() {} },
+      createCommandEncoder() {
+        return {
+          clearBuffer() {},
+          copyBufferToBuffer() {},
+          beginComputePass() {
+            return {
+              setPipeline() {},
+              setBindGroup() {},
+              dispatchWorkgroups() {},
+              end() {},
+            };
+          },
+          beginRenderPass() {
+            return {
+              setPipeline() {},
+              setBindGroup() {},
+              drawIndirect() {},
+              end() {},
+            };
+          },
+          finish() { return {}; },
+        };
+      },
+      createTexture() { return { createView() { return {}; }, destroy() {} }; },
+      createSampler() { return {}; },
+      createBuffer(desc) {
+        return {
+          size: desc.size,
+          async mapAsync() {},
+          getMappedRange() {
+            const buf = new ArrayBuffer(64);
+            const u32 = new Uint32Array(buf);
+            u32[11] = nextReplenishedWord;
+            u32[13] = nextAliveWord;
+            return buf;
+          },
+          unmap() {},
+          destroy() {},
+        };
+      },
+      createShaderModule() { return {}; },
+      createBindGroupLayout() { return {}; },
+      createPipelineLayout() { return {}; },
+      createComputePipelineAsync: async () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBindGroup() { return {}; },
+    };
+
+    const ge = new WebGPUEasyEngine({
+      canvas: { hidden: true, getContext: (t) => (t === 'webgpu' ? { configure() {} } : null) },
+      assets,
+      isMobile: false,
+    });
+    const ok = await ge.init({
+      supported: true,
+      isMobile: false,
+      maxStorageBufferBindingSize: 512 * 1024 * 1024,
+      maxBufferSize: 512 * 1024 * 1024,
+      adapter: { requestDevice: async () => mockDevice },
+    });
+    assert.equal(ok, true);
+
+    // Spawn Wave 100,000,000 (250,000,015 rocks) with small reservoir window 512
+    const spawned = ge.spawnWave(100_000_000, 1, {
+      reservoirThreshold: 1000,
+      reservoirWindow: 512,
+    });
+    assert.equal(spawned, true);
+    assert.equal(ge.reservoir.active, true);
+    assert.equal(ge.lastKnownRocksAlive, 512);
+    assert.equal(ge.reservoir.reserveRemaining, 250_000_015n - 512n);
+
+    // Simulate staging counter feedback reporting 128 rocks replenished
+    let waveClearedCalls = 0;
+    ge.onWaveCleared = () => { waveClearedCalls++; };
+    nextReplenishedWord = 128;
+    nextAliveWord = 512;
+    ge.scheduler.syncIntervalTicks = 1;
+    ge.beginFrame();
+    ge.packSubStep(0, { tick: 1, ship: { x: 250, y: 200, vx: 0, vy: 0, dir: 1, shieldOn: false, alive: true }, bullets: [] });
+    ge.commitSubSteps(1);
+    ge.endFrame();
+    await ge.flushSync();
+
+    assert.equal(ge.reservoir.reserveRemaining, 250_000_015n - 512n - 128n);
+    assert.equal(ge.reservoir.replenishedTotal, 128n);
+
+    // Even if alive briefly hits 0 while reserveRemaining > 0n, wave must NOT clear early!
+    nextReplenishedWord = 0;
+    nextAliveWord = 0;
+    ge.beginFrame();
+    ge.packSubStep(0, { tick: 2, ship: { x: 250, y: 200, vx: 0, vy: 0, dir: 1, shieldOn: false, alive: true }, bullets: [] });
+    ge.commitSubSteps(1);
+    ge.endFrame();
+    await ge.flushSync();
+    assert.equal(waveClearedCalls, 0, 'GPU wave must NOT clear while reservoir reserveRemaining > 0');
+
+    // Verify bridge O(1) save when GPU reservoir is active
+    const engine = new YaacEngine(assets, { instantTransitions: true });
+    const dom = makeFakeDom();
+    const easyCtrl = createEasyController({
+      engine,
+      ui: dom.ui,
+      gpuEngine: ge,
+      storage: null,
+    });
+    const scoreCtrl = createUnboundedScoreController({ engine, storage: null });
+    easyCtrl.setSettings({ ...easyCtrl.getSettings(), gpuWgsl: true });
+    scoreCtrl.startAtWave(100_000_000);
+    assert.equal(easyCtrl.isGpuActive(), true);
+    const prep = await engine._gpuEasyBridge.prepareRocksForSave();
+    assert.equal(prep.ok, true);
+    assert.equal(prep.reservoirO1, true);
+    const saved = scoreCtrl.saveSlot(0);
+    assert.equal(saved.ok, true);
+    assert.equal(saved.payload.engineState.reservoir.compactO1, true);
+    assert.equal(saved.payload.engineState.rocks.length, 0);
+
+    scoreCtrl.destroy();
+    easyCtrl.destroy();
+    ge.destroy();
+  } finally {
+    if (prevBuf === undefined) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = prevBuf;
+    if (prevTex === undefined) delete globalThis.GPUTextureUsage; else globalThis.GPUTextureUsage = prevTex;
+    if (prevShd === undefined) delete globalThis.GPUShaderStage; else globalThis.GPUShaderStage = prevShd;
+    if (prevMap === undefined) delete globalThis.GPUMapMode; else globalThis.GPUMapMode = prevMap;
+  }
+});
+
+test('Wave G6 regressions: epoch continuity across CPU replenishment, cross-backend Save/Load window clamping, and BigInt addCounterPreserveInt', async () => {
+  const { YaacEngine } = await import('../src/engine.js');
+  const { createUnboundedScoreController } = await import('../mods/unbounded-score.js');
+  const { addCounterPreserveInt, DEFAULT_CPU_RESERVOIR_WINDOW } = await import('../mods/rock-reservoir.js');
+  const { evalAnalyticalCpuPos } = await import('../src/spatial_ballistics.js');
+  const { WebGPUEasyEngine } = await import('../mods/gpu-easy.js');
+  const assets = await getAssets();
+
+  // 1. addCounterPreserveInt exactness above MAX_SAFE_INTEGER
+  assert.equal(addCounterPreserveInt(16384, 10_000_000_000_000_007n), 10_000_000_000_016_391n);
+  assert.equal(addCounterPreserveInt(100, 500n), 600);
+
+  // 2. CPU epoch continuity across replenishment (untouched rocks never teleport backward)
+  const storeMap = new Map();
+  const storage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+  const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.37 });
+  const scoreCtrl = createUnboundedScoreController({ engine, storage });
+  scoreCtrl.startAtWave(10_000_000); // > reservoir threshold, uses 16,384 window (> TEMPORAL_BUCKET_THRESHOLD 4096)
+  assert.equal(engine._rockPool.length, DEFAULT_CPU_RESERVOIR_WINDOW);
+
+  // Step 4 ticks so epoch is active and dt > 0
+  for (let t = 0; t < 4; t++) {
+    engine.stepTick();
+  }
+  assert.equal(engine._epoch?.active, true);
+  const dtBefore = engine._epoch.dt;
+  assert.ok(dtBefore > 0, `expected epoch.dt > 0, got ${dtBefore}`);
+
+  const probeIdx = 500;
+  const probeVx = engine._rockPool.vx[probeIdx];
+  const probeVy = engine._rockPool.vy[probeIdx];
+  const probeSz = engine._rockPool.getSize(probeIdx);
+  const pBefore = evalAnalyticalCpuPos(
+    engine._rockPool.x[probeIdx],
+    engine._rockPool.y[probeIdx],
+    probeVx,
+    probeVy,
+    probeSz,
+    engine._rockPool.getFrame(probeIdx),
+    engine._rockPool.getSpin(probeIdx),
+    dtBefore
+  );
+
+  // Kill 300 rocks at indices 0..299 (>= minBatch 256) so replenishment runs next tick
+  for (let i = 0; i < 300; i++) {
+    engine._rockPool.setDead(i, true);
+  }
+  const remBefore = BigInt(scoreCtrl.getCpuReservoirState().reserveRemaining);
+  engine.stepTick();
+  const remAfter = BigInt(scoreCtrl.getCpuReservoirState().reserveRemaining);
+  assert.ok(remAfter < remBefore, 'replenishment should consume reserveRemaining after 300 kills');
+  assert.equal(engine._epoch?.active, true, 'epoch must stay active across replenishment');
+  assert.equal(engine._epoch.dt, dtBefore + 1, 'epoch dt must advance continuously without resetting');
+
+  // Verify probeIdx rock is at dtBefore+1 (never jumped backward to dt=0!)
+  const pAfter = evalAnalyticalCpuPos(
+    engine._rockPool.x[probeIdx],
+    engine._rockPool.y[probeIdx],
+    probeVx,
+    probeVy,
+    probeSz,
+    engine._rockPool.getFrame(probeIdx),
+    engine._rockPool.getSpin(probeIdx),
+    engine._epoch.dt
+  );
+  const expectedNext = evalAnalyticalCpuPos(pBefore.x, pBefore.y, probeVx, probeVy, probeSz, 1, 1, 1);
+  assert.ok(Math.abs(pAfter.x - expectedNext.x) < 1e-3, `x jumped across replenishment: got ${pAfter.x}, expected ${expectedNext.x}`);
+  assert.ok(Math.abs(pAfter.y - expectedNext.y) < 1e-3, `y jumped across replenishment: got ${pAfter.y}, expected ${expectedNext.y}`);
+
+  // 3. Cross-backend Save/Load: GPU 1,048,576 window save loaded on CPU clamps to DEFAULT_CPU_RESERVOIR_WINDOW (16,384)
+  const saveRes = scoreCtrl.saveSlot(0);
+  assert.equal(saveRes.ok, true);
+  const gpuStylePayload = JSON.parse(JSON.stringify(saveRes.payload));
+  gpuStylePayload.engineState.rocks = [];
+  gpuStylePayload.engineState.reservoir = {
+    active: true,
+    compactO1: true,
+    wave: '100000000',
+    totalInitial: '250000015',
+    threshold: '262144',
+    windowSize: 1_048_576,
+    reserveRemaining: '100000000',
+    seed: 7,
+    streamSeq: 1234,
+    fastRocks: false,
+    babyRocks: false,
+    justMiners: false,
+    bonusORama: false,
+  };
+  const imported = scoreCtrl.importSaveJson(JSON.stringify(gpuStylePayload), 0);
+  assert.equal(imported.ok, true);
+  assert.equal(engine._rockPool.length, DEFAULT_CPU_RESERVOIR_WINDOW);
+  const cpuResAfterLoad = scoreCtrl.getCpuReservoirState();
+  assert.equal(cpuResAfterLoad.windowSize, DEFAULT_CPU_RESERVOIR_WINDOW);
+  assert.equal(cpuResAfterLoad.reserveRemaining, String(100_000_000n - BigInt(DEFAULT_CPU_RESERVOIR_WINDOW)));
+
+  // 4. WebGPUEasyEngine.uploadFromRocks: capacity failure resets reservoir (no leak), and success re-anchors window
+  const prevBuf = globalThis.GPUBufferUsage;
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevShd = globalThis.GPUShaderStage;
+  const prevMap = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage = { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4, UNIFORM: 8, INDIRECT: 16, MAP_READ: 32 };
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 };
+  globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  globalThis.GPUMapMode = { READ: 1 };
+  try {
+    const mkBuf = (size) => ({ size, destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(size), unmap() {} });
+    const mockDevice = {
+      limits: { maxStorageBufferBindingSize: 8 * 1024 * 1024, maxBufferSize: 8 * 1024 * 1024 },
+      lost: new Promise(() => {}),
+      queue: { writeTexture() {}, writeBuffer() {}, submit() {} },
+      createBuffer: ({ size }) => mkBuf(size),
+      createTexture: () => ({ createView: () => ({}), destroy() {} }),
+      createSampler: () => ({}),
+      createCommandEncoder: () => ({
+        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {}, end() {} }),
+        beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, drawIndirect() {}, end() {} }),
+        copyBufferToBuffer() {},
+        clearBuffer() {},
+        finish: () => ({}),
+      }),
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createComputePipelineAsync: async () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBindGroup: () => ({}),
+    };
+    const ge = new WebGPUEasyEngine({
+      canvas: { hidden: true, getContext: (t) => (t === 'webgpu' ? { configure() {} } : null) },
+      assets,
+      isMobile: false,
+    });
+    const initOk = await ge.init({
+      supported: true,
+      isMobile: false,
+      maxStorageBufferBindingSize: 8 * 1024 * 1024,
+      maxBufferSize: 8 * 1024 * 1024,
+      adapter: { requestDevice: async () => mockDevice },
+    });
+    assert.equal(initOk, true);
+
+    // OOM/capacity overflow failure must not leak active reservoir state
+    const hugeList = new Array(ge.maxRockCapacity + 1).fill({ size: 24, x: 10, y: 10, vx: 1, vy: 1, frame: 1, spin: 1, dead: false });
+    const failOk = ge.uploadFromRocks(hugeList, 100_000_000, { reservoirState: cpuResAfterLoad });
+    assert.equal(failOk, false);
+    assert.equal(ge.reservoir.active, false);
+
+    // Valid CPU 16K upload re-anchors GPU window to GPU target window (> 16,384)
+    const upOk = ge.uploadFromRocks(engine.rocks, 100_000_000, { reservoirState: cpuResAfterLoad });
+    assert.equal(upOk, true);
+    assert.equal(ge.reservoir.active, true);
+    assert.equal(ge.reservoir.windowSize, ge._resolveGpuReservoirWindow());
+    assert.ok(ge.reservoir.windowSize > DEFAULT_CPU_RESERVOIR_WINDOW);
+    ge.destroy();
+  } finally {
+    if (prevBuf === undefined) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = prevBuf;
+    if (prevTex === undefined) delete globalThis.GPUTextureUsage; else globalThis.GPUTextureUsage = prevTex;
+    if (prevShd === undefined) delete globalThis.GPUShaderStage; else globalThis.GPUShaderStage = prevShd;
+    if (prevMap === undefined) delete globalThis.GPUMapMode; else globalThis.GPUMapMode = prevMap;
+  }
+
+  scoreCtrl.destroy();
 });

@@ -8,6 +8,10 @@
  */
 
 import {
+  computeWaveRockCountBigInt,
+} from './rock-reservoir.js';
+export { computeWaveRockCountBigInt };
+import {
   COS32,
   DEFAULTS,
   DIR_COUNT,
@@ -1649,8 +1653,8 @@ struct SpawnUniforms {
   fast_rocks: u32,
   baby_rocks: u32,
   seed: u32,
-  _pad0: u32,
-  _pad1: u32,
+  base_dst: u32,
+  stream_seq: u32,
   _pad2: u32,
 };
 
@@ -1674,7 +1678,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     return;
   }
 
-  let h0 = pcg_hash(idx ^ (params.wave * 0x9E3779B9u) ^ params.seed);
+  let seq_id = idx + params.stream_seq;
+  let h0 = pcg_hash(seq_id ^ (params.wave * 0x9E3779B9u) ^ params.seed);
   let h1 = pcg_hash(h0);
   let h2 = pcg_hash(h1);
   let h3 = pcg_hash(h2);
@@ -1702,7 +1707,156 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 
   let frame = (h5 % 32u) + 1u;
   let spin = select(-1, 1, (h6 & 1u) == 0u);
-  rocksOut[idx] = pack_rock(x, y, vx, vy, size, frame, spin, false);
+  rocksOut[params.base_dst + idx] = pack_rock(x, y, vx, vy, size, frame, spin, false);
+}
+`;
+
+export const REPLENISH_PREPARE_WGSL = /* wgsl */ `
+${WGSL_SIM_STRUCTS}
+
+struct ReplenishUniforms {
+  wave: u32,
+  budget: u32,
+  fast_rocks: u32,
+  baby_rocks: u32,
+  seed: u32,
+  stream_seq: u32,
+  window_size: u32,
+  max_rocks: u32,
+};
+
+struct ReplenishScratch {
+  spawn_n: u32,
+  base_dst: u32,
+  stream_seq: u32,
+  _pad0: u32,
+};
+
+struct ReplenishCounters {
+  score_lo: u32,
+  score_hi: u32,
+  kills_64: u32,
+  kills_48: u32,
+  kills_32: u32,
+  kills_24: u32,
+  bullet_kills: u32,
+  shield_kills: u32,
+  bullets_hit: u32,
+  shrapnel_head: u32,
+  ship_hit: u32,
+  shrapnel_last_tick: u32,
+  fireball_head: u32,
+  fireball_last_tick: u32,
+  replenished_count: atomic<u32>,
+  _pad3: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: ReplenishUniforms;
+@group(0) @binding(1) var<storage, read_write> simState: SimState;
+@group(0) @binding(2) var<storage, read_write> dispatchArgs: DispatchArgs;
+@group(0) @binding(3) var<storage, read_write> replenishScratch: ReplenishScratch;
+@group(0) @binding(4) var<storage, read_write> counters: ReplenishCounters;
+
+@compute @workgroup_size(1)
+fn main() {
+  let max_r = min(params.max_rocks, dispatchArgs.max_rocks);
+  let tail = min(simState.tail_count, max_r);
+  let dead = min(simState.dead_count, tail);
+  let alive = tail - dead;
+  let deficit = select(0u, params.window_size - alive, alive < params.window_size);
+  let want = min(deficit, params.budget);
+  let room = max_r - tail;
+  let spawn_n = min(want, room);
+
+  simState.tail_count = tail + spawn_n;
+  replenishScratch.spawn_n = spawn_n;
+  replenishScratch.base_dst = tail;
+  replenishScratch.stream_seq = params.stream_seq;
+  if (spawn_n > 0u) {
+    atomicAdd(&counters.replenished_count, spawn_n);
+  }
+
+  let total_wgs = (spawn_n + 255u) / 256u;
+  let wx = min(total_wgs, 65535u);
+  let safe_wx = max(wx, 1u);
+  dispatchArgs.x = wx;
+  dispatchArgs.y = select(0u, (total_wgs + safe_wx - 1u) / safe_wx, total_wgs > 0u);
+  dispatchArgs.z = 1u;
+}
+`;
+
+export const SPAWN_APPEND_WGSL = /* wgsl */ `
+${WGSL_ROCK_PACK_HELPERS}
+
+struct ReplenishUniforms {
+  wave: u32,
+  budget: u32,
+  fast_rocks: u32,
+  baby_rocks: u32,
+  seed: u32,
+  stream_seq: u32,
+  window_size: u32,
+  max_rocks: u32,
+};
+
+struct ReplenishScratch {
+  spawn_n: u32,
+  base_dst: u32,
+  stream_seq: u32,
+  _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: ReplenishUniforms;
+@group(0) @binding(1) var<storage, read> replenishScratch: ReplenishScratch;
+@group(0) @binding(2) var<storage, read_write> rocksOut: array<Rock>;
+
+fn pcg_hash(v: u32) -> u32 {
+  var state = v * 747796405u + 2891336453u;
+  var word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn u01(h: u32) -> f32 {
+  return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let idx = gid.y * (nwg.x * 256u) + gid.x;
+  if (idx >= replenishScratch.spawn_n) {
+    return;
+  }
+
+  let seq_id = replenishScratch.stream_seq + idx;
+  let h0 = pcg_hash(seq_id ^ (params.wave * 0x9E3779B9u) ^ params.seed);
+  let h1 = pcg_hash(h0);
+  let h2 = pcg_hash(h1);
+  let h3 = pcg_hash(h2);
+  let h4 = pcg_hash(h3);
+  let h5 = pcg_hash(h4);
+  let h6 = pcg_hash(h5);
+
+  let size = select(64u, 24u, params.baby_rocks != 0u);
+  var x: f32;
+  var y: f32;
+  if ((h0 & 1u) == 0u) {
+    x = 32.0 - u01(h1) * 64.0;
+    y = floor(u01(h2) * 400.0);
+  } else {
+    x = floor(u01(h1) * 500.0);
+    y = 32.0 - u01(h2) * 64.0;
+  }
+
+  var vx = u01(h3) * 5.0 - 2.5;
+  var vy = u01(h4) * 5.0 - 2.5;
+  if (params.fast_rocks != 0u) {
+    vx *= 2.0;
+    vy *= 2.0;
+  }
+
+  let frame = (h5 % 32u) + 1u;
+  let spin = select(-1, 1, (h6 & 1u) == 0u);
+  rocksOut[replenishScratch.base_dst + idx] = pack_rock(x, y, vx, vy, size, frame, spin, false);
 }
 `;
 
@@ -2477,6 +2631,7 @@ export function foldCounterBlock(u32View) {
     shrapnelHead: u32View[9] >>> 0,
     shipHit: (u32View[10] >>> 0) > 0,
     shipHitCount: u32View[10] >>> 0,
+    replenishedCount: u32View[11] >>> 0,
     deadCount,
     tailCount,
     rocksAlive,

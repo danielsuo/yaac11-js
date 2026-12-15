@@ -26,8 +26,26 @@ import {
 } from '../src/constants.js';
 import { unpackRockSize } from '../src/rocks.js';
 import { sanitizeEntityMotion } from '../src/engine.js';
+import { DENSE_WASM_SPAWN_THRESHOLD } from '../src/wasm_simd.js';
+import { markEpochRockHot } from '../src/spatial_ballistics.js';
 import { acquireWindowManager, clampWindowRect } from './window-manager.js';
 import { computeWaveRockCount } from './gpu-easy-shaders.js';
+import {
+  DEFAULT_CPU_RESERVOIR_THRESHOLD,
+  DEFAULT_CPU_RESERVOIR_WINDOW,
+  RockReservoir,
+  addCounterPreserveInt,
+  computeWaveModifiersBigInt,
+  computeWaveRockCountBigInt,
+  generateEdgeRockParams,
+  toNonNegBigInt,
+} from './rock-reservoir.js';
+
+export {
+  DEFAULT_CPU_RESERVOIR_THRESHOLD,
+  DEFAULT_CPU_RESERVOIR_WINDOW,
+  computeWaveRockCountBigInt,
+};
 
 export const STOCK_MAX_SCORE = BigInt(DEFAULTS.maxScore);
 export const BEST_SCORE_STORAGE_KEY = 'yaac11.scorePlus.bestScore';
@@ -83,9 +101,9 @@ export function computePacePtsPerMin(score, playTicks) {
 }
 
 export function computeRocksPerSec(earnedRocks, playTicks) {
-  const safeRocks = Math.max(0, Math.trunc(Number(earnedRocks) || 0));
+  const safeRocks = Number(toNonNegativeBigInt(earnedRocks));
   const safeTicks = Math.max(0, Math.trunc(Number(playTicks) || 0));
-  if (safeRocks <= 0 || safeTicks <= 0) return 0;
+  if (!Number.isFinite(safeRocks) || safeRocks <= 0 || safeTicks <= 0) return 0;
   return (safeRocks * 1000) / (safeTicks * TICK_MS);
 }
 
@@ -469,6 +487,16 @@ function cloneStars(list) {
   return out;
 }
 
+function serializeJsonCount(val) {
+  const b = toNonNegativeBigInt(val);
+  return b <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(b) : b.toString();
+}
+
+function toSafeCount(val) {
+  const b = toNonNegativeBigInt(val);
+  return b <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(b) : b;
+}
+
 export function parseFullSavePayload(raw) {
   let obj = raw;
   if (typeof raw === 'string') {
@@ -535,6 +563,26 @@ export function parseFullSavePayload(raw) {
     shrapnel: cloneParticles(eng.shrapnel, 'shrapnel', DEFAULTS.particleSize, DEFAULTS.particleFrames),
     thrustParticles: cloneParticles(eng.thrustParticles, 'thrust', DEFAULTS.particleSize, DEFAULTS.particleFrames),
     stars: cloneStars(eng.stars),
+    reservoir: (() => {
+      const rawRes = eng.reservoir && typeof eng.reservoir === 'object' && eng.reservoir.active ? eng.reservoir : null;
+      if (!rawRes) return null;
+      return {
+        active: true,
+        wave: toNonNegativeBigInt(rawRes.wave ?? wave).toString(),
+        totalInitial: toNonNegativeBigInt(rawRes.totalInitial ?? computeWaveRockCountBigInt(wave)).toString(),
+        threshold: toNonNegativeBigInt(rawRes.threshold ?? DEFAULT_CPU_RESERVOIR_THRESHOLD).toString(),
+        windowSize: intRange(rawRes.windowSize, 1, Number.MAX_SAFE_INTEGER, DEFAULT_CPU_RESERVOIR_WINDOW),
+        reserveRemaining: toNonNegativeBigInt(rawRes.reserveRemaining).toString(),
+        seed: (Number(rawRes.seed) >>> 0) || 1,
+        streamSeq: (Number(rawRes.streamSeq) >>> 0) || 0,
+        fastRocks: Boolean(rawRes.fastRocks ?? eng.fastRocks),
+        babyRocks: Boolean(rawRes.babyRocks ?? eng.babyRocks),
+        justMiners: Boolean(rawRes.justMiners ?? eng.justMiners),
+        bonusORama: Boolean(rawRes.bonusORama ?? eng.bonusORama),
+        replenishedTotal: toNonNegativeBigInt(rawRes.replenishedTotal).toString(),
+        compactO1: Boolean(rawRes.compactO1),
+      };
+    })(),
   };
 
   engineState.engCur = Math.min(engineState.engMax, engineState.engCur);
@@ -542,17 +590,19 @@ export function parseFullSavePayload(raw) {
   engineState.shlCur = Math.min(engineState.shlMax, engineState.shlCur);
 
   const startWaveOffset = intRange(tel.startWaveOffset, 1, Number.MAX_SAFE_INTEGER, 1);
-  const rocksTotal = intRange(tel.rocks?.total, 0, Number.MAX_SAFE_INTEGER, 0);
+  const rocksTotal = serializeJsonCount(tel.rocks?.total);
   const fallbackBaseRocks = startWaveOffset > 1 ? computeWaveStartBaseline(startWaveOffset).rocks.total : 0;
   const startBaselineRocks = tel.startBaselineRocks !== undefined && tel.startBaselineRocks !== null
-    ? intRange(tel.startBaselineRocks, 0, Number.MAX_SAFE_INTEGER, 0)
-    : (typeof fallbackBaseRocks === 'bigint' ? rocksTotal : Math.min(rocksTotal, fallbackBaseRocks));
+    ? serializeJsonCount(tel.startBaselineRocks)
+    : serializeJsonCount(
+      toNonNegativeBigInt(fallbackBaseRocks) <= toNonNegativeBigInt(rocksTotal) ? fallbackBaseRocks : rocksTotal
+    );
 
   const telemetry = {
     score: score.toString(),
     playTicks: intRange(tel.playTicks, 0, Number.MAX_SAFE_INTEGER, 0),
     wavesCleared: intRange(tel.wavesCleared, 0, Number.MAX_SAFE_INTEGER, 0),
-    peakRocks: intRange(tel.peakRocks, 0, Number.MAX_SAFE_INTEGER, engineState.rocks.length),
+    peakRocks: serializeJsonCount(tel.peakRocks ?? engineState.rocks.length),
     shipsLost: intRange(tel.shipsLost, 0, Number.MAX_SAFE_INTEGER, 0),
     hyperspaceJumps: intRange(tel.hyperspaceJumps, 0, Number.MAX_SAFE_INTEGER, 0),
     startWaveOffset,
@@ -560,10 +610,10 @@ export function parseFullSavePayload(raw) {
     startBaselineRocks,
     rocks: {
       total: rocksTotal,
-      64: intRange(tel.rocks?.[64], 0, Number.MAX_SAFE_INTEGER, 0),
-      48: intRange(tel.rocks?.[48], 0, Number.MAX_SAFE_INTEGER, 0),
-      32: intRange(tel.rocks?.[32], 0, Number.MAX_SAFE_INTEGER, 0),
-      24: intRange(tel.rocks?.[24], 0, Number.MAX_SAFE_INTEGER, 0),
+      64: serializeJsonCount(tel.rocks?.[64]),
+      48: serializeJsonCount(tel.rocks?.[48]),
+      32: serializeJsonCount(tel.rocks?.[32]),
+      24: serializeJsonCount(tel.rocks?.[24]),
     },
     aliens: {
       total: intRange(tel.aliens?.total, 0, 1e9, 0),
@@ -633,6 +683,55 @@ export function captureFullSaveState(engine, stats) {
   const tick = Math.max(0, Math.trunc(Number(engine.tick) || 0));
   const respawnRem = engine.respawnEndTick > tick ? Math.min(DEFAULTS.respawnBlinkTicks, engine.respawnEndTick - tick) : 0;
 
+  const gpuRes = engine._gpuEasyBridge?.isActive?.() ? engine._gpuEasyBridge.getReservoirInfo?.() : null;
+  const cpuRes = snapStats?.reservoirState || engine?._cpuReservoirState || null;
+  const activeRes = gpuRes?.active ? gpuRes : (cpuRes?.active ? cpuRes : null);
+  let rocksPayload = engine.rocks;
+  let reservoirPayload = null;
+  if (activeRes) {
+    const matAlive = gpuRes?.active
+      ? Math.max(0, Math.trunc(Number(gpuRes.materializedAlive) || 0))
+      : (engine._rockPool ? engine._rockPool.aliveCount : (engine.rocks?.length || 0));
+    const resRem = toNonNegativeBigInt(activeRes.reserveRemaining);
+    const useO1 = Boolean(gpuRes?.active || matAlive > 2048);
+    if (useO1) {
+      rocksPayload = [];
+      reservoirPayload = {
+        active: true,
+        wave: toNonNegativeBigInt(activeRes.wave ?? engine.wave).toString(),
+        totalInitial: toNonNegativeBigInt(activeRes.totalInitial ?? computeWaveRockCountBigInt(engine.wave)).toString(),
+        threshold: toNonNegativeBigInt(activeRes.threshold ?? DEFAULT_CPU_RESERVOIR_THRESHOLD).toString(),
+        windowSize: activeRes.windowSize || DEFAULT_CPU_RESERVOIR_WINDOW,
+        reserveRemaining: (BigInt(matAlive) + resRem).toString(),
+        seed: (Number(activeRes.seed) >>> 0) || 1,
+        streamSeq: (Number(activeRes.streamSeq) >>> 0) || 0,
+        fastRocks: Boolean(activeRes.fastRocks ?? engine.fastRocks),
+        babyRocks: Boolean(activeRes.babyRocks ?? engine.babyRocks),
+        justMiners: Boolean(activeRes.justMiners ?? engine.justMiners),
+        bonusORama: Boolean(activeRes.bonusORama ?? engine.bonusORama),
+        replenishedTotal: toNonNegativeBigInt(activeRes.replenishedTotal).toString(),
+        compactO1: true,
+      };
+    } else {
+      reservoirPayload = {
+        active: true,
+        wave: toNonNegativeBigInt(activeRes.wave ?? engine.wave).toString(),
+        totalInitial: toNonNegativeBigInt(activeRes.totalInitial ?? computeWaveRockCountBigInt(engine.wave)).toString(),
+        threshold: toNonNegativeBigInt(activeRes.threshold ?? DEFAULT_CPU_RESERVOIR_THRESHOLD).toString(),
+        windowSize: activeRes.windowSize || DEFAULT_CPU_RESERVOIR_WINDOW,
+        reserveRemaining: resRem.toString(),
+        seed: (Number(activeRes.seed) >>> 0) || 1,
+        streamSeq: (Number(activeRes.streamSeq) >>> 0) || 0,
+        fastRocks: Boolean(activeRes.fastRocks ?? engine.fastRocks),
+        babyRocks: Boolean(activeRes.babyRocks ?? engine.babyRocks),
+        justMiners: Boolean(activeRes.justMiners ?? engine.justMiners),
+        bonusORama: Boolean(activeRes.bonusORama ?? engine.bonusORama),
+        replenishedTotal: toNonNegativeBigInt(activeRes.replenishedTotal).toString(),
+        compactO1: false,
+      };
+    }
+  }
+
   return parseFullSavePayload({
     format: SAVE_PAYLOAD_FORMAT,
     version: SAVE_PAYLOAD_VERSION,
@@ -677,7 +776,7 @@ export function captureFullSaveState(engine, stats) {
       gameOverPending: Boolean(engine.gameOverPending),
       statusMessage: engine.statusMessage || '',
       ship: engine.ship,
-      rocks: engine.rocks,
+      rocks: rocksPayload,
       aliens: engine.aliens,
       bullets: engine.bullets,
       bonuses: engine.bonuses,
@@ -685,18 +784,25 @@ export function captureFullSaveState(engine, stats) {
       shrapnel: engine.shrapnel,
       thrustParticles: engine.thrustParticles,
       stars: engine.stars,
+      reservoir: reservoirPayload,
     },
     telemetry: {
       score: score.toString(),
       playTicks: snapStats.playTicks || 0,
       wavesCleared: snapStats.wavesCleared || 0,
-      peakRocks: snapStats.peakRocks || 0,
+      peakRocks: serializeJsonCount(snapStats.peakRocks ?? 0),
       shipsLost: snapStats.shipsLost || 0,
       hyperspaceJumps: snapStats.hyperspaceJumps || 0,
       startWaveOffset: snapStats.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(snapStats.startBaselineScore).toString(),
-      startBaselineRocks: Math.max(0, Math.trunc(Number(snapStats.startBaselineRocks) || 0)),
-      rocks: snapStats.rocks || { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 },
+      startBaselineRocks: serializeJsonCount(snapStats.startBaselineRocks),
+      rocks: snapStats.rocks ? {
+        total: serializeJsonCount(snapStats.rocks.total),
+        64: serializeJsonCount(snapStats.rocks[64]),
+        48: serializeJsonCount(snapStats.rocks[48]),
+        32: serializeJsonCount(snapStats.rocks[32]),
+        24: serializeJsonCount(snapStats.rocks[24]),
+      } : { total: 0, 64: 0, 48: 0, 32: 0, 24: 0 },
       aliens: snapStats.aliens || { total: 0, wimpy: 0, miner: 0, hefty: 0 },
       combat: snapStats.combat || { bulletsFired: 0, bulletsHit: 0, bulletKills: 0, shieldRamKills: 0 },
       bonuses: snapStats.bonuses || { total: 0, engine: 0, weapon: 0, shield: 0, extraShip: 0 },
@@ -804,7 +910,60 @@ export function restoreFullSaveState(engine, payload) {
   engine.gameOverPending = s.gameOverPending;
 
   engine.ship = s.ship ? cloneShip(s.ship) : (s.shipDead ? null : cloneShip({}));
-  engine.rocks = cloneRocks(s.rocks);
+  let restoredReservoir = null;
+  if (s.reservoir && s.reservoir.active) {
+    const cpuCap = Math.max(1, Math.trunc(Number(engine.cpuReservoirWindow ?? DEFAULT_CPU_RESERVOIR_WINDOW) || DEFAULT_CPU_RESERVOIR_WINDOW));
+    const savedWin = Math.max(1, Math.trunc(Number(s.reservoir.windowSize) || cpuCap));
+    const clampedWin = Math.min(savedWin, cpuCap);
+    if (s.reservoir.compactO1 || s.rocks.length === 0) {
+      const totalRem = toNonNegBigInt(s.reservoir.reserveRemaining, 0n);
+      const winSize = clampedWin;
+      const spawnN = Number(totalRem < BigInt(winSize) ? totalRem : BigInt(winSize));
+      const newReserve = totalRem - BigInt(spawnN);
+      const seed = (Number(s.reservoir.seed) >>> 0) || 1;
+      const startSeq = (Number(s.reservoir.streamSeq) >>> 0) || 0;
+      const pool = engine._rockPool;
+      if (pool) {
+        engine._invalidateEpoch?.();
+        pool.clear();
+        engine._rockGridValid = false;
+        engine._rocksHasDead = false;
+        const headroom = Math.min(Math.max(256, Math.floor(spawnN * 0.25)), 262144);
+        pool.reserve(spawnN + headroom);
+        if (spawnN >= DENSE_WASM_SPAWN_THRESHOLD) {
+          pool.spawnEdgeRocksBatch(spawnN, (seed ^ startSeq) >>> 0, s.reservoir.fastRocks, s.reservoir.babyRocks);
+        } else {
+          for (let i = 0; i < spawnN; i++) {
+            const p = generateEdgeRockParams(s.wave, (startSeq + i) >>> 0, seed, s.reservoir.fastRocks, s.reservoir.babyRocks);
+            pool.add(p.size, p.x, p.y, p.vx, p.vy, p.frame, p.spin, false);
+          }
+        }
+      } else {
+        const spawned = [];
+        for (let i = 0; i < spawnN; i++) {
+          const p = generateEdgeRockParams(s.wave, (startSeq + i) >>> 0, seed, s.reservoir.fastRocks, s.reservoir.babyRocks);
+          spawned.push({ kind: 'rock', ...p, ix: Math.round(p.x), iy: Math.round(p.y), width: p.size, height: p.size, radius: Math.round(p.size * 0.45), mass: Math.round(p.size * 0.45), hasFriction: false, dead: false });
+        }
+        engine.rocks = spawned;
+      }
+      restoredReservoir = {
+        ...s.reservoir,
+        windowSize: winSize,
+        reserveRemaining: newReserve.toString(),
+        streamSeq: (startSeq + spawnN) >>> 0,
+        compactO1: false,
+      };
+    } else {
+      engine.rocks = cloneRocks(s.rocks);
+      restoredReservoir = { ...s.reservoir, windowSize: clampedWin, compactO1: false };
+    }
+  } else {
+    engine.rocks = cloneRocks(s.rocks);
+  }
+  engine._pendingRestoredReservoir = restoredReservoir;
+  if (typeof engine._cpuReservoirRestoreHook === 'function') {
+    engine._cpuReservoirRestoreHook(restoredReservoir);
+  }
   engine.aliens = cloneAliens(s.aliens);
   engine.bullets = cloneBullets(s.bullets);
   engine.bonuses = cloneBonuses(s.bonuses);
@@ -935,6 +1094,155 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   let cachedRocksLen = -1;
   let cachedRocksWave = -1;
   let cachedRocksLeft = { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
+  let cpuReservoir = null;
+
+  const maxCountPreserveInt = (a, b) => {
+    const ba = toNonNegativeBigInt(a);
+    const bb = toNonNegativeBigInt(b);
+    const m = ba >= bb ? ba : bb;
+    return m <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(m) : m;
+  };
+
+  const getCpuThreshold = () => {
+    const custom = engine?.cpuReservoirThreshold;
+    if (custom !== undefined && custom !== null) {
+      return toNonNegativeBigInt(custom);
+    }
+    return BigInt(DEFAULT_CPU_RESERVOIR_THRESHOLD);
+  };
+
+  const getCpuWindow = () => Math.max(
+    1,
+    Math.trunc(Number(engine?.cpuReservoirWindow ?? DEFAULT_CPU_RESERVOIR_WINDOW) || DEFAULT_CPU_RESERVOIR_WINDOW)
+  );
+
+  const syncCpuReservoirToEngine = () => {
+    if (!engine) return;
+    engine._cpuReservoirState = cpuReservoir && cpuReservoir.active ? cpuReservoir.serialize() : null;
+  };
+
+  if (engine) {
+    engine._cpuReservoirRestoreHook = (res) => {
+      if (res && res.active) {
+        const r = new RockReservoir({ threshold: getCpuThreshold(), windowSize: getCpuWindow() });
+        cpuReservoir = r.restore(res) ? r : null;
+      } else {
+        cpuReservoir = null;
+      }
+      syncCpuReservoirToEngine();
+      rocksLeftDirty = true;
+    };
+  }
+
+  const spawnCpuReservoirWave = (waveN, { overrideReserve = null, overrideSeed = null, overrideStreamSeq = null, skipInitialSpawn = false } = {}) => {
+    const mods = computeWaveModifiersBigInt(waveN);
+    let msg = `WAVE ${formatCount(waveN)}`;
+    engine.fastRocks = mods.fastRocks;
+    if (engine.fastRocks) msg += '  [FAST ROCKS]  ';
+    engine.babyRocks = mods.babyRocks;
+    if (engine.babyRocks) msg += '  [BABY ROCKS]  ';
+    engine.justMiners = mods.justMiners;
+    if (engine.justMiners) msg += '  [JUST MINERS]  ';
+    engine.bonusORama = mods.bonusORama;
+    if (engine.bonusORama) msg += '  [BONUS-O-RAMA]  ';
+    if (engine.shotsFired > 0) {
+      engine.lastMarksmanship = Math.trunc((engine.shotsHit * 100) / engine.shotsFired);
+      msg += `  (Marksmanship Rating = ${engine.lastMarksmanship}%)`;
+    }
+    if (typeof engine.setStatus === 'function') {
+      engine.setStatus(msg);
+    }
+    engine._invalidateEpoch?.();
+    const pool = engine._rockPool;
+    if (pool) {
+      pool.clear();
+      engine._rockGridValid = false;
+      engine._rocksHasDead = false;
+    }
+    engine.rockSetIndex = typeof engine.randInt === 'function' ? engine.randInt(ROCKSET_COUNT) : 0;
+
+    const threshold = getCpuThreshold();
+    const winSize = getCpuWindow();
+    const totalInitial = computeWaveRockCountBigInt(waveN);
+    const remBig = overrideReserve !== null ? toNonNegativeBigInt(overrideReserve) : totalInitial;
+    const spawnN = skipInitialSpawn
+      ? 0
+      : Number(remBig < BigInt(winSize) ? remBig : BigInt(winSize));
+    const seed = overrideSeed !== null
+      ? ((Number(overrideSeed) >>> 0) || 1)
+      : (((typeof engine.randInt === 'function' ? engine.randInt(0x7fffffff) : 0x1234567) ^ Math.imul(Number(BigInt(waveN) & 0xffffffffn) | 0, 0x9e3779b9)) >>> 0) || 1;
+    const startSeq = overrideStreamSeq !== null ? (Number(overrideStreamSeq) >>> 0) : 0;
+
+    if (pool && spawnN > 0) {
+      const headroom = Math.min(Math.max(256, Math.floor(spawnN * 0.25)), 262144);
+      pool.reserve(spawnN + headroom);
+      if (spawnN >= DENSE_WASM_SPAWN_THRESHOLD && (!engine._hasCustomRng || spawnN >= 2_000_000)) {
+        pool.spawnEdgeRocksBatch(spawnN, (seed ^ startSeq) >>> 0, engine.fastRocks, engine.babyRocks);
+      } else {
+        for (let i = 0; i < spawnN; i++) {
+          const p = generateEdgeRockParams(waveN, (startSeq + i) >>> 0, seed, engine.fastRocks, engine.babyRocks);
+          pool.add(p.size, p.x, p.y, p.vx, p.vy, p.frame, p.spin, false);
+        }
+      }
+    }
+
+    engine._initStars?.();
+    engine.shotsHit = 0;
+    engine.shotsFired = 0;
+    engine.alienPhaseActive = false;
+    engine.alienPhaseTicks = 0;
+    engine.shipDead = false;
+
+    const r = new RockReservoir({ threshold, windowSize: winSize });
+    const nextReserve = remBig > BigInt(spawnN) ? remBig - BigInt(spawnN) : 0n;
+    r.initWave(waveN, {
+      threshold: overrideReserve !== null && totalInitial <= threshold ? 0n : threshold,
+      windowSize: winSize,
+      seed,
+      initialMaterialized: spawnN,
+      reserveRemaining: nextReserve,
+      streamSeq: (startSeq + spawnN) >>> 0,
+    });
+    cpuReservoir = r;
+    syncCpuReservoirToEngine();
+    return spawnN;
+  };
+
+  const replenishCpuReservoirIfNeeded = () => {
+    if (!cpuReservoir || !cpuReservoir.active || cpuReservoir.reserveRemaining <= 0n) return 0;
+    if (engine?._gpuEasyBridge?.isActive?.()) return 0;
+    const pool = engine?._rockPool;
+    if (!pool) return 0;
+    const alive = pool.aliveCount;
+    const winSize = cpuReservoir.windowSize;
+    const deficit = winSize - alive;
+    if (deficit <= 0) return 0;
+    const minBatch = Math.min(256, Math.max(1, Math.floor(winSize / 8)));
+    if (alive > 0 && deficit < minBatch) return 0;
+    const want = Math.min(deficit, 4096);
+    const { count: drawn, startSeq } = cpuReservoir.consumeBatch(want);
+    if (drawn <= 0) return 0;
+    const headroom = Math.min(2048, Math.max(256, Math.floor(drawn * 0.25)));
+    pool.reserve(pool.length + drawn + headroom);
+    const epochActive = Boolean(engine._epoch && engine._epoch.active);
+    for (let i = 0; i < drawn; i++) {
+      const p = generateEdgeRockParams(
+        cpuReservoir.wave,
+        (startSeq + i) >>> 0,
+        cpuReservoir.seed,
+        cpuReservoir.fastRocks,
+        cpuReservoir.babyRocks
+      );
+      const idx = pool.add(p.size, p.x, p.y, p.vx, p.vy, p.frame, p.spin, false);
+      if (idx !== -1 && epochActive) {
+        markEpochRockHot(engine._epoch, idx, true);
+      }
+    }
+    engine._rockGridValid = false;
+    rocksLeftDirty = true;
+    syncCpuReservoirToEngine();
+    return drawn;
+  };
 
   const initCachedRocksFromWaveStart = (pool) => {
     const lenAfter = pool ? pool.length : (isRockListLike(engine?.rocks) ? engine.rocks.length : 0);
@@ -957,6 +1265,20 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
 
   const getCachedRocksLeft = () => {
     if (engine?._gpuEasyBridge?.isActive?.()) {
+      const gpuRes = engine._gpuEasyBridge.getReservoirInfo?.();
+      if (gpuRes?.active) {
+        const totalAlive = toNonNegativeBigInt(gpuRes.totalAlive);
+        const liveOut = totalAlive <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(totalAlive) : totalAlive;
+        return {
+          live: liveOut,
+          total: liveOut,
+          materializedLive: Math.max(0, Math.trunc(Number(gpuRes.materializedAlive) || 0)),
+          reserveRemaining: toNonNegativeBigInt(gpuRes.reserveRemaining),
+          bySize: { 64: 0, 48: 0, 32: 0, 24: 0 },
+          gpuMode: true,
+          reservoirActive: true,
+        };
+      }
       const liveGpu = Math.max(0, Math.trunc(Number(engine._gpuEasyBridge.getRocksAlive?.()) || 0));
       return {
         live: liveGpu,
@@ -973,6 +1295,23 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       cachedRocksLen = len;
       cachedRocksWave = wave;
       rocksLeftDirty = false;
+    }
+    if (cpuReservoir && cpuReservoir.active) {
+      const resRem = toNonNegativeBigInt(cpuReservoir.reserveRemaining);
+      const remPerRoot = cpuReservoir.babyRocks ? 1n : 10n;
+      return {
+        live: addCounterPreserveInt(cachedRocksLeft.live, resRem),
+        total: addCounterPreserveInt(cachedRocksLeft.total, resRem * remPerRoot),
+        materializedLive: cachedRocksLeft.live,
+        reserveRemaining: resRem,
+        bySize: {
+          64: cpuReservoir.babyRocks ? cachedRocksLeft.bySize[64] : addCounterPreserveInt(cachedRocksLeft.bySize[64], resRem),
+          48: cachedRocksLeft.bySize[48],
+          32: cachedRocksLeft.bySize[32],
+          24: cpuReservoir.babyRocks ? addCounterPreserveInt(cachedRocksLeft.bySize[24], resRem) : cachedRocksLeft.bySize[24],
+        },
+        reservoirActive: true,
+      };
     }
     return {
       live: cachedRocksLeft.live,
@@ -1006,6 +1345,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   const rawRenderPlayfield = engine?.renderPlayfield;
   const origRenderPlayfield = typeof rawRenderPlayfield === 'function' ? rawRenderPlayfield.bind(engine) : null;
   const origInitWave = typeof engine?._initWave === 'function' ? engine._initWave.bind(engine) : null;
+  const origCheckAlienSpawns = typeof engine?._checkAlienSpawns === 'function' ? engine._checkAlienSpawns.bind(engine) : null;
   const origUpdateRocks = typeof engine?._updateRocks === 'function' ? engine._updateRocks.bind(engine) : null;
   const origSpawnRock = typeof engine?.spawnRock === 'function' ? engine.spawnRock.bind(engine) : null;
   const origDestroyRock = typeof engine?._destroyRock === 'function' ? engine._destroyRock.bind(engine) : null;
@@ -1029,9 +1369,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   };
 
   const getEarnedRocks = () => {
-    const total = Math.max(0, Math.trunc(Number(counters.rocks?.total) || 0));
-    const base = Math.max(0, Math.trunc(Number(counters.startBaselineRocks) || 0));
-    return total > base ? total - base : 0;
+    const total = toNonNegativeBigInt(counters.rocks?.total);
+    const base = toNonNegativeBigInt(counters.startBaselineRocks);
+    const diff = total > base ? total - base : 0n;
+    return diff <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(diff) : diff;
   };
 
   const updateBestIfNeeded = () => {
@@ -1067,7 +1408,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       hyperspaceJumps: counters.hyperspaceJumps,
       startWaveOffset: counters.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(counters.startBaselineScore),
-      startBaselineRocks: Math.max(0, Math.trunc(Number(counters.startBaselineRocks) || 0)),
+      startBaselineRocks: typeof counters.startBaselineRocks === 'bigint'
+        ? counters.startBaselineRocks
+        : Math.max(0, Math.trunc(Number(counters.startBaselineRocks) || 0)),
+      reservoirState: cpuReservoir && cpuReservoir.active ? cpuReservoir.serialize() : null,
       canSave: typeof engine?.canSaveOrQuit === 'function'
         ? engine.canSaveOrQuit()
         : (engine?.state === GameState.PLAYING || engine?.state === GameState.PAUSED),
@@ -1140,9 +1484,13 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   const resetRun = (initialScore = 0n, { includePeakRocks = false, baselineScore = 0n, baselineRocks = 0, skipBestUpdate = false } = {}) => {
     resetFps();
     rocksLeftDirty = true;
+    cpuReservoir = null;
+    syncCpuReservoirToEngine();
     counters = createEmptyRunCounters();
     counters.startBaselineScore = toNonNegativeBigInt(baselineScore);
-    counters.startBaselineRocks = Math.max(0, Math.trunc(Number(baselineRocks) || 0));
+    counters.startBaselineRocks = typeof baselineRocks === 'bigint'
+      ? baselineRocks
+      : Math.max(0, Math.trunc(Number(baselineRocks) || 0));
     if (includePeakRocks) {
       counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
     }
@@ -1156,19 +1504,42 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     counters = {
       playTicks: t.playTicks,
       wavesCleared: t.wavesCleared,
-      peakRocks: Math.max(t.peakRocks, engine?.rocks?.length || 0),
+      peakRocks: maxCountPreserveInt(t.peakRocks, engine?.rocks?.length || 0),
       shipsLost: t.shipsLost,
       hyperspaceJumps: t.hyperspaceJumps,
       startWaveOffset: t.startWaveOffset || 1,
       startBaselineScore: toNonNegativeBigInt(t.startBaselineScore),
-      startBaselineRocks: Math.max(0, Math.trunc(Number(t.startBaselineRocks) || 0)),
-      rocks: { ...t.rocks },
+      startBaselineRocks: toSafeCount(t.startBaselineRocks),
+      rocks: {
+        total: toSafeCount(t.rocks?.total),
+        64: toSafeCount(t.rocks?.[64]),
+        48: toSafeCount(t.rocks?.[48]),
+        32: toSafeCount(t.rocks?.[32]),
+        24: toSafeCount(t.rocks?.[24]),
+      },
       aliens: { ...t.aliens },
       combat: { ...t.combat },
       bonuses: { ...t.bonuses },
     };
     score = toNonNegativeBigInt(t.score);
     updateBestIfNeeded();
+  };
+
+  const runInitWaveWithReservoir = (waveNum, ...rest) => {
+    if (pendingFullRestore?.engineState?.reservoir?.active) {
+      engine?._invalidateEpoch?.();
+      engine?._rockPool?.clear();
+      return undefined;
+    }
+    const waveN = Math.max(1, Math.trunc(Number(waveNum) || 1));
+    const totalRocks = computeWaveRockCountBigInt(waveN);
+    if (totalRocks > getCpuThreshold()) {
+      spawnCpuReservoirWave(waveN);
+      return undefined;
+    }
+    cpuReservoir = null;
+    syncCpuReservoirToEngine();
+    return origInitWave ? origInitWave(waveNum, ...rest) : undefined;
   };
 
   if (origAddScore) {
@@ -1207,7 +1578,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         resetRun(0n, { includePeakRocks: false });
         res = origStartNewGame(...args);
         if (engine?.state === GameState.PLAYING) {
-          counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+          counters.peakRocks = maxCountPreserveInt(counters.peakRocks, engine?.rocks?.length || 0);
         }
       } finally {
         stepDepth--;
@@ -1257,18 +1628,19 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
               gpuSpawnedOrPending = true;
             }
             if (gpuSpawnedOrPending) {
-              expectedPeakRocks = computeWaveRockCount(waveN);
+              expectedPeakRocks = serializeJsonCount(computeWaveRockCountBigInt(waveN));
             }
           }
           if (!gpuSpawnedOrPending) {
-            if (origInitWave) {
-              origInitWave(waveN);
-            }
+            runInitWaveWithReservoir(waveN);
             if (typeof engine.renderPlayfield === 'function') {
               engine.renderPlayfield();
             }
             engine?._gpuEasyBridge?.markFreshCpuWave?.(waveN);
-            expectedPeakRocks = initCachedRocksFromWaveStart(engine?._rockPool);
+            const matPeak = initCachedRocksFromWaveStart(engine?._rockPool);
+            expectedPeakRocks = cpuReservoir?.active
+              ? serializeJsonCount(computeWaveRockCountBigInt(waveN))
+              : matPeak;
           }
           counters = createEmptyRunCounters();
           counters.wavesCleared = baseline.wavesCleared;
@@ -1276,9 +1648,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           counters.startBaselineScore = baseline.score;
           counters.startBaselineRocks = baseline.rocks.total;
           counters.rocks = { ...baseline.rocks };
-          counters.peakRocks = Math.max(0, expectedPeakRocks);
+          counters.peakRocks = maxCountPreserveInt(0, expectedPeakRocks);
         } else {
-          counters.peakRocks = Math.max(0, engine?.rocks?.length || 0);
+          counters.peakRocks = maxCountPreserveInt(0, engine?.rocks?.length || 0);
         }
         if (ui && typeof ui.syncHud === 'function') ui.syncHud(true);
       } finally {
@@ -1369,7 +1741,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           counters.wavesCleared++;
         }
         if (engine.state === GameState.PLAYING || engine.state === GameState.NEXT_WAVE) {
-          counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+          counters.peakRocks = maxCountPreserveInt(counters.peakRocks, engine?.rocks?.length || 0);
         }
       } finally {
         stepDepth--;
@@ -1386,14 +1758,24 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       let res;
       try {
         const pool = engine?._rockPool;
-        res = origInitWave(...args);
+        res = runInitWaveWithReservoir(...args);
         const lenAfter = initCachedRocksFromWaveStart(pool);
-        counters.peakRocks = Math.max(counters.peakRocks, lenAfter);
+        const waveTotal = cpuReservoir?.active
+          ? computeWaveRockCountBigInt(args[0] ?? engine?.wave)
+          : lenAfter;
+        counters.peakRocks = maxCountPreserveInt(counters.peakRocks, waveTotal);
       } finally {
         stepDepth--;
       }
       emit();
       return res;
+    };
+  }
+
+  if (origCheckAlienSpawns) {
+    engine._checkAlienSpawns = function wrappedCheckAlienSpawns(...args) {
+      replenishCpuReservoirIfNeeded();
+      return origCheckAlienSpawns(...args);
     };
   }
 
@@ -1434,7 +1816,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } else {
         rocksLeftDirty = true;
       }
-      if (lenAfter > counters.peakRocks) counters.peakRocks = lenAfter;
+      counters.peakRocks = maxCountPreserveInt(counters.peakRocks, lenAfter);
       if (stepDepth === 0) emit(false, { allowThrottle: true });
       return rock;
     };
@@ -1463,9 +1845,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         rocksLeftDirty = true;
       }
       if (eligible && rock && rock.dead) {
-        counters.rocks.total++;
+        counters.rocks.total = addCounterPreserveInt(counters.rocks.total, 1);
         if (size === 64 || size === 48 || size === 32 || size === 24) {
-          counters.rocks[size]++;
+          counters.rocks[size] = addCounterPreserveInt(counters.rocks[size], 1);
         }
         if (impactSource) {
           counters.combat.bulletKills++;
@@ -1519,16 +1901,16 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } else if (totalKilled > 0) {
         rocksLeftDirty = true;
       }
-      if (lenAfter > counters.peakRocks) counters.peakRocks = lenAfter;
+      counters.peakRocks = maxCountPreserveInt(counters.peakRocks, lenAfter);
       if (awardScore && killed > 0) {
         if (killed === totalKilled) {
-          counters.rocks.total += totalKilled;
-          counters.rocks[64] += k64;
-          counters.rocks[48] += k48;
-          counters.rocks[32] += k32;
-          counters.rocks[24] += k24;
+          counters.rocks.total = addCounterPreserveInt(counters.rocks.total, totalKilled);
+          counters.rocks[64] = addCounterPreserveInt(counters.rocks[64], k64);
+          counters.rocks[48] = addCounterPreserveInt(counters.rocks[48], k48);
+          counters.rocks[32] = addCounterPreserveInt(counters.rocks[32], k32);
+          counters.rocks[24] = addCounterPreserveInt(counters.rocks[24], k24);
         } else {
-          counters.rocks.total += killed;
+          counters.rocks.total = addCounterPreserveInt(counters.rocks.total, killed);
         }
         counters.combat.shieldRamKills += killed;
         if (stepDepth === 0) emit(false, { allowThrottle: true });
@@ -1646,39 +2028,84 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           updateBestIfNeeded();
         }
         const k = folded.kills || {};
-        counters.rocks[64] += Number(k[64] || 0);
-        counters.rocks[48] += Number(k[48] || 0);
-        counters.rocks[32] += Number(k[32] || 0);
-        counters.rocks[24] += Number(k[24] || 0);
-        counters.rocks.total += Number(k.total || 0);
+        counters.rocks[64] = addCounterPreserveInt(counters.rocks[64], Number(k[64] || 0));
+        counters.rocks[48] = addCounterPreserveInt(counters.rocks[48], Number(k[48] || 0));
+        counters.rocks[32] = addCounterPreserveInt(counters.rocks[32], Number(k[32] || 0));
+        counters.rocks[24] = addCounterPreserveInt(counters.rocks[24], Number(k[24] || 0));
+        counters.rocks.total = addCounterPreserveInt(counters.rocks.total, Number(k.total || 0));
         counters.combat.bulletKills += Number(folded.bulletKills || 0);
         counters.combat.shieldKills += Number(folded.shieldKills || 0);
         counters.combat.bulletsHit += Number(folded.bulletsHit || 0);
-        counters.peakRocks = Math.max(counters.peakRocks, Number(folded.rocksAlive || 0));
+        counters.peakRocks = maxCountPreserveInt(counters.peakRocks, Number(folded.rocksAlive || 0));
         rocksLeftDirty = true;
         emit(true);
       },
       onGpuWaveCleared(nextWave) {
         counters.wavesCleared++;
-        counters.peakRocks = Math.max(counters.peakRocks, computeWaveRockCount(nextWave));
+        counters.peakRocks = maxCountPreserveInt(counters.peakRocks, serializeJsonCount(computeWaveRockCountBigInt(nextWave)));
         rocksLeftDirty = true;
         emit(true);
       },
-      onGpuWaveSpawned(_waveNum, count) {
-        counters.peakRocks = Math.max(counters.peakRocks, Number(count || 0));
+      onGpuWaveSpawned(waveNum, count, resInfo = null) {
+        const waveTotal = resInfo?.active
+          ? serializeJsonCount(toNonNegativeBigInt(resInfo.totalInitial ?? computeWaveRockCountBigInt(waveNum)))
+          : Number(count || 0);
+        counters.peakRocks = maxCountPreserveInt(counters.peakRocks, waveTotal);
         rocksLeftDirty = true;
         emit(true);
       },
       onGpuModeChanged(gpuOn, rocksAlive) {
         if (gpuOn) {
-          counters.peakRocks = Math.max(counters.peakRocks, Number(rocksAlive || 0));
+          counters.peakRocks = maxCountPreserveInt(counters.peakRocks, Number(rocksAlive || 0));
         }
         rocksLeftDirty = true;
         emit(true);
       },
+      getCpuReservoirState() {
+        return cpuReservoir && cpuReservoir.active ? cpuReservoir.serialize() : null;
+      },
+      supportsReservoirWave() {
+        return true;
+      },
+      restoreCpuReservoirFromGpu(gpuResInfo) {
+        if (!gpuResInfo || !gpuResInfo.active) {
+          cpuReservoir = null;
+          syncCpuReservoirToEngine();
+          return;
+        }
+        const waveN = Math.max(1, Math.trunc(Number(gpuResInfo.wave ?? engine?.wave) || 1));
+        const r = new RockReservoir({ threshold: getCpuThreshold(), windowSize: getCpuWindow() });
+        r.restore({
+          ...gpuResInfo,
+          wave: waveN,
+          threshold: getCpuThreshold().toString(),
+          windowSize: getCpuWindow(),
+        });
+        cpuReservoir = r;
+        syncCpuReservoirToEngine();
+        rocksLeftDirty = true;
+      },
+      respawnCpuWaveWithReservoir(waveNum, gpuResInfo) {
+        const waveN = Math.max(1, Math.trunc(Number(waveNum ?? engine?.wave) || 1));
+        const totalRem = gpuResInfo?.active
+          ? toNonNegativeBigInt(gpuResInfo.totalAlive ?? (BigInt(gpuResInfo.materializedAlive || 0) + toNonNegativeBigInt(gpuResInfo.reserveRemaining)))
+          : computeWaveRockCountBigInt(waveN);
+        if (totalRem > getCpuThreshold() || gpuResInfo?.active) {
+          spawnCpuReservoirWave(waveN, {
+            overrideReserve: totalRem,
+            overrideSeed: gpuResInfo?.seed ?? null,
+            overrideStreamSeq: gpuResInfo?.streamSeq ?? null,
+          });
+          rocksLeftDirty = true;
+        } else if (origInitWave) {
+          cpuReservoir = null;
+          syncCpuReservoirToEngine();
+          origInitWave(waveN);
+        }
+      },
       onCpuRocksRestored() {
         rocksLeftDirty = true;
-        counters.peakRocks = Math.max(counters.peakRocks, engine?.rocks?.length || 0);
+        counters.peakRocks = maxCountPreserveInt(counters.peakRocks, engine?.rocks?.length || 0);
         emit(true);
       },
       onGpuFrameRendered() {
@@ -1705,6 +2132,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       else delete engine.renderPlayfield;
     }
     if (origInitWave) engine._initWave = origInitWave;
+    if (origCheckAlienSpawns) engine._checkAlienSpawns = origCheckAlienSpawns;
     if (origUpdateRocks) engine._updateRocks = origUpdateRocks;
     if (origSpawnRock) engine.spawnRock = origSpawnRock;
     if (origDestroyRock) engine._destroyRock = origDestroyRock;
@@ -1715,6 +2143,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (origUpdateShip) engine._updateShip = origUpdateShip;
     if (origApplyBonusPickup) engine.applyBonusPickup = origApplyBonusPickup;
     if (origSetState) engine._setState = origSetState;
+    if (engine) {
+      delete engine._cpuReservoirRestoreHook;
+      delete engine._cpuReservoirState;
+    }
   };
 
   const startAtWave = (waveNum) => {
@@ -1753,7 +2185,8 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (!canSave) {
       return { ok: false, error: 'Start a game to save' };
     }
-    if (engine?._gpuEasyBridge?.isActive?.() && isRockListLike(engine.rocks) && engine.rocks.length === 0
+    const gpuReservoirActive = Boolean(engine?._gpuEasyBridge?.getReservoirInfo?.()?.active);
+    if (engine?._gpuEasyBridge?.isActive?.() && !gpuReservoirActive && isRockListLike(engine.rocks) && engine.rocks.length === 0
       && (engine._gpuEasyBridge.getRocksAlive?.() || 0) > 0) {
       return { ok: false, error: 'Read back GPU rocks before saving' };
     }
@@ -1825,6 +2258,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     getFormattedBestScore: () => formatUnboundedScore(bestScore),
     getStats,
     getCompactStats,
+    getCpuReservoirState: () => (cpuReservoir && cpuReservoir.active ? cpuReservoir.serialize() : null),
     getSaveSlots: () => saveSlots.slice(),
     startAtWave,
     saveSlot,
@@ -2745,10 +3179,10 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
     setText(peakRocksRow.val, formatCount(stats.peakRocks));
     const rl = stats.rocksLeft || { live: 0, total: 0, bySize: { 64: 0, 48: 0, 32: 0, 24: 0 } };
     const bySz = rl.bySize || { 64: 0, 48: 0, 32: 0, 24: 0 };
-    setText(
-      rocksLeftRow.val,
-      rl.gpuMode ? `${formatCount(rl.live)} (GPU)` : `${formatCount(rl.live)} / ${formatCount(rl.total)}`,
-    );
+    const rlText = rl.gpuMode
+      ? (rl.reservoirActive ? `${formatCount(rl.live)} (GPU · ${formatCount(rl.materializedLive)} active)` : `${formatCount(rl.live)} (GPU)`)
+      : (rl.reservoirActive ? `${formatCount(rl.live)} / ${formatCount(rl.total)} (${formatCount(rl.materializedLive)} active)` : `${formatCount(rl.live)} / ${formatCount(rl.total)}`);
+    setText(rocksLeftRow.val, rlText);
 
     const startOffset = Math.max(1, Math.trunc(Number(stats.startWaveOffset) || 1));
     const modsKey = `${startOffset}|${stats.modifiers.length > 0 ? stats.modifiers.join('|') : 'STANDARD'}`;

@@ -25,6 +25,7 @@ import {
   MAX_GPU_SPEED,
   MOBILE_DEFAULT_GPU_SYNC_TICKS,
   computeWaveRockCount,
+  computeWaveRockCountBigInt,
   sanitizeGpuSpeed,
   sanitizeSyncTicks,
 } from './gpu-easy-shaders.js';
@@ -503,11 +504,12 @@ export function createEasyController({
       freshCpuWave.len === (engine._rockPool?.length || engine.rocks?.length || 0)
     );
     freshCpuWave = null;
+    const cpuRes = scoreBridgeHooks?.getCpuReservoirState?.() || null;
     if (spawnWave || gpuPendingWaveSpawn || isFreshCpuWave) {
       gpuPendingWaveSpawn = false;
       ok = gpuEngine.spawnWave(engine.wave);
     } else {
-      ok = gpuEngine.uploadFromRocks(engine.rocks, engine.wave);
+      ok = gpuEngine.uploadFromRocks(engine.rocks, engine.wave, cpuRes ? { reservoirState: cpuRes } : undefined);
     }
     if (!ok) {
       gpuActive = false;
@@ -550,6 +552,7 @@ export function createEasyController({
       if (!readBack) readbackPending = false;
       return false;
     }
+    const gpuRes = gpuEngine?.getReservoirInfo?.() || null;
     gpuActive = false;
     gpuPendingWaveSpawn = false;
     gpuEngine?.setActive(false);
@@ -563,6 +566,10 @@ export function createEasyController({
     setGpuStatus(gpuEngine?.ready && !gpuEngine.lost ? 'Ready' : 'Fallback: CPU mode');
     scoreBridgeHooks?.onGpuModeChanged?.(false, 0);
 
+    const canRestoreCpuWave = () =>
+      computeWaveRockCountBigInt(engine.wave) <= 25000000n ||
+      Boolean(scoreBridgeHooks?.supportsReservoirWave?.(engine.wave));
+
     if (readBack && gpuEngine?.ready && !gpuEngine.lost) {
       readbackPending = true;
       const myToken = readbackToken;
@@ -572,13 +579,24 @@ export function createEasyController({
         if (!gpuActive && engine && (engine.state === GameState.PLAYING || engine.state === GameState.PAUSED)) {
           if (rocks) {
             engine.rocks = rocks;
+            if (gpuRes?.active) {
+              scoreBridgeHooks?.restoreCpuReservoirFromGpu?.({
+                ...gpuRes,
+                materializedAlive: rocks.length,
+              });
+            }
             scoreBridgeHooks?.onCpuRocksRestored?.();
           } else if (
             (engine.rocks?.length || 0) === 0 &&
-            computeWaveRockCount(engine.wave) <= 25000000 &&
+            canRestoreCpuWave() &&
             typeof engine._initWave === 'function'
           ) {
-            engine._initWave(engine.wave);
+            const latestGpuRes = gpuEngine?.getReservoirInfo?.() || gpuRes;
+            if (latestGpuRes?.active && scoreBridgeHooks?.respawnCpuWaveWithReservoir) {
+              scoreBridgeHooks.respawnCpuWaveWithReservoir(engine.wave, latestGpuRes);
+            } else {
+              engine._initWave(engine.wave);
+            }
             scoreBridgeHooks?.onCpuRocksRestored?.();
             setGpuStatus('CPU mode (respawned >250k GPU rocks)');
           }
@@ -988,6 +1006,7 @@ export function createEasyController({
         currentSettings.gpuWgsl && gpuEngine?.ready && !gpuEngine.lost && (active || Number(waveNum) > NON_EASY_GPU_MIN_WAVE)
       ),
       getRocksAlive: () => (gpuActive ? (gpuEngine?.lastKnownRocksAlive || 0) : 0),
+      getReservoirInfo: () => (gpuActive && gpuEngine?.getReservoirInfo ? gpuEngine.getReservoirInfo() : null),
       getSyncTicks: () => currentSettings.gpuSyncTicks,
       setWaveJumpPreservingGpu: (v, nonEasy = false) => {
         preserveOnWaveJump = Boolean(v);
@@ -1019,11 +1038,11 @@ export function createEasyController({
         gpuPendingWaveSpawn = false;
         return true;
       },
-      spawnWaveDirect: (waveNum) => {
+      spawnWaveDirect: (waveNum, opts = undefined) => {
         if (!gpuEngine?.ready || gpuEngine.lost) return false;
-        const ok = gpuEngine.spawnWave(waveNum);
+        const ok = gpuEngine.spawnWave(waveNum, 1, opts);
         if (ok && gpuActive) {
-          scoreBridgeHooks?.onGpuWaveSpawned?.(waveNum, gpuEngine.lastKnownRocksAlive);
+          scoreBridgeHooks?.onGpuWaveSpawned?.(waveNum, gpuEngine.lastKnownRocksAlive, gpuEngine.getReservoirInfo?.() || null);
           if (ui && typeof ui.render === 'function') ui.render(true);
         } else if (!ok && gpuActive) {
           exitGpuMode({ readBack: false, restoreAudio: true });
@@ -1038,6 +1057,9 @@ export function createEasyController({
           return { ok: true, restoredTemporarily: false };
         }
         await gpuEngine.flushSync();
+        if (gpuEngine.getReservoirInfo?.()?.active) {
+          return { ok: true, restoredTemporarily: false, reservoirO1: true };
+        }
         const alive = gpuEngine.lastKnownRocksAlive || 0;
         if (alive > maxRead) {
           return { ok: false, error: `Too many GPU rocks to save (${alive} > ${maxRead})` };
@@ -1082,8 +1104,8 @@ export function createEasyController({
       engine.justMiners = engine.wave % 5 === 0;
       engine.bonusORama = engine.wave % 11 === 0;
       engine.rockSetIndex = (engine.rockSetIndex + 1) % ROCKSET_COUNT;
-      scoreBridgeHooks?.onGpuWaveCleared?.(engine.wave);
       if (!ge.spawnWave(engine.wave)) {
+        scoreBridgeHooks?.onGpuWaveCleared?.(engine.wave, 0);
         exitGpuMode({ readBack: false, restoreAudio: true });
         setGpuStatus('Fallback: CPU mode (capacity/OOM)');
         if (typeof engine._initWave === 'function') {
@@ -1092,36 +1114,54 @@ export function createEasyController({
         if (typeof engine.renderPlayfield === 'function') {
           engine.renderPlayfield();
         }
+      } else {
+        scoreBridgeHooks?.onGpuWaveCleared?.(engine.wave, ge.lastKnownRocksAlive);
       }
       if (ui && typeof ui.render === 'function') ui.render(true);
     };
     ge.onDeviceLost = () => {
+      const gpuRes = ge.getReservoirInfo?.() || null;
       exitGpuMode({ readBack: false, restoreAudio: true });
       setGpuStatus('Fallback: device lost');
+      const canFallback =
+        computeWaveRockCountBigInt(engine?.wave) <= 25000000n ||
+        Boolean(scoreBridgeHooks?.supportsReservoirWave?.(engine?.wave));
       if (
         engine &&
         engine.state === GameState.PLAYING &&
         (engine.rocks?.length || 0) === 0 &&
-        computeWaveRockCount(engine.wave) <= 25000000 &&
+        canFallback &&
         typeof engine._initWave === 'function'
       ) {
-        engine._initWave(engine.wave);
+        if (gpuRes?.active && scoreBridgeHooks?.respawnCpuWaveWithReservoir) {
+          scoreBridgeHooks.respawnCpuWaveWithReservoir(engine.wave, gpuRes);
+        } else {
+          engine._initWave(engine.wave);
+        }
         scoreBridgeHooks?.onCpuRocksRestored?.();
         if (typeof engine.renderPlayfield === 'function') engine.renderPlayfield();
       }
     };
     ge.onOutOfMemory = () => {
       if (gpuActive) {
+        const gpuRes = ge.getReservoirInfo?.() || null;
         exitGpuMode({ readBack: false, restoreAudio: true });
         setGpuStatus('Fallback: CPU mode (GPU OOM)');
+        const canFallback =
+          computeWaveRockCountBigInt(engine?.wave) <= 25000000n ||
+          Boolean(scoreBridgeHooks?.supportsReservoirWave?.(engine?.wave));
         if (
           engine &&
           engine.state === GameState.PLAYING &&
           (engine.rocks?.length || 0) === 0 &&
-          computeWaveRockCount(engine.wave) <= 25000000 &&
+          canFallback &&
           typeof engine._initWave === 'function'
         ) {
-          engine._initWave(engine.wave);
+          if (gpuRes?.active && scoreBridgeHooks?.respawnCpuWaveWithReservoir) {
+            scoreBridgeHooks.respawnCpuWaveWithReservoir(engine.wave, gpuRes);
+          } else {
+            engine._initWave(engine.wave);
+          }
           scoreBridgeHooks?.onCpuRocksRestored?.();
           if (typeof engine.renderPlayfield === 'function') engine.renderPlayfield();
         }
