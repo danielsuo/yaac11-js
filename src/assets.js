@@ -12,11 +12,55 @@ import {
   FADE_STEPS,
   DEFAULTS,
 } from './constants.js';
-import { ROCK_PACK_BIAS } from './rocks.js';
+import { ROCK_PACK_BIAS, unpackRockSize } from './rocks.js';
 import { isWasmSimdEnabled, WASM_VIS_OUT_CAP } from './wasm_simd.js';
+import {
+  buildSpriteRowMasks,
+  evalAnalyticalCpuPos,
+  syncEpochTile32Wasm,
+} from './spatial_ballistics.js';
 
 const TILE8_SPAN_ROWS = [4, 5, 7, 9];
 const ROCK_SIZES = [24, 32, 48, 64];
+
+function uploadRockSetAtlas(rockSet, ws) {
+  if (ws.cachedRockSet === rockSet) return;
+  const atlasPixels = ws.atlasPixels;
+  const atlasMasksU32 = ws.atlasRowMasksU32;
+  const atlasMasks32U32 = ws.atlasRowMasks32U32;
+  for (let sc = 0; sc < 4; sc++) {
+    const sz = ROCK_SIZES[sc];
+    const sheet = rockSet[sz];
+    for (let f0 = 0; f0 < 32; f0++) {
+      const spriteId = (sc << 5) | f0;
+      const pxBase = spriteId << 12;
+      const rmBaseU32 = spriteId << 7;
+      const rm32Base = spriteId << 6;
+      const sprite = sheet ? sheet[f0 + 1] : null;
+      if (!sprite) {
+        atlasPixels.fill(0, pxBase, pxBase + 4096);
+        atlasMasksU32.fill(0, rmBaseU32, rmBaseU32 + 128);
+        if (sc < 2) atlasMasks32U32.fill(0, rm32Base, rm32Base + 64);
+        continue;
+      }
+      const { words, rowMasks } = ensureSpriteSpans(sprite);
+      const sp = sprite.pixels;
+      if (sc < 2) atlasMasks32U32.fill(0, rm32Base, rm32Base + 64);
+      for (let ry = 0; ry < sz; ry++) {
+        atlasPixels.set(sp.subarray(ry * sz, (ry + 1) * sz), pxBase + (ry << 6));
+        if (words === 1) {
+          atlasMasksU32[rmBaseU32 + ry * 2] = rowMasks[ry];
+          atlasMasksU32[rmBaseU32 + ry * 2 + 1] = 0;
+          if (sc < 2) atlasMasks32U32[rm32Base + 16 + ry] = rowMasks[ry];
+        } else {
+          atlasMasksU32[rmBaseU32 + ry * 2] = rowMasks[ry * 2];
+          atlasMasksU32[rmBaseU32 + ry * 2 + 1] = rowMasks[ry * 2 + 1];
+        }
+      }
+    }
+  }
+  ws.cachedRockSet = rockSet;
+}
 
 // Decode ZSoft PCX v5 8-bit single-plane file.
 export function decodePcx(buffer) {
@@ -191,33 +235,20 @@ function ensureSpriteSpans(sprite) {
   const sp = sprite.pixels;
   const rowOffsets = new Int32Array(sh + 1);
   const raw = [];
-  const words = sw > 32 ? 2 : 1;
-  const rowMasks = new Uint32Array(sh * words);
   for (let ry = 0; ry < sh; ry++) {
     rowOffsets[ry] = raw.length;
     const rowBase = ry * sw;
     let x = 0;
-    let m0 = 0;
-    let m1 = 0;
     while (x < sw) {
       while (x < sw && sp[rowBase + x] === 0) x++;
       if (x >= sw) break;
       const start = x;
-      while (x < sw && sp[rowBase + x] !== 0) {
-        if (x < 32) m0 |= 1 << x;
-        else if (x < 64) m1 |= 1 << (x - 32);
-        x++;
-      }
+      while (x < sw && sp[rowBase + x] !== 0) x++;
       raw.push(start, x);
-    }
-    if (words === 1) {
-      rowMasks[ry] = m0 >>> 0;
-    } else {
-      rowMasks[ry * 2] = m0 >>> 0;
-      rowMasks[ry * 2 + 1] = m1 >>> 0;
     }
   }
   rowOffsets[sh] = raw.length;
+  const { wordsPerRow: words, rowMasks } = buildSpriteRowMasks(sprite);
   const spans = { rowOffsets, pairs: new Uint16Array(raw), rowMasks, words };
   sprite._spans = spans;
   sprite._spansPixels = sp;
@@ -263,6 +294,8 @@ export class IndexedFramebuffer {
     this._tile8Mask = new Uint32Array(this._tile8MaskInit.length);
     this._seenRocks = new Uint32Array(524288);
     this._uncovered = width * height;
+    this._occDirty = false;
+    this._seenDirty = false;
     this._t8orActive = false;
     this._t8orClearedCount = 0;
     this._tileClearedVersion = 0;
@@ -342,18 +375,27 @@ export class IndexedFramebuffer {
   }
 
   beginOccludedBatch() {
-    this._covMask.set(this._covInit);
-    this._tile8Left.set(this._tile8Init);
-    this._tile8Mask.set(this._tile8MaskInit);
-    this._seenRocks.fill(0);
+    this._occDirty = true;
+    this._seenDirty = true;
     this._uncovered = this.width * this.height;
   }
 
   resetOcclusion() {
-    this._covMask.set(this._covInit);
-    this._tile8Left.set(this._tile8Init);
-    this._tile8Mask.set(this._tile8MaskInit);
+    this._occDirty = true;
     this._uncovered = this.width * this.height;
+  }
+
+  _ensureOcclusionReady(needSeen = false) {
+    if (this._occDirty) {
+      this._covMask.set(this._covInit);
+      this._tile8Left.set(this._tile8Init);
+      this._tile8Mask.set(this._tile8MaskInit);
+      this._occDirty = false;
+    }
+    if (needSeen && this._seenDirty) {
+      this._seenRocks.fill(0);
+      this._seenDirty = false;
+    }
   }
 
   // Fastgraph fg_move(ix, iy) + fg_clpimage(bits, w, h):
@@ -488,6 +530,7 @@ export class IndexedFramebuffer {
   // writes only empty (0) pixels via 1-bit/px L1 coverage mask, 8x8 tile occlusion bitmask, and dedup tag.
   drawSpriteFrontToBack(sprite, ix, iy, dedupKey = 0) {
     if (!sprite || this._uncovered === 0) return;
+    this._ensureOcclusionReady(dedupKey !== 0);
     const sw = sprite.width;
     const sh = sprite.height;
     const top = iy - sh + 1;
@@ -566,13 +609,114 @@ export class IndexedFramebuffer {
     const count = pool.length;
     if (count === 0 || this._uncovered === 0) return;
 
+    const fbW = this.width;
+    const fbH = this.height;
+    const ws = pool._wasmScratch;
+    const so = pool._wasmScratchOffsets;
+    const o = pool._wasmOffsets;
+
+    if (
+      fbW === 500 &&
+      fbH === 400 &&
+      pool.overflow === null &&
+      pool.maxSize <= 64 &&
+      this._uncovered === 200000 &&
+      ws?.fbIndices &&
+      pool._wasmInst?.exports.rasterizeRocksTile32Wasm &&
+      isWasmSimdEnabled()
+    ) {
+      const nextSeenGen = ws._tile32SeenGen >= 3 && ws._tile32SeenGen < 31 ? ws._tile32SeenGen + 1 : 3;
+      if (nextSeenGen === 3) ws.seen.fill(0);
+      ws._tile32SeenGen = nextSeenGen;
+      if (ws._tile32TileIter <= 0 || ws._tile32TileIter > 0x7fff0000) {
+        ws._tile32TileIter = 1;
+        ws.tileSeen.fill(0n);
+      }
+      const tileIterBase = ws._tile32TileIter;
+      ws._tile32TileIter += 800;
+
+      if (epoch && epoch.active && epoch.dt > 0) {
+        if (
+          epoch.useWasmTile32 &&
+          epoch.dt * epoch.actualMaxSpeed < 330 &&
+          syncEpochTile32Wasm(pool, epoch)
+        ) {
+          uploadRockSetAtlas(rockSet, ws);
+          const eo = pool._wasmEpochOffsets;
+          const rmI = ws.rasterMetaI32;
+          const rmF = ws.rasterMetaF64;
+          const maxDrift = Math.max(0, epoch.dt) * epoch.actualMaxSpeed;
+          const maxHalf = epoch.maxHalf || 32;
+          rmI[0] = epoch.dt | 0;
+          rmI[1] = eo.hotBits;
+          rmI[2] = eo.slabStart;
+          rmI[3] = eo.bucketRockIdx;
+          rmI[4] = eo.nonEmptyMask;
+          rmI[5] = eo.hotInEpoch;
+          rmI[6] = epoch._hotInCount | 0;
+          rmI[7] = so.fbIndices;
+          rmI[8] = so.atlasPixels;
+          rmI[9] = so.atlasRowMasks;
+          rmI[10] = so.tileCov;
+          rmI[11] = so.tileUncov;
+          rmI[12] = so.tileActive;
+          rmI[13] = so.slabCov;
+          rmI[14] = so.slabBest;
+          rmI[15] = so.candCells;
+          rmI[16] = so.queryMask;
+          rmI[17] = so.slabHotHead;
+          rmI[18] = so.slabHotNext;
+          rmI[19] = so.seen;
+          rmI[24] = nextSeenGen;
+          rmI[25] = so.tileSeen;
+          rmI[26] = tileIterBase;
+          rmI[27] = eo.cellBounds;
+          rmI[28] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
+          rmI[32] = so.unionCells;
+          rmI[33] = so.unionFlag;
+          rmI[34] = so.activeTiles;
+          rmI[40] = so.tileBox;
+          rmI[41] = (epoch._hotInCount === 0 && pool.deadCount === 0) ? 1 : 0;
+          rmF[10] = maxDrift;
+          rmF[11] = maxHalf;
+          const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(
+            o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, count, so.rasterMeta
+          );
+          this.indices.set(ws.fbIndices);
+          this._uncovered = uncov;
+          return;
+        }
+        this._drawRocksEpochFrontToBack(pool, rockSet, epoch);
+        return;
+      }
+
+      uploadRockSetAtlas(rockSet, ws);
+      const rmI = ws.rasterMetaI32;
+      rmI[0] = 0;
+      rmI[7] = so.fbIndices;
+      rmI[8] = so.atlasPixels;
+      rmI[9] = so.atlasRowMasks;
+      rmI[10] = so.tileCov;
+      rmI[11] = so.tileUncov;
+      rmI[12] = so.tileActive;
+      rmI[19] = so.seen;
+      rmI[24] = nextSeenGen;
+      rmI[25] = so.tileSeen;
+      rmI[26] = tileIterBase;
+      const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(
+        o.packed, o.x, o.y, o.vx, o.vy, 0, count, so.rasterMeta
+      );
+      this.indices.set(ws.fbIndices);
+      this._uncovered = uncov;
+      return;
+    }
+
     if (epoch && epoch.active && epoch.dt > 0 && pool.overflow === null) {
       this._drawRocksEpochFrontToBack(pool, rockSet, epoch);
       return;
     }
 
-    const fbW = this.width;
-    const fbH = this.height;
+    this._ensureOcclusionReady(true);
     const seen = this._seenRocks;
     const set24 = rockSet[24];
     const set32 = rockSet[32];
@@ -708,6 +852,7 @@ export class IndexedFramebuffer {
     const count = pool.length;
     if (count === 0 || this._uncovered === 0) return;
 
+    this._ensureOcclusionReady(true);
     const fbW = this.width;
     const fbH = this.height;
     const seen = this._seenRocks;
@@ -722,6 +867,40 @@ export class IndexedFramebuffer {
     const vxArr = pool.vx;
     const vyArr = pool.vy;
     const packed = pool.packed;
+    if (epoch.useWasmTile32) {
+      const epCount = epoch.epochRockCount;
+      for (let i = count - 1; i >= 0; i--) {
+        if (this._uncovered === 0) return;
+        const p = packed[i];
+        if (p < 0) continue;
+        let ix;
+        let iy;
+        let f;
+        const sz = unpackRockSize(p);
+        if (i < epCount && dt > 0 && ((epoch.hotBits[i >>> 5] >>> (i & 31)) & 1) === 0) {
+          const ana = evalAnalyticalCpuPos(xArr[i], yArr[i], vxArr[i], vyArr[i], sz, ((p >>> 22) & 31) + 1, ((p >>> 27) & 3) - 1, dt);
+          ix = ((ana.x + 128.5) | 0) - 128;
+          iy = ((ana.y + 128.5) | 0) - 128;
+          f = ana.frame;
+        } else {
+          ix = ((p >>> 10) & 1023) - ROCK_PACK_BIAS;
+          iy = (p & 1023) - ROCK_PACK_BIAS;
+          f = ((p >>> 22) & 31) + 1;
+        }
+        const top = iy - sz + 1;
+        if (ix >= fbW || iy < 0 || ix + sz <= 0 || top >= fbH) continue;
+        const x0 = ix < 0 ? 0 : ix;
+        const y0 = top < 0 ? 0 : top;
+        const x1 = ix + sz > fbW ? fbW : ix + sz;
+        const y1 = iy + 1 > fbH ? fbH : iy + 1;
+        if (!this._anyTile8Uncovered(x0, y0, x1, y1)) continue;
+        const sheet = sz === 24 ? set24 : (sz === 32 ? set32 : (sz === 48 ? set48 : (sz === 64 ? set64 : rockSet[sz])));
+        const sprite = sheet ? sheet[f] : null;
+        if (!sprite) continue;
+        this._blitOccludedSprite(sprite, ix, iy, top, x0, y0, x1, y1, x0 >> 5, (x1 - 1) >> 5);
+      }
+      return;
+    }
     const hotBits = epoch.hotBits;
     const epochRockCount = epoch.epochRockCount;
     const hasHot = epoch.hotList.length > 0;

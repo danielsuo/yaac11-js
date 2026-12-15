@@ -51,6 +51,16 @@ import { createUnboundedScoreController } from '../mods/unbounded-score.js';
 import { GameState, ROCK_TIERS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from '../src/constants.js';
 import { IndexedFramebuffer, loadGraphicsAssets } from '../src/assets.js';
 import { YaacEngine } from '../src/engine.js';
+import { RockPool } from '../src/rocks.js';
+import {
+  buildCpuEpochState,
+  buildSpriteRowMasks,
+  computeWaveMaxHalf,
+  markEpochRockHot,
+  queryEpochAllHits,
+  queryEpochFirstHit,
+  shouldCompactRocks,
+} from '../src/spatial_ballistics.js';
 import { isWasmSimdEnabled, setWasmSimdEnabled } from '../src/wasm_simd.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2097,6 +2107,393 @@ test('Wave D regressions: destructoShield=true & shieldActive=false hit, mid-epo
         const jsBuf = Buffer.from(e.fb.indices);
         assert.equal(Buffer.compare(wasmBuf, jsBuf), 0, `boundary wrap must match WASM vs JS bit-for-bit (${rx},${ry})`);
       }
+    }
+
+    // (f) >65536 rock Phase 1 (v128 sz<=32 + scalar sz>32) -> Phase 2 handoff parity
+    {
+      setWasmSimdEnabled(true);
+      let s = 0x9e3779b9;
+      const e = new YaacEngine(assets, {
+        instantTransitions: true,
+        rng: () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296),
+      });
+      await e._rockPool?._wasmPromise;
+      e.startNewGame();
+      e.wave = 40000;
+      e._initWave(40000); // 100,015 rocks (> 65536)
+      const pool = e._rockPool;
+      await pool?._wasmPromise;
+      // Place 24px rocks near top edge (T<=16 active tiles) with 1024 unique sprites so Phase 1->Phase 2 handoff triggers
+      for (let i = 0; i < pool.length; i++) {
+        pool.x[i] = 192 + (i & 7);
+        pool.y[i] = 24 + ((i >>> 3) & 3);
+        pool.vx[i] = 0;
+        pool.vy[i] = 0;
+        pool.setSize(i, 24);
+        pool.setFrame(i, ((i >>> 5) & 31) + 1);
+      }
+      pool.maxSize = 24;
+      e._epoch = null;
+      e._skipRender = true;
+      e.stepTick();
+      e.stepTick();
+      assert.equal(e._epoch.active, true);
+      assert.equal(e._epoch.dt, 2);
+
+      e.fb.clear(0);
+      e.fb.beginOccludedBatch();
+      setWasmSimdEnabled(true);
+      e.fb.drawRocksSoAFrontToBack(pool, assets.rockSets[0], e._epoch);
+      const wasmBuf = Buffer.from(e.fb.indices);
+      const rmI = pool._wasmScratch.rasterMetaI32;
+      assert.ok(rmI[29] >= 256 && rmI[29] < pool.length && rmI[31] <= 16, `expected Phase 1->Phase 2 handoff (P1=${rmI[29]}, T=${rmI[31]})`);
+
+      e.fb.clear(0);
+      e.fb.beginOccludedBatch();
+      setWasmSimdEnabled(false);
+      e.fb.drawRocksSoAFrontToBack(pool, assets.rockSets[0], e._epoch);
+      const jsBuf = Buffer.from(e.fb.indices);
+      assert.equal(Buffer.compare(wasmBuf, jsBuf), 0, 'Phase 1 SIMD + Phase 2 handoff must match JS bit-for-bit');
+    }
+  } finally {
+    setWasmSimdEnabled(prevWasm);
+  }
+});
+
+test('Wave E1: compactRocksWasm, outermostFirst Tile32/JS queries, _destroyRocksBatch + SCORE+ parity, and shared helpers', async () => {
+  const assets = await getAssets();
+  const prevWasm = isWasmSimdEnabled();
+  try {
+    // 1) compactRocksWasm vs JS compact() bit-for-bit parity across odd/dead-edge cases
+    setWasmSimdEnabled(true);
+    for (const total of [1, 7, 129, 5000]) {
+      const pWasm = new RockPool(total);
+      const pJs = new RockPool(total);
+      await Promise.all([pWasm._wasmPromise, pJs._wasmPromise]);
+      for (let i = 0; i < total; i++) {
+        const sz = [24, 32, 48, 64][i & 3];
+        const x = (i * 17.25) % 480;
+        const y = 64 + ((i * 11.5) % 320);
+        const vx = ((i % 7) - 3) * 0.5;
+        const vy = ((i % 5) - 2) * 0.5;
+        const dead = i === 0 || i === total - 1 || (i % 3 === 0);
+        pWasm.add(sz, x, y, vx, vy, (i % 32) + 1, i % 2 === 0 ? 1 : -1, dead);
+        pJs.add(sz, x, y, vx, vy, (i % 32) + 1, i % 2 === 0 ? 1 : -1, dead);
+      }
+      setWasmSimdEnabled(true);
+      const wLen = pWasm.compact();
+      setWasmSimdEnabled(false);
+      const jLen = pJs.compact();
+      assert.equal(wLen, jLen);
+      assert.equal(pWasm.deadCount, 0);
+      assert.equal(pWasm.hasDead, false);
+      for (let i = 0; i < wLen; i++) {
+        assert.equal(pWasm.packed[i], pJs.packed[i]);
+        assert.equal(pWasm.x[i], pJs.x[i]);
+        assert.equal(pWasm.y[i], pJs.y[i]);
+        assert.equal(pWasm.vx[i], pJs.vx[i]);
+        assert.equal(pWasm.vy[i], pJs.vy[i]);
+      }
+    }
+
+    // 2) queryEpochFirstHit outermostFirst=true vs false across Tile32 WASM + JS sub-cell fallback + hotInEpoch + hotTail
+    setWasmSimdEnabled(true);
+    {
+      const pool = new RockPool(5000);
+      await pool._wasmPromise;
+      for (let i = 0; i < 4200; i++) {
+        pool.add(32, 10 + (i % 300), 100 + ((i * 7) % 250), 0.25, -0.25, 1, 1, false);
+      }
+      // Co-located hits across Slab 0 (idx 10), Slab 15 (idx 2000), Slab 31 (idx 4150) at (220, 220)
+      pool.setAt(10, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      pool.setAt(2000, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      pool.setAt(4150, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      const epoch = buildCpuEpochState(pool, false, null);
+      // Mark idx 100 hotInEpoch at (220, 220) + spawn hotTail idx 4200 at (220, 220)
+      pool.setAt(100, { size: 32, x: 204, y: 236, vx: 0, vy: 0, frame: 1, spin: 1, dead: false });
+      markEpochRockHot(epoch, 100, false);
+
+      // First test without hotTail: lowest=10, highest=4150
+      assert.equal(queryEpochFirstHit(pool, epoch, 0, 220, 220, 4, false), 10);
+      assert.equal(queryEpochFirstHit(pool, epoch, 0, 220, 220, 4, true), 4150);
+      assert.equal(queryEpochFirstHit(pool, epoch, 4, 222, 218, 4, true), 4150);
+
+      // Now add hotTail (4200) -> highest becomes 4200
+      const tailIdx = pool.add(32, 204, 236, 0, 0, 1, 1, false);
+      markEpochRockHot(epoch, tailIdx, true);
+      assert.equal(queryEpochFirstHit(pool, epoch, 0, 220, 220, 4, false), 10);
+      assert.equal(queryEpochFirstHit(pool, epoch, 0, 220, 220, 4, true), tailIdx);
+
+      // Non-WASM JS sub-cell fallback parity (built with WASM disabled so JS sub-cell arrays are populated)
+      setWasmSimdEnabled(false);
+      const poolJs = new RockPool(5000);
+      for (let i = 0; i < 4200; i++) {
+        poolJs.add(32, 10 + (i % 300), 100 + ((i * 7) % 250), 0.25, -0.25, 1, 1, false);
+      }
+      poolJs.setAt(10, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      poolJs.setAt(2000, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      poolJs.setAt(4150, { size: 32, x: 204, y: 236, vx: 0.5, vy: 0.5, frame: 1, spin: 1, dead: false });
+      const epochJs = buildCpuEpochState(poolJs, false, null);
+      assert.equal(epochJs.useWasmTile32, false);
+      poolJs.setAt(100, { size: 32, x: 204, y: 236, vx: 0, vy: 0, frame: 1, spin: 1, dead: false });
+      markEpochRockHot(epochJs, 100, false);
+      const tailIdxJs = poolJs.add(32, 204, 236, 0, 0, 1, 1, false);
+      markEpochRockHot(epochJs, tailIdxJs, true);
+      assert.equal(queryEpochFirstHit(poolJs, epochJs, 0, 220, 220, 4, false), 10);
+      assert.equal(queryEpochFirstHit(poolJs, epochJs, 0, 220, 220, 4, true), tailIdxJs);
+      poolJs.setDead(tailIdxJs, true);
+      assert.equal(queryEpochFirstHit(poolJs, epochJs, 4, 222, 218, 4, true), 4150);
+    }
+
+    // 3) EASY outermostFirst flag lifecycle + _destroyRocksBatch + SCORE+ cachedRocksLeft exact parity
+    setWasmSimdEnabled(true);
+    {
+      const engine = new YaacEngine(assets, { instantTransitions: true, rng: () => 0.42 });
+      const fakeStorage = {
+        _m: new Map(),
+        getItem(k) { return this._m.get(k) ?? null; },
+        setItem(k, v) { this._m.set(k, String(v)); },
+      };
+      const scoreCtrl = createUnboundedScoreController({ engine, storage: fakeStorage });
+      const easyCtrl = createEasyController({ engine });
+      assert.equal(engine._easyOutermostFirst, false);
+
+      engine.startNewGame();
+      engine.wave = 2000;
+      engine._initWave(2000); // 5015 rocks (> TEMPORAL_BUCKET_THRESHOLD)
+      await engine._rockPool._wasmPromise;
+      easyCtrl.setSettings({
+        mods: { ...EASY_DEFAULT_SETTINGS.mods, destructoShield: true, repulsorShield: false },
+        hold: { fire: false, spinCCW: false, spinCW: false, thrust: false, shield: true, hyper: false },
+      });
+      easyCtrl.engage();
+      assert.equal(engine._easyOutermostFirst, true);
+
+      // Spawn 60 rocks of mixed sizes directly around the ship for guaranteed batch shield ram + split
+      const pool = engine._rockPool;
+      const sx = engine.ship.x + 16;
+      const sy = engine.ship.y - 16;
+      const sizes = [64, 48, 32, 24];
+      for (let i = 0; i < 60; i++) {
+        const sz = sizes[i & 3];
+        engine.spawnRock(sz, sx - sz * 0.5, sy + sz * 0.5, 0, 0);
+      }
+      engine._invalidateEpoch();
+      engine.respawnEndTick = 0;
+      engine._skipRender = true;
+      for (let t = 0; t < 4; t++) engine.stepTick();
+
+      const groundTruth = () => {
+        const remBySize = { 64: 10, 48: 5, 32: 3, 24: 1 };
+        const bySize = { 64: 0, 48: 0, 32: 0, 24: 0 };
+        let live = 0;
+        let total = 0;
+        for (let i = 0; i < pool.length; i++) {
+          if (pool.isDead(i)) continue;
+          const sz = pool.getSize(i);
+          live++;
+          bySize[sz]++;
+          total += remBySize[sz];
+        }
+        return { live, total, bySize };
+      };
+      const gt = groundTruth();
+      const st = scoreCtrl.getStats();
+      assert.equal(st.rocksLeft.live, gt.live);
+      assert.equal(st.rocksLeft.total, gt.total);
+      assert.deepEqual(st.rocksLeft.bySize, gt.bySize);
+      assert.ok(st.combat.shieldRamKills >= 60);
+
+      easyCtrl.disengage();
+      assert.equal(engine._easyOutermostFirst, false);
+      easyCtrl.destroy();
+      scoreCtrl.destroy();
+    }
+
+    // 4) Shared helpers sanity
+    assert.equal(shouldCompactRocks(0, 100), false);
+    assert.equal(shouldCompactRocks(1, 100), true);
+    assert.equal(shouldCompactRocks(2047, 10000), false);
+    assert.equal(shouldCompactRocks(2048, 10000), true);
+    assert.equal(computeWaveMaxHalf({ maxSize: 24 }), 12);
+    assert.equal(computeWaveMaxHalf({ maxSize: 64 }), 32);
+    const rm = buildSpriteRowMasks(assets.rockSets[0][64][1]);
+    assert.equal(rm.wordsPerRow, 2);
+    assert.equal(rm.rowMasks.length, 128);
+
+    // 5) Pixel-exact parity for Wave 50,000 across dt=1..16 (exercises Phase 1 + Phase 1B bucketProxy + offscreen y0<-32 wrap)
+    {
+      let s1 = 0x99887766 >>> 0;
+      let s2 = 0x99887766 >>> 0;
+      setWasmSimdEnabled(true);
+      const eWasm = new YaacEngine(assets, {
+        instantTransitions: true,
+        rng: () => ((s1 = (Math.imul(s1, 1664525) + 1013904223) >>> 0) / 4294967296),
+      });
+      eWasm.startNewGame();
+      eWasm.wave = 50000;
+      eWasm._initWave(50000);
+
+      setWasmSimdEnabled(false);
+      const eJs = new YaacEngine(assets, {
+        instantTransitions: true,
+        rng: () => ((s2 = (Math.imul(s2, 1664525) + 1013904223) >>> 0) / 4294967296),
+      });
+      eJs.startNewGame();
+      eJs.wave = 50000;
+      eJs._initWave(50000);
+
+      for (let t = 0; t < 12; t++) {
+        setWasmSimdEnabled(true);
+        eWasm.shipsLeft = 10;
+        eWasm._skipRender = true;
+        eWasm.stepTick();
+        eWasm.renderPlayfield();
+        setWasmSimdEnabled(false);
+        eJs.shipsLeft = 10;
+        eJs._skipRender = true;
+        eJs.stepTick();
+        eJs.renderPlayfield();
+        const a = eWasm.fb.indices;
+        const b = eJs.fb.indices;
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+        assert.equal(diff, 0, `Wave 50000 tick ${t} WASM Tile32 Phase 1B bucketProxy pixel mismatch (${diff} px)`);
+        assert.equal(eWasm.fb._uncovered, eJs.fb._uncovered, `Wave 50000 tick ${t} fb._uncovered parity`);
+      }
+    }
+
+    // 6) R1/R2 Regression: mid-epoch pool._reallocate() preserves cellBounds & bucketProxy
+    {
+      setWasmSimdEnabled(true);
+      const p = new RockPool(4096);
+      let seed = 0x11223344 >>> 0;
+      const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+      for (let i = 0; i < 4096; i++) {
+        p.add([24, 32, 48, 64][i & 3], rnd() * 500, rnd() * 400, (rnd() - 0.5) * 4, (rnd() - 0.5) * 4, (i & 31) + 1, 1, false);
+      }
+      const ep = buildCpuEpochState(p, false);
+      ep.dt = 2;
+      const firstBefore = queryEpochFirstHit(p, ep, 2, 250, 200, 10, false);
+      const allBefore = queryEpochAllHits(p, ep, 2, 250, 200, 30, []).slice();
+      assert.ok(firstBefore >= 0 && allBefore.length > 0);
+      // Force WebAssembly.Memory reallocation mid-epoch
+      p.add(24, 10, 10, 0, 0, 1, 0, false);
+      assert.equal(queryEpochFirstHit(p, ep, 2, 250, 200, 10, false), firstBefore, 'firstHit survives mid-epoch _reallocate');
+      const allAfter = queryEpochAllHits(p, ep, 2, 250, 200, 30, []);
+      assert.deepEqual(allAfter, allBefore, 'allHits survives mid-epoch _reallocate');
+      // Pixel + uncovered parity after mid-epoch _reallocate
+      const fbWasm = new IndexedFramebuffer(assets.palette);
+      const fbRef = new IndexedFramebuffer(assets.palette);
+      fbWasm.clear();
+      fbWasm.beginOccludedBatch();
+      fbWasm.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+      setWasmSimdEnabled(false);
+      fbRef.clear();
+      fbRef.beginOccludedBatch();
+      fbRef.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+      let diff = 0;
+      for (let i = 0; i < fbWasm.indices.length; i++) if (fbWasm.indices[i] !== fbRef.indices[i]) diff++;
+      assert.equal(diff, 0, 'Tile32 render pixel parity after mid-epoch _reallocate');
+      assert.equal(fbWasm._uncovered, fbRef._uncovered, 'Tile32 _uncovered parity after mid-epoch _reallocate');
+    }
+
+    // 7) R1/R2 Regression: _findFirstHitRockIdx useGrid=true vs useGrid=false with _easyOutermostFirst=true
+    {
+      setWasmSimdEnabled(true);
+      const eng = new YaacEngine(assets, { instantTransitions: true });
+      eng.startNewGame();
+      eng._rockPool.clear();
+      eng._epoch = null;
+      eng._easyOutermostFirst = true;
+      for (let i = 0; i < 200; i++) {
+        const atTarget = i === 0 || i === 147 || i === 199;
+        eng._rockPool.add(24, atTarget ? 238 : (i * 19) % 460, atTarget ? 212 : 40 + (i * 13) % 300, 0, 0, 1, 0, false);
+      }
+      const bullet = { x: 246, y: 204, width: 8, height: 8, radius: 4 };
+      eng._buildRockGrid(200, false);
+      const noGrid = eng._findFirstHitRockIdx(bullet, false, 200);
+      const withGrid = eng._findFirstHitRockIdx(bullet, true, 200);
+      assert.equal(noGrid, 199);
+      assert.equal(withGrid, 199, '_findFirstHitRockIdx useGrid=true must find highest rockIdx when outermost=true');
+    }
+
+    // 8) R1/R2 Regression: hotInEpoch rock with top <= 0 must NOT hang & preserves exact _uncovered
+    {
+      setWasmSimdEnabled(true);
+      const p = new RockPool(4100);
+      // Rock 0 is fast -> enters hotInEpoch, and sits at y=10, sz=32 (top = 10 - 32 + 1 = -21 <= 0)
+      p.add(32, 100, 10, 20, 0, 1, 0, false);
+      for (let i = 1; i < 4100; i++) {
+        p.add(24, (i * 37) % 470, 50 + (i * 23) % 340, 0.5, 0.5, (i & 31) + 1, 0, false);
+      }
+      const ep = buildCpuEpochState(p, false);
+      const fbWasm = new IndexedFramebuffer(assets.palette);
+      const fbRef = new IndexedFramebuffer(assets.palette);
+      for (const dt of [1, 4, 8, 16]) {
+        ep.dt = dt;
+        setWasmSimdEnabled(true);
+        fbWasm.clear();
+        fbWasm.beginOccludedBatch();
+        fbWasm.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        setWasmSimdEnabled(false);
+        fbRef.clear();
+        fbRef.beginOccludedBatch();
+        fbRef.drawRocksSoAFrontToBack(p, assets.rockSets[0], ep);
+        let diff = 0;
+        for (let i = 0; i < fbWasm.indices.length; i++) if (fbWasm.indices[i] !== fbRef.indices[i]) diff++;
+        assert.equal(diff, 0, `hotInEpoch top<=0 pixel parity at dt=${dt}`);
+        assert.equal(fbWasm._uncovered, fbRef._uncovered, `hotInEpoch top<=0 _uncovered parity at dt=${dt}`);
+      }
+    }
+
+    // 9) R1/R2 Regression: queryEpochAllHits dt=0 spawn-band wrap parity + double-wrap drift guard (<330)
+    {
+      setWasmSimdEnabled(true);
+      const p = new RockPool(6000);
+      let seed = 0x55aa1234 >>> 0;
+      const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+      for (let i = 0; i < 6000; i++) {
+        const sz = [24, 32, 48, 64][i & 3];
+        p.add(sz, -sz + rnd() * (500 + sz), -sz + rnd() * (400 + 2 * sz), (rnd() - 0.5) * 4, (rnd() - 0.5) * 4, 1, 0, false);
+      }
+      const ep = buildCpuEpochState(p, false);
+      ep.dt = 0;
+      const wasmHits = queryEpochAllHits(p, ep, 0, 0.6, 386.7, 19, []).slice().sort((a, b) => a - b);
+      setWasmSimdEnabled(false);
+      const epJs = buildCpuEpochState(p, false);
+      const jsHits = queryEpochAllHits(p, epJs, 0, 0.6, 386.7, 19, []).slice().sort((a, b) => a - b);
+      assert.deepEqual(wasmHits, jsHits, 'dt=0 spawn-band queryEpochAllHits bucketProxy parity');
+
+      // Double-wrap drift guard: rock 0 wraps twice at dt=144 (dt*2.5=360 >= 330 -> falls back to exact brute force)
+      setWasmSimdEnabled(true);
+      const p2 = new RockPool(4100);
+      p2.add(64, 200, -50, 0, 2.5, 1, 0, false);
+      for (let i = 1; i < 4100; i++) p2.add(24, 10, 100, 0, 0, 1, 0, false);
+      const ep2 = buildCpuEpochState(p2, false);
+      assert.equal(queryEpochFirstHit(p2, ep2, 144, 232, 358, 5, false), 0, 'double-wrap drift >= 330 must not drop hit');
+    }
+
+    // 10) R1/R2 Regression: _destroyRocksBatch duplicate indices + SCORE+ per-size sum invariant
+    {
+      setWasmSimdEnabled(true);
+      const eng = new YaacEngine(assets, { instantTransitions: true });
+      const fakeStorage = {
+        _m: new Map(),
+        getItem(k) { return this._m.get(k) ?? null; },
+        setItem(k, v) { this._m.set(k, String(v)); },
+      };
+      const scoreCtrl = createUnboundedScoreController({ engine: eng, storage: fakeStorage });
+      eng.startNewGame();
+      eng._rockPool.clear();
+      eng._rockPool.add(64, 100, 100, 1, 0, 1, 0, false);
+      eng._rockPool.add(32, 150, 150, 1, 0, 1, 0, false);
+      const killed = eng._destroyRocksBatch([0, 0, 1, 1], true);
+      assert.equal(killed, 2);
+      const st = scoreCtrl.getStats();
+      assert.equal(st.rocks.total, st.rocks[64] + st.rocks[48] + st.rocks[32] + st.rocks[24]);
+      assert.equal(st.rocks.total, 2);
+      scoreCtrl.destroy();
     }
   } finally {
     setWasmSimdEnabled(prevWasm);

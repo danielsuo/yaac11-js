@@ -4,6 +4,15 @@
 // accelerating `stepRocksSoAFast` using `f64x2` (exact IEEE-754 physics parity) and
 // `i32x4` metadata packing, with transparent JS fallback when WASM SIMD is unavailable.
 
+import {
+  buildTile32Functions,
+  TILE32_CELLS,
+  TILE32_HITS_CAP,
+  TILE32_MASK_WORDS,
+  TILE32_SLABS,
+  TILE32_SLAB_CELLS,
+} from './wasm_tile32.js';
+
 const ROCK_PACK_BIAS = 128;
 const VIRTUAL_WIDTH = 500;
 const VIRTUAL_HEIGHT = 400;
@@ -1094,30 +1103,74 @@ function buildRockSimdWasmBytes() {
     0x0b,
   ];
 
+  // Function 8: compactRocksWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, len) -> newLen
+  const compactRocksWasmBody = [
+    1,
+    5, 0x7f, // 6=write, 7=read, 8=p, 9=w8, 10=r8
+    ...ic(0), ...ls(6),
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(6), ...lg(5), 0x4e, 0x0d, 1,
+      ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ic(0), 0x48, 0x0d, 1,
+      ...lg(6), ...ic(1), 0x6a, ...ls(6), 0x0c, 0,
+    0x0b, 0x0b,
+    ...lg(6), ...lg(5), 0x4e, 0x04, 0x40, ...lg(5), 0x0f, 0x0b,
+    ...lg(6), ...ic(1), 0x6a, ...ls(7),
+    0x02, 0x40, 0x03, 0x40,
+      ...lg(7), ...lg(5), 0x4e, 0x0d, 1,
+      ...lg(0), ...lg(7), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(8),
+      ...ic(0), 0x4e,
+      0x04, 0x40,
+        ...lg(6), ...ic(3), 0x74, ...ls(9),
+        ...lg(7), ...ic(3), 0x74, ...ls(10),
+        ...lg(1), ...lg(9), 0x6a, ...lg(1), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
+        ...lg(2), ...lg(9), 0x6a, ...lg(2), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
+        ...lg(3), ...lg(9), 0x6a, ...lg(3), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
+        ...lg(4), ...lg(9), 0x6a, ...lg(4), ...lg(10), 0x6a, 0x29, 0x03, 0x00, 0x37, 0x03, 0x00,
+        ...lg(0), ...lg(6), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+        ...lg(6), ...ic(1), 0x6a, ...ls(6),
+      0x0b,
+      ...lg(7), ...ic(1), 0x6a, ...ls(7), 0x0c, 0,
+    0x0b, 0x0b,
+    ...lg(6),
+    0x0b,
+  ];
+
+  const t32 = buildTile32Functions(9, types.length);
+  const allTypes = [...types, ...t32.types];
+  const allFnTypeIndices = [0, 1, 2, 2, 3, 4, 3, 4, 0, ...t32.fnTypeIndices];
+  const allExports = [
+    ...asciiStr('stepRocksSimd'), 0x00, 0,
+    ...asciiStr('scanActiveRockGrid'), 0x00, 2,
+    ...asciiStr('scanVisibleRocks'), 0x00, 3,
+    ...asciiStr('stepRocksEpochSimd'), 0x00, 5,
+    ...asciiStr('scanVisibleRocksEpoch'), 0x00, 6,
+    ...asciiStr('buildEpochBucketsWasm'), 0x00, 7,
+    ...asciiStr('compactRocksWasm'), 0x00, 8,
+    ...t32.exports.flatMap((e) => [...asciiStr(e.name), 0x00, e.fnIdx]),
+  ];
+  const exportCount = 7 + t32.exports.length;
+  const allBodies = [
+    simdStepBody,
+    scalarStepBody,
+    scanActiveRockGridBody,
+    scanVisibleRocksBody,
+    stepOneEpochScalarBody,
+    stepRocksEpochSimdBody,
+    scanVisibleRocksEpochBody,
+    buildEpochBucketsWasmBody,
+    compactRocksWasmBody,
+    ...t32.bodies,
+  ];
+
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, [types.length, ...types.flat()]),
+    ...section(1, [allTypes.length, ...allTypes.flat()]),
     ...section(2, [1, ...asciiStr('env'), ...asciiStr('mem'), 0x02, 0x00, 0x01]),
-    ...section(3, [8, 0, 1, 2, 2, 3, 4, 3, 4]),
-    ...section(7, [
-      6,
-      ...asciiStr('stepRocksSimd'), 0x00, 0,
-      ...asciiStr('scanActiveRockGrid'), 0x00, 2,
-      ...asciiStr('scanVisibleRocks'), 0x00, 3,
-      ...asciiStr('stepRocksEpochSimd'), 0x00, 5,
-      ...asciiStr('scanVisibleRocksEpoch'), 0x00, 6,
-      ...asciiStr('buildEpochBucketsWasm'), 0x00, 7,
-    ]),
+    ...section(3, [allFnTypeIndices.length, ...allFnTypeIndices]),
+    ...section(7, [exportCount, ...allExports]),
     ...section(10, [
-      8,
-      ...lebU32(simdStepBody.length), ...simdStepBody,
-      ...lebU32(scalarStepBody.length), ...scalarStepBody,
-      ...lebU32(scanActiveRockGridBody.length), ...scanActiveRockGridBody,
-      ...lebU32(scanVisibleRocksBody.length), ...scanVisibleRocksBody,
-      ...lebU32(stepOneEpochScalarBody.length), ...stepOneEpochScalarBody,
-      ...lebU32(stepRocksEpochSimdBody.length), ...stepRocksEpochSimdBody,
-      ...lebU32(scanVisibleRocksEpochBody.length), ...scanVisibleRocksEpochBody,
-      ...lebU32(buildEpochBucketsWasmBody.length), ...buildEpochBucketsWasmBody,
+      allBodies.length,
+      ...allBodies.flatMap((b) => [...lebU32(b.length), ...b]),
     ]),
   ]);
 }
@@ -1180,43 +1233,67 @@ export function allocRockPoolMemory(cap) {
   let epochOffsets = null;
   if (cap >= 1024) {
     const base = align16(totalBytes);
-    scratchOffsets = {
-      m8Lo: base,                                  // 4096 * 4 = 16384
-      m8Hi: base + 16384,                          // 4096 * 4 = 16384
-      t8or0: base + 32768,                         // 512 * 4 = 2048
-      t8or1: base + 34816,                         // 512 * 4 = 2048
-      seen: base + 36864,                          // 131072 * 4 = 524288
-      visOut: base + 561152,                       // 2048 * 4 = 8192
-      visPackedOut: base + 569344,                 // 2048 * 4 = 8192
-      visMeta: base + 577536,                      // 16 * 4 = 64
-      activeMask: base + 577600,                   // 32 * 4 = 128
-      gridPairs: base + 577728,                    // WASM_GRID_PAIR_CAP * 2 * 4 = 131072
+    let sp = base;
+    const allocS = (bytes) => {
+      const ptr = sp;
+      sp += align16(bytes);
+      return ptr;
     };
-    totalBytes = scratchOffsets.gridPairs + WASM_GRID_PAIR_CAP * 8;
+    scratchOffsets = {
+      m8Lo: allocS(4096 * 4),
+      m8Hi: allocS(4096 * 4),
+      t8or0: allocS(512 * 4),
+      t8or1: allocS(512 * 4),
+      seen: allocS(131072 * 4),
+      visOut: allocS(2048 * 4),
+      visPackedOut: allocS(2048 * 4),
+      visMeta: allocS(16 * 4),
+      activeMask: allocS(32 * 4),
+      gridPairs: allocS(WASM_GRID_PAIR_CAP * 2 * 4),
+      fbIndices: allocS(500 * 400),
+      atlasPixels: allocS(4 * 32 * 64 * 64),
+      atlasRowMasks: allocS(4 * 32 * 64 * 8 + 2 * 32 * 64 * 4),
+      tileCov: allocS(TILE32_CELLS * 16 * 2),
+      tileUncov: allocS(TILE32_CELLS * 2),
+      tileActive: allocS(TILE32_CELLS),
+      slabCov: allocS(TILE32_CELLS * 32),
+      slabBest: allocS(TILE32_CELLS * 256 * 4),
+      candCells: allocS(TILE32_CELLS * 4),
+      queryMask: allocS(TILE32_MASK_WORDS * 4),
+      hitsOut: allocS(TILE32_HITS_CAP * 4),
+      slabHotHead: allocS(TILE32_SLABS * 4),
+      slabHotNext: allocS(4096 * 4),
+      tileSeen: allocS(512 * 8),
+      unionCells: allocS(TILE32_CELLS * 4),
+      unionFlag: allocS(TILE32_CELLS),
+      activeTiles: allocS(TILE32_CELLS * 2),
+      tileBox: allocS(TILE32_CELLS * 4),
+      rasterMeta: allocS(192),
+      queryMeta: allocS(128),
+    };
+    totalBytes = sp;
   }
   if (cap >= 4096) {
-    let p = align16(totalBytes);
-    const cellOfLen = align16(cap);
-    const subCellOfLen = align16(cap * 2);
-    const bucketLen = align16(cap * 4);
-    const hotWordsLen = align16(((cap + 31) >>> 5) * 4);
-    const subCntLen = 3328 * 4;
-    const subStartLen = align16(3329 * 4);
-    const subBoundsLen = 3328 * 10 * 4;
-    const hotListOutLen = 4096 * 4;
-    epochOffsets = {
-      cellOf: p,
-      subCellOf: (p += cellOfLen),
-      bucketRockIdx: (p += subCellOfLen),
-      hotBits: (p += bucketLen),
-      subCount: (p += hotWordsLen),
-      subStart: (p += subCntLen),
-      subWrite: (p += subStartLen),
-      subBounds: (p += subCntLen),
-      hotListOut: (p += subBoundsLen),
-      epochMeta: (p += hotListOutLen),
+    let ep = align16(totalBytes);
+    const allocE = (bytes) => {
+      const ptr = ep;
+      ep += align16(bytes);
+      return ptr;
     };
-    totalBytes = epochOffsets.epochMeta + 64;
+    epochOffsets = {
+      subCellOf: allocE(cap * 2),
+      bucketRockIdx: allocE(cap * 4),
+      bucketProxy: cap <= 12000000 ? allocE(cap * 24) : 0,
+      hotBits: allocE(((cap + 31) >>> 5) * 4),
+      slabCount: allocE(TILE32_SLAB_CELLS * 4),
+      slabStart: allocE((TILE32_SLAB_CELLS + 1) * 4),
+      nonEmptyMask: allocE(TILE32_MASK_WORDS * 4),
+      hotListOut: allocE(4096 * 4),
+      hotInEpoch: allocE(4096 * 4),
+      cellBounds: allocE(TILE32_CELLS * 9 * 4),
+      epochMeta: allocE(128),
+    };
+    totalBytes = ep;
   }
   const pages = Math.max(1, (totalBytes + 65535) >>> 16);
 

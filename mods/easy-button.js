@@ -601,6 +601,7 @@ export function createEasyController({
     syncManualFromEngine();
     snapshot = captureEasySnapshot(engine);
     applyEasySettings(engine, currentSettings);
+    engine._easyOutermostFirst = true;
     active = true;
     lastState = engine.state;
     engageVirtualInputs({ triggerEdge: true });
@@ -618,6 +619,7 @@ export function createEasyController({
     const snap = snapshot;
     snapshot = null;
     active = false;
+    engine._easyOutermostFirst = false;
     restoreEasySnapshot(engine, snap, currentSettings.mods);
     disengageVirtualInputs();
     syncUi();

@@ -15,6 +15,74 @@ import {
 } from './constants.js';
 import { ROCK_PACK_BIAS, packRockMeta, rockRadius, unpackRockSize } from './rocks.js';
 import { isWasmSimdEnabled } from './wasm_simd.js';
+import {
+  TILE32_CELLS,
+  TILE32_COLS,
+  TILE32_HITS_CAP,
+  TILE32_MASK_WORDS,
+  TILE32_ROWS,
+  TILE32_SLABS,
+  TILE32_SLAB_CELLS,
+} from './wasm_tile32.js';
+
+export {
+  TILE32_CELLS,
+  TILE32_COLS,
+  TILE32_HITS_CAP,
+  TILE32_MASK_WORDS,
+  TILE32_ROWS,
+  TILE32_SLABS,
+  TILE32_SLAB_CELLS,
+};
+
+export function shouldCompactRocks(deadCount, length, smallWaveLimit = 4096, minDead = 2048) {
+  if (deadCount <= 0) return false;
+  if (length < smallWaveLimit || deadCount >= length) return true;
+  const deadThresh = length >= 100000 ? (length >>> 3) : Math.max(minDead, length >>> 4);
+  return deadCount >= deadThresh;
+}
+
+export function computeWaveMaxHalf(pool) {
+  const maxSz = pool?.maxSize || 0;
+  return maxSz <= 0 ? 32 : (maxSz <= 24 ? 12 : (maxSz <= 32 ? 16 : (maxSz <= 48 ? 24 : 32)));
+}
+
+export function buildSpriteRowMasks(sprite) {
+  const w = sprite.width;
+  const h = sprite.height;
+  const wordsPerRow = w <= 32 ? 1 : 2;
+  const rowMasks = new Uint32Array(h * wordsPerRow);
+  const px = sprite.pixels;
+  const rgba = sprite.rgba;
+  for (let row = 0; row < h; row++) {
+    let w0 = 0;
+    let w1 = 0;
+    if (px) {
+      const base = row * w;
+      for (let col = 0; col < w; col++) {
+        if (px[base + col] !== 0) {
+          if (col < 32) w0 |= 1 << col;
+          else if (col < 64) w1 |= 1 << (col - 32);
+        }
+      }
+    } else if (rgba) {
+      const base = row * w * 4;
+      for (let col = 0; col < w; col++) {
+        if (rgba[base + col * 4 + 3] > 0) {
+          if (col < 32) w0 |= 1 << col;
+          else if (col < 64) w1 |= 1 << (col - 32);
+        }
+      }
+    }
+    if (wordsPerRow === 1) {
+      rowMasks[row] = w0 >>> 0;
+    } else {
+      rowMasks[row * 2] = w0 >>> 0;
+      rowMasks[row * 2 + 1] = w1 >>> 0;
+    }
+  }
+  return { wordsPerRow, rowMasks };
+}
 
 export const TEMPORAL_GRID_COLS = 16;
 export const TEMPORAL_GRID_ROWS = 13;
@@ -505,8 +573,14 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     epochRockCount: 0,
     maxSpeed: MAX_ROCK_SPEED_NORMAL,
     actualMaxSpeed: MAX_ROCK_SPEED_NORMAL,
+    maxHalf: 32,
     horizon: TEMPORAL_EPOCH_NORMAL,
+    useWasmTile32: false,
     _wasmPool: null,
+    _wasmMemory: null,
+    _hotSyncLen: 0,
+    _hotInCount: 0,
+    _hotOverflow: false,
     cellOf: new Uint8Array(0),
     subCellOf: new Uint16Array(0),
     hotBits: new Uint32Array(0),
@@ -536,6 +610,8 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     subMaxR: new Float32Array(TEMPORAL_SUB_CELLS),
     subMaxHalf: new Float32Array(TEMPORAL_SUB_CELLS),
     bucketRockIdx: new Int32Array(0),
+    slabStart: null,
+    nonEmptyMask: null,
     hotList: [],
     queryHits: [],
     queryMask: new Uint32Array(TEMPORAL_MASK_WORDS),
@@ -548,6 +624,10 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
   st.maxSpeed = maxSpeed;
   st.horizon = computeEpochInterval(fastRocks);
   st.dt = 0;
+  st.useWasmTile32 = false;
+  st._hotSyncLen = 0;
+  st._hotInCount = 0;
+  st._hotOverflow = false;
 
   let builtWithWasm = false;
   if (
@@ -556,50 +636,48 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     pool._wasmEpoch &&
     pool._wasmEpochOffsets &&
     pool._wasmInst &&
-    pool._wasmInst.exports.buildEpochBucketsWasm &&
+    pool._wasmInst.exports.buildEpochTile32Wasm &&
     isWasmSimdEnabled()
   ) {
     const we = pool._wasmEpoch;
     const eo = pool._wasmEpochOffsets;
     const o = pool._wasmOffsets;
     const m = we.epochMetaI32;
-    m[0] = eo.cellOf;
-    m[1] = eo.subCellOf;
-    m[2] = eo.bucketRockIdx;
-    m[3] = eo.hotBits;
-    m[4] = eo.subCount;
-    m[5] = eo.subStart;
-    m[6] = eo.subWrite;
-    m[7] = eo.subBounds;
-    m[8] = eo.hotListOut;
-    m[9] = 0;
+    m[0] = eo.subCellOf;
+    m[1] = eo.bucketRockIdx;
+    m[2] = eo.hotBits;
+    m[3] = eo.slabCount;
+    m[4] = eo.slabStart;
+    m[5] = eo.hotListOut;
+    m[6] = eo.nonEmptyMask;
+    m[7] = 0;
+    m[8] = 0;
+    m[9] = eo.cellBounds;
+    m[18] = eo.bucketProxy || 0;
     we.epochMetaF64[5] = maxSpeed;
-    we.epochMetaF64[6] = 0;
-    we.epochMetaF64[7] = 0;
-    const hotCount = pool._wasmInst.exports.buildEpochBucketsWasm(
+    const hotCount = pool._wasmInst.exports.buildEpochTile32Wasm(
       o.packed, o.x, o.y, o.vx, o.vy, n, 4096, eo.epochMeta
     );
-    if (m[9] === 0) {
+    if (m[7] === 0) {
       st._wasmPool = pool;
-      st.cellOf = we.cellOf;
+      st._wasmMemory = pool._wasmMemory;
+      st.useWasmTile32 = true;
       st.subCellOf = we.subCellOf;
       st.bucketRockIdx = we.bucketRockIdx;
+      st.bucketProxy = we.bucketProxy;
       st.hotBits = we.hotBits;
-      st.subCount = we.subCount;
-      st.subStart = we.subStart;
-      st.subWrite = we.subWrite;
-      st.subMinCx0 = we.subMinCx0;
-      st.subMaxCx0 = we.subMaxCx0;
-      st.subMinCy0 = we.subMinCy0;
-      st.subMaxCy0 = we.subMaxCy0;
-      st.subMinVx = we.subMinVx;
-      st.subMaxVx = we.subMaxVx;
-      st.subMinVy = we.subMinVy;
-      st.subMaxVy = we.subMaxVy;
-      st.subMaxR = we.subMaxR;
-      st.subMaxHalf = we.subMaxHalf;
+      st.slabStart = we.slabStart;
+      st.nonEmptyMask = we.nonEmptyMask;
+      st.cellBounds = we.cellBounds;
       for (let k = 0; k < hotCount; k++) st.hotList.push(we.hotListOut[k]);
+      st._hotSyncLen = hotCount;
+      let hotInCount = 0;
+      for (let k = 0; k < hotCount; k++) {
+        we.hotInEpoch[hotInCount++] = we.hotListOut[k];
+      }
+      st._hotInCount = hotInCount;
       st.actualMaxSpeed = Math.hypot(we.epochMetaF64[6], we.epochMetaF64[7]);
+      st.maxHalf = we.epochMetaF64[8] || 32;
       builtWithWasm = true;
     }
   }
@@ -607,6 +685,12 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
   if (!builtWithWasm) {
     if (st._wasmPool !== null) {
       st._wasmPool = null;
+      st._wasmMemory = null;
+      st.useWasmTile32 = false;
+      st.slabStart = null;
+      st.nonEmptyMask = null;
+      st.bucketProxy = null;
+      st.cellBounds = null;
       st.cellOf = new Uint8Array(0);
       st.subCellOf = new Uint16Array(0);
       st.bucketRockIdx = new Int32Array(0);
@@ -792,7 +876,161 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
   return st;
 }
 
-export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR) {
+export function syncEpochTile32Wasm(pool, epoch) {
+  if (
+    !epoch ||
+    !epoch.useWasmTile32 ||
+    pool.overflow !== null ||
+    !pool._wasmInst ||
+    !pool._wasmScratch ||
+    !pool._wasmEpoch ||
+    !pool._wasmEpochOffsets ||
+    !isWasmSimdEnabled()
+  ) {
+    return false;
+  }
+  const we = pool._wasmEpoch;
+  const epCount = epoch.epochRockCount;
+  const bitWords = (epCount + 31) >>> 5;
+  if (epoch._wasmMemory !== pool._wasmMemory) {
+    if (epCount > 0) {
+      we.bucketRockIdx.set(epoch.bucketRockIdx.subarray(0, epCount));
+      we.hotBits.set(epoch.hotBits.subarray(0, bitWords));
+      if (we.bucketProxy && epoch.bucketProxy) {
+        we.bucketProxy.set(epoch.bucketProxy.subarray(0, epCount * 6));
+      }
+    }
+    if (epoch.slabStart) we.slabStart.set(epoch.slabStart);
+    if (epoch.nonEmptyMask) we.nonEmptyMask.set(epoch.nonEmptyMask);
+    if (epoch.cellBounds && we.cellBounds) we.cellBounds.set(epoch.cellBounds);
+    epoch.bucketRockIdx = we.bucketRockIdx;
+    epoch.bucketProxy = we.bucketProxy;
+    epoch.slabStart = we.slabStart;
+    epoch.nonEmptyMask = we.nonEmptyMask;
+    epoch.cellBounds = we.cellBounds;
+    if (epoch.hotBits.length <= we.hotBits.length) {
+      epoch.hotBits = we.hotBits;
+    }
+    epoch._wasmPool = pool;
+    epoch._wasmMemory = pool._wasmMemory;
+    epoch._hotSyncLen = 0;
+    epoch._hotInCount = 0;
+    epoch._hotOverflow = false;
+  } else if (epoch.hotBits !== we.hotBits && bitWords > 0) {
+    we.hotBits.set(epoch.hotBits.subarray(0, bitWords));
+  }
+
+  const hotList = epoch.hotList;
+  const hotLen = hotList.length;
+  if (epoch._hotSyncLen !== hotLen) {
+    let hotInCount = epoch._hotInCount;
+    for (let k = epoch._hotSyncLen; k < hotLen; k++) {
+      const idx = hotList[k];
+      if (idx < epCount) {
+        if (hotInCount < 4096) {
+          we.hotInEpoch[hotInCount++] = idx;
+        } else {
+          epoch._hotOverflow = true;
+        }
+      }
+    }
+    epoch._hotInCount = hotInCount;
+    epoch._hotSyncLen = hotLen;
+  }
+  return !epoch._hotOverflow;
+}
+
+function bruteForceEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst = false) {
+  const len = pool.length;
+  const epCount = epoch.epochRockCount;
+  const xArr = pool.x;
+  const yArr = pool.y;
+  const vxArr = pool.vx;
+  const vyArr = pool.vy;
+  const packed = pool.packed;
+  const hotBits = epoch.hotBits;
+  const start = outermostFirst ? len - 1 : 0;
+  const end = outermostFirst ? -1 : len;
+  const step = outermostFirst ? -1 : 1;
+  for (let j = start; j !== end; j += step) {
+    const p = packed[j];
+    if (p < 0) continue;
+    const sz = unpackRockSize(p);
+    let rx = xArr[j];
+    let ry = yArr[j];
+    if (dt > 0 && j < epCount && (hotBits[j >>> 5] & (1 << (j & 31))) === 0) {
+      rx = wrapCpuX(rx + vxArr[j] * dt);
+      ry = wrapCpuY(ry - vyArr[j] * dt, sz);
+    }
+    const dx = qx - (rx + sz * 0.5);
+    const dy = qy - (ry - sz * 0.5);
+    const r = entR + rockRadius(sz);
+    if (dx * dx + dy * dy < r * r) return j;
+  }
+  return -1;
+}
+
+function bruteForceEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
+  outHits.length = 0;
+  const len = pool.length;
+  const epCount = epoch.epochRockCount;
+  const xArr = pool.x;
+  const yArr = pool.y;
+  const vxArr = pool.vx;
+  const vyArr = pool.vy;
+  const packed = pool.packed;
+  const hotBits = epoch.hotBits;
+  for (let j = 0; j < len; j++) {
+    const p = packed[j];
+    if (p < 0) continue;
+    const sz = unpackRockSize(p);
+    let rx = xArr[j];
+    let ry = yArr[j];
+    if (dt > 0 && j < epCount && (hotBits[j >>> 5] & (1 << (j & 31))) === 0) {
+      rx = wrapCpuX(rx + vxArr[j] * dt);
+      ry = wrapCpuY(ry - vyArr[j] * dt, sz);
+    }
+    const dx = qx - (rx + sz * 0.5);
+    const dy = qy - (ry - sz * 0.5);
+    const r = entR + rockRadius(sz);
+    if (dx * dx + dy * dy < r * r) outHits.push(j);
+  }
+  return outHits;
+}
+
+export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst = false) {
+  if (epoch.useWasmTile32) {
+    if (dt >= 0 && dt * epoch.actualMaxSpeed < 330 && syncEpochTile32Wasm(pool, epoch)) {
+      const ws = pool._wasmScratch;
+      const so = pool._wasmScratchOffsets;
+      const eo = pool._wasmEpochOffsets;
+      const o = pool._wasmOffsets;
+      const qmI = ws.queryMetaI32;
+      const qmF = ws.queryMetaF64;
+      const maxDrift = Math.max(0, dt) * epoch.actualMaxSpeed;
+      const maxHalf = epoch.maxHalf || 32;
+      qmI[0] = dt | 0;
+      qmI[1] = eo.hotBits;
+      qmI[2] = eo.slabStart;
+      qmI[3] = eo.bucketRockIdx;
+      qmI[4] = eo.hotInEpoch;
+      qmI[5] = epoch._hotInCount;
+      qmI[6] = so.queryMask;
+      qmI[7] = so.candCells;
+      qmI[8] = eo.nonEmptyMask;
+      qmI[22] = eo.cellBounds;
+      qmI[23] = outermostFirst ? 1 : 0;
+      qmF[6] = qx;
+      qmF[7] = qy;
+      qmF[8] = entR;
+      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 50;
+      qmF[10] = Math.max(32, maxHalf * 2 + 2);
+      return pool._wasmInst.exports.queryEpochFirstHitWasm(
+        o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, pool.length, so.queryMeta
+      );
+    }
+    return bruteForceEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst);
+  }
   const mask = epoch.queryMask;
   mask.fill(0);
   const maxDrift = Math.max(0, dt) * epoch.actualMaxSpeed;
@@ -828,7 +1066,7 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR) {
   const subMaxVy = epoch.subMaxVy;
   const subMaxR = epoch.subMaxR;
 
-  let bestIdx = epochCount;
+  let bestIdx = outermostFirst ? -1 : epochCount;
   let found = false;
 
   const candSubs = epoch.candSubs;
@@ -899,67 +1137,122 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR) {
     }
   }
 
-  // Sort candidate sub-cells by lowest rockIdx (`bucketRockIdx[subStart[s]]`) ascending so the
-  // earliest hit immediately prunes all remaining sub-cells in O(1) via exact early break.
-  for (let i = 1; i < nCand; i++) {
-    const s = candSubs[i];
-    const key = bucketRockIdx[subStart[s]];
-    let j = i - 1;
-    while (j >= 0 && bucketRockIdx[subStart[candSubs[j]]] > key) {
-      candSubs[j + 1] = candSubs[j];
-      j--;
+  if (outermostFirst) {
+    // Sort candidate sub-cells by highest rockIdx descending so the outermost hit prunes the rest.
+    for (let i = 1; i < nCand; i++) {
+      const s = candSubs[i];
+      const key = bucketRockIdx[subStart[s + 1] - 1];
+      let j = i - 1;
+      while (j >= 0 && bucketRockIdx[subStart[candSubs[j] + 1] - 1] < key) {
+        candSubs[j + 1] = candSubs[j];
+        j--;
+      }
+      candSubs[j + 1] = s;
     }
-    candSubs[j + 1] = s;
-  }
 
-  for (let m = 0; m < nCand; m++) {
-    const s = candSubs[m];
-    const start = subStart[s];
-    if (found && bucketRockIdx[start] >= bestIdx) break;
-    const end = subStart[s + 1];
-    for (let k = start; k < end; k++) {
-      const j = bucketRockIdx[k];
-      if (j >= bestIdx) break;
-      if ((hotBits[j >>> 5] & (1 << (j & 31))) !== 0) continue;
-      const p = packed[j];
-      if (p < 0) continue;
+    for (let m = 0; m < nCand; m++) {
+      const s = candSubs[m];
+      const start = subStart[s];
+      const end = subStart[s + 1];
+      if (found && bucketRockIdx[end - 1] <= bestIdx) break;
+      for (let k = end - 1; k >= start; k--) {
+        const j = bucketRockIdx[k];
+        if (j <= bestIdx) break;
+        if ((hotBits[j >>> 5] & (1 << (j & 31))) !== 0) continue;
+        const p = packed[j];
+        if (p < 0) continue;
 
-      const sc = (p >>> 20) & 3;
-      const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
-      let rx = xArr[j];
-      let ry = yArr[j];
-      if (dt > 0) {
-        rx += vxArr[j] * dt;
-        if (rx < -0.5) rx += VIRTUAL_WIDTH;
-        else if (rx >= VIRTUAL_WIDTH - 0.5) rx -= VIRTUAL_WIDTH;
-        if (rx < -0.5 || rx >= VIRTUAL_WIDTH - 0.5) {
-          rx -= Math.floor((rx + 0.5) / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+        const sc = (p >>> 20) & 3;
+        const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+        let rx = xArr[j];
+        let ry = yArr[j];
+        if (dt > 0) {
+          rx += vxArr[j] * dt;
+          if (rx < -0.5) rx += VIRTUAL_WIDTH;
+          else if (rx >= VIRTUAL_WIDTH - 0.5) rx -= VIRTUAL_WIDTH;
+          if (rx < -0.5 || rx >= VIRTUAL_WIDTH - 0.5) {
+            rx -= Math.floor((rx + 0.5) / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+          }
+          ry -= vyArr[j] * dt;
+          const top = ry - sz;
+          if (top < -0.5) ry += VIRTUAL_HEIGHT;
+          else if (top >= VIRTUAL_HEIGHT - 0.5) ry -= VIRTUAL_HEIGHT;
+          if (ry - sz < -0.5 || ry - sz >= VIRTUAL_HEIGHT - 0.5) {
+            ry -= Math.floor((ry - sz + 0.5) / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
+          }
         }
-        ry -= vyArr[j] * dt;
-        const top = ry - sz;
-        if (top < -0.5) ry += VIRTUAL_HEIGHT;
-        else if (top >= VIRTUAL_HEIGHT - 0.5) ry -= VIRTUAL_HEIGHT;
-        if (ry - sz < -0.5 || ry - sz >= VIRTUAL_HEIGHT - 0.5) {
-          ry -= Math.floor((ry - sz + 0.5) / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
+        const dx = qx - (rx + sz * 0.5);
+        const dy = qy - (ry - sz * 0.5);
+        const r = entR + rockRadius(sz);
+        if (dx * dx + dy * dy < r * r) {
+          bestIdx = j;
+          found = true;
+          break;
         }
       }
-      const dx = qx - (rx + sz * 0.5);
-      const dy = qy - (ry - sz * 0.5);
-      const r = entR + rockRadius(sz);
-      if (dx * dx + dy * dy < r * r) {
-        bestIdx = j;
-        found = true;
-        break;
+    }
+  } else {
+    // Sort candidate sub-cells by lowest rockIdx (`bucketRockIdx[subStart[s]]`) ascending so the
+    // earliest hit immediately prunes all remaining sub-cells in O(1) via exact early break.
+    for (let i = 1; i < nCand; i++) {
+      const s = candSubs[i];
+      const key = bucketRockIdx[subStart[s]];
+      let j = i - 1;
+      while (j >= 0 && bucketRockIdx[subStart[candSubs[j]]] > key) {
+        candSubs[j + 1] = candSubs[j];
+        j--;
+      }
+      candSubs[j + 1] = s;
+    }
+
+    for (let m = 0; m < nCand; m++) {
+      const s = candSubs[m];
+      const start = subStart[s];
+      if (found && bucketRockIdx[start] >= bestIdx) break;
+      const end = subStart[s + 1];
+      for (let k = start; k < end; k++) {
+        const j = bucketRockIdx[k];
+        if (j >= bestIdx) break;
+        if ((hotBits[j >>> 5] & (1 << (j & 31))) !== 0) continue;
+        const p = packed[j];
+        if (p < 0) continue;
+
+        const sc = (p >>> 20) & 3;
+        const sz = sc === 0 ? 24 : (sc === 1 ? 32 : (sc === 2 ? 48 : 64));
+        let rx = xArr[j];
+        let ry = yArr[j];
+        if (dt > 0) {
+          rx += vxArr[j] * dt;
+          if (rx < -0.5) rx += VIRTUAL_WIDTH;
+          else if (rx >= VIRTUAL_WIDTH - 0.5) rx -= VIRTUAL_WIDTH;
+          if (rx < -0.5 || rx >= VIRTUAL_WIDTH - 0.5) {
+            rx -= Math.floor((rx + 0.5) / VIRTUAL_WIDTH) * VIRTUAL_WIDTH;
+          }
+          ry -= vyArr[j] * dt;
+          const top = ry - sz;
+          if (top < -0.5) ry += VIRTUAL_HEIGHT;
+          else if (top >= VIRTUAL_HEIGHT - 0.5) ry -= VIRTUAL_HEIGHT;
+          if (ry - sz < -0.5 || ry - sz >= VIRTUAL_HEIGHT - 0.5) {
+            ry -= Math.floor((ry - sz + 0.5) / VIRTUAL_HEIGHT) * VIRTUAL_HEIGHT;
+          }
+        }
+        const dx = qx - (rx + sz * 0.5);
+        const dy = qy - (ry - sz * 0.5);
+        const r = entR + rockRadius(sz);
+        if (dx * dx + dy * dy < r * r) {
+          bestIdx = j;
+          found = true;
+          break;
+        }
       }
     }
   }
 
   const hotList = epoch.hotList;
   const hotLen = hotList.length;
-  const limit = found ? bestIdx : pool.length;
   for (let k = 0; k < hotLen; k++) {
     const j = hotList[k];
-    if (j >= limit && found) continue;
+    if (found && (outermostFirst ? j <= bestIdx : j >= bestIdx)) continue;
     const p = packed[j];
     if (p < 0) continue;
     const sz = unpackRockSize(p);
@@ -967,7 +1260,7 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR) {
     const dy = qy - (yArr[j] - sz * 0.5);
     const r = entR + rockRadius(sz);
     if (dx * dx + dy * dy < r * r) {
-      if (!found || j < bestIdx) {
+      if (!found || (outermostFirst ? j > bestIdx : j < bestIdx)) {
         bestIdx = j;
         found = true;
       }
@@ -979,6 +1272,47 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR) {
 
 export function queryEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
   outHits.length = 0;
+  if (epoch.useWasmTile32) {
+    if (dt >= 0 && dt * epoch.actualMaxSpeed < 330 && syncEpochTile32Wasm(pool, epoch)) {
+      const ws = pool._wasmScratch;
+      const so = pool._wasmScratchOffsets;
+      const eo = pool._wasmEpochOffsets;
+      const o = pool._wasmOffsets;
+      const qmI = ws.queryMetaI32;
+      const qmF = ws.queryMetaF64;
+      const maxDrift = Math.max(0, dt) * epoch.actualMaxSpeed;
+      const maxHalf = epoch.maxHalf || 32;
+      qmI[0] = dt | 0;
+      qmI[1] = eo.hotBits;
+      qmI[2] = eo.slabStart;
+      qmI[3] = eo.bucketRockIdx;
+      qmI[4] = eo.hotInEpoch;
+      qmI[5] = epoch._hotInCount;
+      qmI[6] = so.queryMask;
+      qmI[7] = so.candCells;
+      qmI[8] = eo.nonEmptyMask;
+      qmI[9] = so.hitsOut;
+      qmI[10] = TILE32_HITS_CAP;
+      qmI[11] = 0;
+      qmI[22] = eo.cellBounds;
+      qmI[24] = epoch.bucketProxy ? (eo.bucketProxy || 0) : 0;
+      qmF[6] = qx;
+      qmF[7] = qy;
+      qmF[8] = entR;
+      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 50;
+      qmF[10] = Math.max(32, maxHalf * 2 + 2);
+      const hitCount = pool._wasmInst.exports.queryEpochAllHitsWasm(
+        o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, pool.length, so.queryMeta
+      );
+      if (qmI[11] === 0) {
+        const hitsOut = ws.hitsOut;
+        for (let k = 0; k < hitCount; k++) outHits.push(hitsOut[k]);
+        if (hitCount > 1) outHits.sort((a, b) => a - b);
+        return outHits;
+      }
+    }
+    return bruteForceEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits);
+  }
   const mask = epoch.queryMask;
   mask.fill(0);
   const maxDrift = Math.max(0, dt) * epoch.actualMaxSpeed;

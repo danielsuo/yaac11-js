@@ -7,6 +7,12 @@
 
 import { ROCK_TIERS } from './constants.js';
 import { allocRockPoolMemory, isWasmSimdEnabled, WASM_GRID_PAIR_CAP } from './wasm_simd.js';
+import {
+  TILE32_CELLS,
+  TILE32_HITS_CAP,
+  TILE32_MASK_WORDS,
+  TILE32_SLAB_CELLS,
+} from './wasm_tile32.js';
 
 export const ROCK_PACK_BIAS = 128;
 
@@ -159,6 +165,19 @@ export class RockPool {
           visMeta: new Int32Array(buf, s.visMeta, 16),
           activeMask: new Uint32Array(buf, s.activeMask, 32),
           gridPairs: new Int32Array(buf, s.gridPairs, WASM_GRID_PAIR_CAP * 2),
+          fbIndices: new Uint8Array(buf, s.fbIndices, 500 * 400),
+          atlasPixels: new Uint8Array(buf, s.atlasPixels, 4 * 32 * 64 * 64),
+          atlasRowMasksU32: new Uint32Array(buf, s.atlasRowMasks, 4 * 32 * 64 * 2),
+          atlasRowMasks32U32: new Uint32Array(buf, s.atlasRowMasks + 65536, 2 * 32 * 64),
+          hitsOut: new Int32Array(buf, s.hitsOut, TILE32_HITS_CAP),
+          rasterMetaI32: new Int32Array(buf, s.rasterMeta, 48),
+          rasterMetaF64: new Float64Array(buf, s.rasterMeta, 24),
+          queryMetaI32: new Int32Array(buf, s.queryMeta, 32),
+          queryMetaF64: new Float64Array(buf, s.queryMeta, 16),
+          tileSeen: new BigUint64Array(buf, s.tileSeen, 512),
+          _tile32SeenGen: 0,
+          _tile32TileIter: 0,
+          cachedRockSet: null,
           initFb: null,
         };
       } else {
@@ -168,26 +187,18 @@ export class RockPool {
         const e = wasmBacking.epochOffsets;
         const hotWords = (cap + 31) >>> 5;
         this._wasmEpoch = {
-          cellOf: new Uint8Array(buf, e.cellOf, cap),
           subCellOf: new Uint16Array(buf, e.subCellOf, cap),
           bucketRockIdx: new Int32Array(buf, e.bucketRockIdx, cap),
+          bucketProxy: e.bucketProxy ? new Uint32Array(buf, e.bucketProxy, cap * 6) : null,
           hotBits: new Uint32Array(buf, e.hotBits, hotWords),
-          subCount: new Int32Array(buf, e.subCount, 3328),
-          subStart: new Int32Array(buf, e.subStart, 3329),
-          subWrite: new Int32Array(buf, e.subWrite, 3328),
-          subMinCx0: new Float32Array(buf, e.subBounds, 3328),
-          subMaxCx0: new Float32Array(buf, e.subBounds + 3328 * 4, 3328),
-          subMinCy0: new Float32Array(buf, e.subBounds + 3328 * 8, 3328),
-          subMaxCy0: new Float32Array(buf, e.subBounds + 3328 * 12, 3328),
-          subMinVx: new Float32Array(buf, e.subBounds + 3328 * 16, 3328),
-          subMaxVx: new Float32Array(buf, e.subBounds + 3328 * 20, 3328),
-          subMinVy: new Float32Array(buf, e.subBounds + 3328 * 24, 3328),
-          subMaxVy: new Float32Array(buf, e.subBounds + 3328 * 28, 3328),
-          subMaxR: new Float32Array(buf, e.subBounds + 3328 * 32, 3328),
-          subMaxHalf: new Float32Array(buf, e.subBounds + 3328 * 36, 3328),
+          slabCount: new Int32Array(buf, e.slabCount, TILE32_SLAB_CELLS),
+          slabStart: new Int32Array(buf, e.slabStart, TILE32_SLAB_CELLS + 1),
+          nonEmptyMask: new Uint32Array(buf, e.nonEmptyMask, TILE32_MASK_WORDS),
           hotListOut: new Int32Array(buf, e.hotListOut, 4096),
-          epochMetaI32: new Int32Array(buf, e.epochMeta, 16),
-          epochMetaF64: new Float64Array(buf, e.epochMeta, 8),
+          hotInEpoch: new Int32Array(buf, e.hotInEpoch, 4096),
+          cellBounds: new Float32Array(buf, e.cellBounds, TILE32_CELLS * 9),
+          epochMetaI32: new Int32Array(buf, e.epochMeta, 32),
+          epochMetaF64: new Float64Array(buf, e.epochMeta, 16),
         };
       } else {
         this._wasmEpoch = null;
@@ -566,6 +577,14 @@ export class RockPool {
 
   compact() {
     const len = this.length;
+    if (!this.overflow && this._wasmInst?.exports?.compactRocksWasm && isWasmSimdEnabled()) {
+      const o = this._wasmOffsets;
+      const write = this._wasmInst.exports.compactRocksWasm(o.packed, o.x, o.y, o.vx, o.vy, len);
+      this.length = write;
+      this.deadCount = 0;
+      this.hasDead = false;
+      return write;
+    }
     const packed = this.packed;
     let write = 0;
     while (write < len && packed[write] >= 0) write++;

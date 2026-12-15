@@ -1009,6 +1009,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   const origUpdateRocks = typeof engine?._updateRocks === 'function' ? engine._updateRocks.bind(engine) : null;
   const origSpawnRock = typeof engine?.spawnRock === 'function' ? engine.spawnRock.bind(engine) : null;
   const origDestroyRock = typeof engine?._destroyRock === 'function' ? engine._destroyRock.bind(engine) : null;
+  const origDestroyRocksBatch = typeof engine?._destroyRocksBatch === 'function'
+    ? engine._destroyRocksBatch.bind(engine)
+    : null;
   const origSpawnPlayerBullet = typeof engine?._spawnPlayerBullet === 'function'
     ? engine._spawnPlayerBullet.bind(engine)
     : null;
@@ -1432,6 +1435,90 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     };
   }
 
+  if (origDestroyRocksBatch) {
+    engine._destroyRocksBatch = function wrappedDestroyRocksBatch(indices, awardScore) {
+      const pool = engine?._rockPool;
+      if (!pool || pool.overflow !== null) {
+        return origDestroyRocksBatch(indices, awardScore);
+      }
+      const lenBefore = pool.length;
+      const packed = pool.packed;
+      let k64 = 0;
+      let k48 = 0;
+      let k32 = 0;
+      let k24 = 0;
+      const nIdx = indices.length;
+      const wasLive = nIdx > 1 ? new Uint8Array(nIdx) : null;
+      for (let k = 0; k < nIdx; k++) {
+        const idx = indices[k];
+        const p = packed[idx];
+        if (p < 0) continue;
+        if (wasLive) wasLive[k] = 1;
+        const sz = unpackRockSize(p);
+        if (sz === 64) k64++;
+        else if (sz === 48) k48++;
+        else if (sz === 32) k32++;
+        else if (sz === 24) k24++;
+      }
+      const killed = origDestroyRocksBatch(indices, awardScore);
+      const lenAfter = pool.length;
+      let totalKilled = k64 + k48 + k32 + k24;
+      if (killed !== totalKilled && wasLive) {
+        k64 = 0;
+        k48 = 0;
+        k32 = 0;
+        k24 = 0;
+        const seen = new Set();
+        const afterPacked = pool.packed;
+        for (let k = 0; k < nIdx; k++) {
+          if (!wasLive[k]) continue;
+          const idx = indices[k];
+          if (seen.has(idx)) continue;
+          seen.add(idx);
+          const sz = unpackRockSize(afterPacked[idx]);
+          if (sz === 64) k64++;
+          else if (sz === 48) k48++;
+          else if (sz === 32) k32++;
+          else if (sz === 24) k24++;
+        }
+        totalKilled = k64 + k48 + k32 + k24;
+      }
+      if (killed !== totalKilled) {
+        rocksLeftDirty = true;
+      } else if (!rocksLeftDirty && lenBefore === cachedRocksLen) {
+        cachedRocksLeft.bySize[64] = Math.max(0, cachedRocksLeft.bySize[64] - k64);
+        cachedRocksLeft.bySize[48] = Math.max(0, cachedRocksLeft.bySize[48] - k48 + k64);
+        cachedRocksLeft.bySize[32] = Math.max(0, cachedRocksLeft.bySize[32] - k32 + k64 + k48);
+        cachedRocksLeft.bySize[24] = Math.max(
+          0,
+          cachedRocksLeft.bySize[24] - k24 + k64 + k48 + k32 * 2
+        );
+        cachedRocksLeft.live = Math.max(0, cachedRocksLeft.live + k64 * 2 + k48 + k32 - k24);
+        cachedRocksLeft.total = Math.max(0, cachedRocksLeft.total - totalKilled);
+        cachedRocksLen = lenAfter;
+      } else if (totalKilled > 0) {
+        rocksLeftDirty = true;
+      }
+      if (lenAfter > counters.peakRocks) counters.peakRocks = lenAfter;
+      if (awardScore && killed > 0) {
+        if (killed === totalKilled) {
+          counters.rocks.total += totalKilled;
+          counters.rocks[64] += k64;
+          counters.rocks[48] += k48;
+          counters.rocks[32] += k32;
+          counters.rocks[24] += k24;
+        } else {
+          counters.rocks.total += killed;
+        }
+        counters.combat.shieldRamKills += killed;
+        if (stepDepth === 0) emit();
+      } else if (killed > 0 && stepDepth === 0) {
+        emit();
+      }
+      return killed;
+    };
+  }
+
   if (origSpawnPlayerBullet) {
     engine._spawnPlayerBullet = function wrappedSpawnPlayerBullet(...args) {
       const res = origSpawnPlayerBullet(...args);
@@ -1590,6 +1677,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (origUpdateRocks) engine._updateRocks = origUpdateRocks;
     if (origSpawnRock) engine.spawnRock = origSpawnRock;
     if (origDestroyRock) engine._destroyRock = origDestroyRock;
+    if (origDestroyRocksBatch) engine._destroyRocksBatch = origDestroyRocksBatch;
     if (origSpawnPlayerBullet) engine._spawnPlayerBullet = origSpawnPlayerBullet;
     if (origUpdateBullets) engine._updateBullets = origUpdateBullets;
     if (origUpdateAliens) engine._updateAliens = origUpdateAliens;
