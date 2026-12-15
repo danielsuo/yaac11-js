@@ -714,6 +714,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     bucketRockIdx: new Int32Array(0),
     slabStart: null,
     nonEmptyMask: null,
+    cellSlabMask: null,
     hotList: [],
     queryHits: [],
     queryMask: new Uint32Array(TEMPORAL_MASK_WORDS),
@@ -756,6 +757,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     m[8] = 0;
     m[9] = eo.cellBounds;
     m[18] = eo.bucketProxy || 0;
+    m[19] = eo.cellSlabMask || 0;
     we.epochMetaF64[5] = maxSpeed;
     const hotCount = pool._wasmInst.exports.buildEpochTile32Wasm(
       o.packed, o.x, o.y, o.vx, o.vy, n, 4096, eo.epochMeta
@@ -770,6 +772,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
       st.hotBits = we.hotBits;
       st.slabStart = we.slabStart;
       st.nonEmptyMask = we.nonEmptyMask;
+      st.cellSlabMask = we.cellSlabMask;
       st.cellBounds = we.cellBounds;
       for (let k = 0; k < hotCount; k++) st.hotList.push(we.hotListOut[k]);
       st._hotSyncLen = hotCount;
@@ -791,6 +794,7 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
       st.useWasmTile32 = false;
       st.slabStart = null;
       st.nonEmptyMask = null;
+      st.cellSlabMask = null;
       st.bucketProxy = null;
       st.cellBounds = null;
       st.cellOf = new Uint8Array(0);
@@ -1004,11 +1008,13 @@ export function syncEpochTile32Wasm(pool, epoch) {
     }
     if (epoch.slabStart) we.slabStart.set(epoch.slabStart);
     if (epoch.nonEmptyMask) we.nonEmptyMask.set(epoch.nonEmptyMask);
+    if (epoch.cellSlabMask && we.cellSlabMask) we.cellSlabMask.set(epoch.cellSlabMask);
     if (epoch.cellBounds && we.cellBounds) we.cellBounds.set(epoch.cellBounds);
     epoch.bucketRockIdx = we.bucketRockIdx;
     epoch.bucketProxy = we.bucketProxy;
     epoch.slabStart = we.slabStart;
     epoch.nonEmptyMask = we.nonEmptyMask;
+    epoch.cellSlabMask = we.cellSlabMask;
     epoch.cellBounds = we.cellBounds;
     if (epoch.hotBits.length <= we.hotBits.length) {
       epoch.hotBits = we.hotBits;

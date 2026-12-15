@@ -1266,9 +1266,12 @@ export function allocRockPoolMemory(cap) {
       tileSeen: allocS(512 * 8),
       unionCells: allocS(TILE32_CELLS * 4),
       unionFlag: allocS(TILE32_CELLS),
+      unionRowMask: allocS(TILE32_CELLS * 4),
+      unionColMask: allocS(TILE32_CELLS * 4),
+      unionBox: allocS(TILE32_CELLS * 8),
       activeTiles: allocS(TILE32_CELLS * 2),
       tileBox: allocS(TILE32_CELLS * 4),
-      rasterMeta: allocS(192),
+      rasterMeta: allocS(320),
       queryMeta: allocS(128),
     };
     totalBytes = sp;
@@ -1288,6 +1291,7 @@ export function allocRockPoolMemory(cap) {
       slabCount: allocE(TILE32_SLAB_CELLS * 4),
       slabStart: allocE((TILE32_SLAB_CELLS + 1) * 4),
       nonEmptyMask: allocE(TILE32_MASK_WORDS * 4),
+      cellSlabMask: allocE(TILE32_CELLS * 4),
       hotListOut: allocE(4096 * 4),
       hotInEpoch: allocE(4096 * 4),
       cellBounds: allocE(TILE32_CELLS * 9 * 4),

@@ -2805,5 +2805,141 @@ test('Wave E2 outermost-first GPU bullet winner pass & mid-epoch capacity growth
   }
 });
 
+test('Wave F1: cellSlabMask, dynamic uncovered-bbox re-cull, tx=31/y=0/ty=24 edge pre-clip, intra-slab z-order, True Void, EASY blast holes & mid-epoch reallocate parity', async () => {
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  const makePrng = (seed = 0x9e3779b9) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const assertRenderParity = (label, pool, epoch, rockSet) => {
+    const fbWasm = new IndexedFramebuffer(assets.palette);
+    const fbJs = new IndexedFramebuffer(assets.palette);
+    setWasmSimdEnabled(true);
+    fbWasm.clear();
+    fbWasm.beginOccludedBatch();
+    fbWasm.drawRocksSoAFrontToBack(pool, rockSet, epoch);
+    setWasmSimdEnabled(false);
+    fbJs.clear();
+    fbJs.beginOccludedBatch();
+    fbJs.drawRocksSoAFrontToBack(pool, rockSet, epoch);
+    let diff = 0;
+    for (let i = 0; i < fbWasm.indices.length; i++) if (fbWasm.indices[i] !== fbJs.indices[i]) diff++;
+    assert.equal(diff, 0, `${label}: pixel mismatch (${diff} px)`);
+    assert.equal(fbWasm._uncovered, fbJs._uncovered, `${label}: fb._uncovered mismatch (${fbWasm._uncovered} vs ${fbJs._uncovered})`);
+  };
+
+  try {
+    // 1) cellSlabMask exactness + mid-epoch pool._reallocate() sync parity
+    {
+      setWasmSimdEnabled(true);
+      const p = new RockPool(4096);
+      const rnd = makePrng(0x12345);
+      for (let i = 0; i < 4096; i++) {
+        const sz = [24, 32, 48, 64][i & 3];
+        p.add(sz, rnd() * 500, rnd() * 400, (rnd() - 0.5) * 6, (rnd() - 0.5) * 6, (i & 31) + 1, 1, false);
+      }
+      const ep = buildCpuEpochState(p, false);
+      assert.ok(ep.cellSlabMask instanceof Uint32Array && ep.cellSlabMask.length === 800, 'cellSlabMask allocated');
+      for (let c = 0; c < 800; c++) {
+        let expectMask = 0;
+        for (let s = 0; s < 32; s++) {
+          const base = s * 800 + c;
+          if (ep.slabStart[base + 1] > ep.slabStart[base]) expectMask |= (1 << s);
+        }
+        assert.equal(ep.cellSlabMask[c] >>> 0, expectMask >>> 0, `cellSlabMask[${c}] mismatch`);
+      }
+      // Force mid-epoch reallocation + check dt=1..12 parity
+      p.add(48, 497, 396, 1.5, -1.5, 5, 0, false);
+      for (const dt of [1, 4, 8, 12]) {
+        ep.dt = dt;
+        assertRenderParity(`mid-epoch reallocate dt=${dt}`, p, ep, assets.rockSets[0]);
+      }
+    }
+
+    // 2) Intra-slab z-order + tx=0/tx=31/ty=0/ty=24 edge wrap-around + negative/subpixel wrap
+    {
+      setWasmSimdEnabled(true);
+      const p = new RockPool(5000);
+      const rnd = makePrng(0x77777);
+      // Sparse background leaving edges uncovered so Phase 1B & Phase 2 sweep across all slabs
+      for (let i = 0; i < 4990; i++) {
+        p.add(24, 48 + rnd() * 400, 48 + rnd() * 300, (rnd() - 0.5) * 5, (rnd() - 0.5) * 5, (i & 31) + 1, 0, false);
+      }
+      // Add same-slab overlapping rocks right on tx=0, tx=31 (w=4), ty=0, ty=24 boundaries with different frames/sizes
+      p.add(64, 0.2, 64.1, -0.3, 0.2, 3, 0, false);    // 4990 (innermost in slab 31)
+      p.add(48, 2.0, 62.0, -0.3, 0.2, 11, 0, false);   // 4991 (outermost in slab 31, must win over 4990!)
+      p.add(32, 497.4, 100.3, 0.4, -0.1, 7, 0, false); // 4992 (tx=31 right edge wrap)
+      p.add(48, 496.1, 104.2, 0.4, -0.1, 19, 0, false);// 4993 (outermost on tx=31, must win!)
+      p.add(32, 200.0, 31.6, 0.1, -0.2, 9, 0, false);  // 4994 (touches y=0..1 / ty=0)
+      p.add(24, 204.0, 23.8, 0.1, -0.2, 21, 0, false); // 4995 (outermost on ty=0)
+      p.add(64, 150.2, 398.9, -0.2, 0.5, 5, 0, false); // 4996 (ty=24 bottom edge)
+      p.add(32, 154.2, 397.1, -0.2, 0.5, 25, 0, false);// 4997 (outermost on ty=24)
+      p.add(32, 0.0, 399.4, -1.2, 1.2, 13, 0, false);  // 4998 (corner wrap)
+      p.add(48, 499.1, 0.2, 1.2, -1.2, 27, 0, false);  // 4999 (corner wrap)
+      const ep = buildCpuEpochState(p, false);
+      for (const dt of [0, 1, 2, 5, 9, 16]) {
+        ep.dt = dt;
+        assertRenderParity(`edge-wrap z-order dt=${dt}`, p, ep, assets.rockSets[0]);
+      }
+    }
+
+    // 3) True Void (right half x>=250 empty) + EASY blast holes across Wave 5k/50k/100k
+    for (const [wave, clearRight, punchHoles] of [
+      [5000, false, true],
+      [50000, true, false],
+      [100000, false, true],
+      [100000, true, false],
+    ]) {
+      setWasmSimdEnabled(true);
+      const eWasm = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(wave + 1) });
+      const eJs = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(wave + 1) });
+      const sWasm = createUnboundedScoreController({ engine: eWasm, storage: null });
+      const sJs = createUnboundedScoreController({ engine: eJs, storage: null });
+      sWasm.startAtWave(wave);
+      sJs.startAtWave(wave);
+      for (const eng of [eWasm, eJs]) {
+        const p = eng._rockPool;
+        const r2 = makePrng(wave + 99);
+        const kills = [];
+        for (let i = 0; i < p.length; i++) {
+          p.x[i] = r2() * (clearRight ? 240 : 500);
+          p.y[i] = r2() * 400;
+          if (punchHoles && p.x[i] > 180 && p.x[i] < 320 && p.y[i] > 140 && p.y[i] < 260) {
+            kills.push(i);
+          }
+        }
+        if (kills.length > 0) eng._destroyRocksBatch(kills);
+      }
+      for (let tick = 0; tick < 6; tick++) {
+        setWasmSimdEnabled(true);
+        eWasm.shipsLeft = 10;
+        eWasm._skipRender = true;
+        eWasm.stepTick();
+        eWasm.renderPlayfield();
+        setWasmSimdEnabled(false);
+        eJs.shipsLeft = 10;
+        eJs._skipRender = true;
+        eJs.stepTick();
+        eJs.renderPlayfield();
+        let diff = 0;
+        for (let i = 0; i < eWasm.fb.indices.length; i++) {
+          if (eWasm.fb.indices[i] !== eJs.fb.indices[i]) diff++;
+        }
+        assert.equal(diff, 0, `Wave ${wave} ${clearRight ? 'TrueVoid' : 'BlastHoles'} tick ${tick}: ${diff} px diff`);
+        assert.equal(eWasm.fb._uncovered, eJs.fb._uncovered, `Wave ${wave} tick ${tick}: _uncovered parity`);
+      }
+    }
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
+});
+
+
 
 

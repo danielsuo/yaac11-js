@@ -706,6 +706,13 @@ export class IndexedFramebuffer {
           rmI[34] = so.activeTiles;
           rmI[40] = so.tileBox;
           rmI[41] = (epoch._hotInCount === 0 && pool.deadCount === 0) ? 1 : 0;
+          rmI[44] = eo.cellSlabMask || 0;
+          rmI[45] = 0;
+          rmI[46] = 0;
+          rmI[47] = so.unionRowMask;
+          rmI[48] = so.unionColMask;
+          rmI[49] = so.unionBox;
+          rmI[50] = 0;
           rmF[10] = maxDrift;
           rmF[11] = maxHalf;
           const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(
