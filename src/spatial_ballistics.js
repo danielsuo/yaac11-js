@@ -341,6 +341,95 @@ export function countMaskBits208(maskU32) {
   return n;
 }
 
+function stampRect800(maskU32, xMin, xMax, yMin, yMax) {
+  const gx0 = xMin < 0 ? 0 : (xMin >= 512 ? TILE32_COLS - 1 : ((xMin | 0) >> 4));
+  const gx1 = xMax < 0 ? 0 : (xMax >= 512 ? TILE32_COLS - 1 : ((xMax | 0) >> 4));
+  const gy0 = yMin < 0 ? 0 : (yMin >= 400 ? TILE32_ROWS - 1 : ((yMin | 0) >> 4));
+  const gy1 = yMax < 0 ? 0 : (yMax >= 400 ? TILE32_ROWS - 1 : ((yMax | 0) >> 4));
+  const rowBits = ((-1 >>> (31 - (gx1 - gx0))) << gx0) >>> 0;
+  for (let gy = gy0; gy <= gy1; gy++) {
+    maskU32[gy] = (maskU32[gy] | rowBits) >>> 0;
+  }
+}
+
+export function markCircleCells800(maskU32, cx, cy, margin, { toroidal = true, clampPad = 32 } = {}) {
+  const xMin = cx - margin;
+  const xMax = cx + margin;
+  const yMin = cy - margin;
+  const yMax = cy + margin;
+  stampRect800(maskU32, xMin, xMax, yMin, yMax);
+  if (!toroidal) return;
+
+  const needWrapLeft = xMin < clampPad;
+  const needWrapRight = xMax >= VIRTUAL_WIDTH - clampPad;
+  const needWrapTop = yMin < clampPad;
+  const needWrapBottom = yMax >= VIRTUAL_HEIGHT - Math.max(clampPad, 64);
+
+  if (needWrapLeft) stampRect800(maskU32, xMin + VIRTUAL_WIDTH, xMax + VIRTUAL_WIDTH, yMin, yMax);
+  if (needWrapRight) stampRect800(maskU32, xMin - VIRTUAL_WIDTH, xMax - VIRTUAL_WIDTH, yMin, yMax);
+  if (needWrapTop) stampRect800(maskU32, xMin, xMax, yMin + VIRTUAL_HEIGHT, yMax + VIRTUAL_HEIGHT);
+  if (needWrapBottom) stampRect800(maskU32, xMin, xMax, yMin - VIRTUAL_HEIGHT, yMax - VIRTUAL_HEIGHT);
+
+  if (needWrapLeft && needWrapTop) {
+    stampRect800(maskU32, xMin + VIRTUAL_WIDTH, xMax + VIRTUAL_WIDTH, yMin + VIRTUAL_HEIGHT, yMax + VIRTUAL_HEIGHT);
+  }
+  if (needWrapLeft && needWrapBottom) {
+    stampRect800(maskU32, xMin + VIRTUAL_WIDTH, xMax + VIRTUAL_WIDTH, yMin - VIRTUAL_HEIGHT, yMax - VIRTUAL_HEIGHT);
+  }
+  if (needWrapRight && needWrapTop) {
+    stampRect800(maskU32, xMin - VIRTUAL_WIDTH, xMax - VIRTUAL_WIDTH, yMin + VIRTUAL_HEIGHT, yMax + VIRTUAL_HEIGHT);
+  }
+  if (needWrapRight && needWrapBottom) {
+    stampRect800(maskU32, xMin - VIRTUAL_WIDTH, xMax - VIRTUAL_WIDTH, yMin - VIRTUAL_HEIGHT, yMax - VIRTUAL_HEIGHT);
+  }
+}
+
+export function buildActiveCellMask800(
+  outMaskU32,
+  {
+    bullets = null,
+    bulletStart = 0,
+    bulletCount = 0,
+    ship = null,
+    includeShip = false,
+    tick = 0,
+    respawnEndTick = 0,
+    dt = 0,
+    fastRocks = false,
+    maxRockRadius = MAX_ROCK_RADIUS,
+    maxHalfSize = 32,
+  } = {}
+) {
+  outMaskU32.fill(0, 0, TILE32_MASK_WORDS);
+  const maxDrift = Math.max(0, dt) * computeEpochRockMaxSpeed(fastRocks);
+  const rockPad = maxRockRadius + maxDrift + 2;
+  const clampPad = Math.max(32, maxHalfSize);
+
+  if (bullets && bulletCount > 0) {
+    for (let i = 0; i < bulletCount; i++) {
+      const b = bullets[bulletStart + i];
+      if (!b || b.dead) continue;
+      const bw = b.width || 8;
+      const bh = b.height || 8;
+      const br = b.radius || 3;
+      const bcx = b.x + bw * 0.5;
+      const bcy = b.y - bh * 0.5;
+      markCircleCells800(outMaskU32, bcx, bcy, br + rockPad, { toroidal: true, clampPad });
+    }
+  }
+
+  if (includeShip && ship && ship.alive && tick > respawnEndTick) {
+    const sw = ship.width || 32;
+    const sh = ship.height || 32;
+    const sr = ship.radius || 14;
+    const scx = ship.x + sw * 0.5;
+    const scy = ship.y - sh * 0.5;
+    markCircleCells800(outMaskU32, scx, scy, sr + rockPad, { toroidal: true, clampPad });
+  }
+
+  return outMaskU32;
+}
+
 // Shared WGSL closed-form torus ballistics helpers (imported by gpu-easy-shaders.js).
 export const WGSL_ANALYTICAL_BALLISTICS_HELPERS = /* wgsl */ `
 const POS_VEL_RATIO_I: i32 = ${ROCK_POS_VEL_RATIO};
@@ -349,6 +438,10 @@ const WRAP_QY_I: i32 = ${WRAP_QY};
 const TEMPORAL_GRID_COLS_U: u32 = ${TEMPORAL_GRID_COLS}u;
 const TEMPORAL_GRID_ROWS_U: u32 = ${TEMPORAL_GRID_ROWS}u;
 const TEMPORAL_GRID_CELLS_U: u32 = ${TEMPORAL_GRID_CELLS}u;
+const TILE32_COLS_U: u32 = ${TILE32_COLS}u;
+const TILE32_ROWS_U: u32 = ${TILE32_ROWS}u;
+const TILE32_CELLS_U: u32 = ${TILE32_CELLS}u;
+const TILE32_SLABS_U: u32 = ${TILE32_SLABS}u;
 
 fn rock_cell_u32(rx: f32, ry: f32, fsize: f32) -> u32 {
   let half = fsize * 0.5;
@@ -357,6 +450,15 @@ fn rock_cell_u32(rx: f32, ry: f32, fsize: f32) -> u32 {
   let gx = u32(clamp(i32(floor(cx * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_COLS_U) - 1));
   let gy = u32(clamp(i32(floor(cy * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_ROWS_U) - 1));
   return gy * TEMPORAL_GRID_COLS_U + gx;
+}
+
+fn rock_cell_800_u32(rx: f32, ry: f32, fsize: f32) -> u32 {
+  let half = fsize * 0.5;
+  let cx = rx + half;
+  let cy = ry - half;
+  let gx = u32(clamp(i32(floor(cx * (1.0 / 16.0))), 0, i32(TILE32_COLS_U) - 1));
+  let gy = u32(clamp(i32(floor(cy * (1.0 / 16.0))), 0, i32(TILE32_ROWS_U) - 1));
+  return gy * TILE32_COLS_U + gx;
 }
 
 fn eval_rock_pos_frame(raw: Rock, dt: u32) -> vec4<f32> {

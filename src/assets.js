@@ -23,6 +23,35 @@ import {
 const TILE8_SPAN_ROWS = [4, 5, 7, 9];
 const ROCK_SIZES = [24, 32, 48, 64];
 
+export function packRockSetsRowMasks(rockSets) {
+  const out = new Uint32Array(ROCKSET_COUNT * 128 * 128);
+  for (let rs = 0; rs < ROCKSET_COUNT; rs++) {
+    const rockSet = rockSets?.[rs];
+    if (!rockSet) continue;
+    const rsWordBase = rs << 14; // rs * 128 * 128
+    for (let sc = 0; sc < 4; sc++) {
+      const sz = ROCK_SIZES[sc];
+      const sheet = rockSet[sz];
+      if (!sheet) continue;
+      for (let f0 = 0; f0 < 32; f0++) {
+        const sprite = sheet[f0 + 1];
+        if (!sprite) continue;
+        const { words, rowMasks } = ensureSpriteSpans(sprite);
+        const rmBase = rsWordBase + (((sc << 5) | f0) << 7);
+        for (let ry = 0; ry < sz; ry++) {
+          if (words === 1) {
+            out[rmBase + ry * 2] = rowMasks[ry];
+          } else {
+            out[rmBase + ry * 2] = rowMasks[ry * 2];
+            out[rmBase + ry * 2 + 1] = rowMasks[ry * 2 + 1];
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function uploadRockSetAtlas(rockSet, ws) {
   if (ws.cachedRockSet === rockSet) return;
   const atlasPixels = ws.atlasPixels;

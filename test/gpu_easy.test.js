@@ -14,6 +14,7 @@ import {
   EASY_ATLAS_H,
   EASY_ATLAS_W,
   FINALIZE_TICK_WGSL,
+  FIND_BULLET_WINNERS_WGSL,
   MAX_GPU_BULLETS,
   MAX_GPU_SPEED,
   MOBILE_DEFAULT_GPU_SYNC_TICKS,
@@ -911,7 +912,7 @@ test('Regression: _packStepUniforms uploads newest MAX_GPU_BULLETS and shaders c
   assert.equal(written[STEP_BULLETS_U32_OFFSET + 4], 200 - MAX_GPU_BULLETS + 1);
   assert.equal(written[STEP_BULLETS_U32_OFFSET + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
 
-  assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1024>'));
+  assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1152>'));
   assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.alive_count, arrayLength(&rocks))'));
   assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.render_rocks, total)'));
   assert.ok(FINALIZE_TICK_WGSL.includes('min(tail, dispatchArgs.max_render_rocks)'));
@@ -942,7 +943,8 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.activeDispatchArgsBuf = fakeBuf();
   gpuEng.countersBuf = fakeBuf();
   gpuEng.slabCellCountsBuf = fakeBuf();
-  gpuEng.bucketCountsBuf = fakeBuf();
+  gpuEng.activeRangesBuf = fakeBuf();
+  gpuEng.bucketRockIdsBuf = fakeBuf();
   gpuEng.stagingBufs = [fakeBuf(), fakeBuf()];
   gpuEng.countBufs = [fakeBuf(), fakeBuf()];
   gpuEng.preparePipeline = {};
@@ -951,7 +953,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.prefixSumBucketsPipeline = {};
   gpuEng.scatterBucketsPipeline = {};
   gpuEng.activePrepPipeline = {};
-  gpuEng.activeScatterPipeline = {};
+  gpuEng.findWinnersPipeline = {};
   gpuEng.stepPipeline = {};
   gpuEng.finalizePipeline = {};
   gpuEng.prepareBindGroups = [{}, {}];
@@ -960,7 +962,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.prefixSumBucketsBindGroups = [{}, {}];
   gpuEng.scatterBucketsBindGroups = [{}, {}];
   gpuEng.activePrepBindGroups = [{}, {}];
-  gpuEng.activeScatterBindGroup = {};
+  gpuEng.findWinnersBindGroups = [{}, {}];
   gpuEng.stepBindGroups = [{}, {}];
   gpuEng.finalizeBindGroups = [{}, {}];
   gpuEng.epochValid = true;
@@ -1207,9 +1209,9 @@ test('Wave C: 16x13 bullet-bitmask grid matches brute-force 128-bullet collision
       }
     }
 
-    // Bitmask grid query mirroring STEP_EASY_WGSL.
-    const gx = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor(rcx / 32)));
-    const gy = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor(rcy / 32)));
+    // Bitmask grid query mirroring STEP_EASY_WGSL (32x25 16px cells).
+    const gx = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor(rcx / 16)));
+    const gy = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor(rcy / 16)));
     const cellOff = STEP_UNIFORM_HEADER_U32S + (gy * BULLET_GRID_COLS + gx) * 4;
     let maskHit = -1;
     for (let w = 0; w < 4 && maskHit === -1; w++) {
@@ -1279,8 +1281,9 @@ test('Wave C: lazy compaction only fires when dead threshold/capacity triggers +
   gpuEng.countersBuf = fakeBuf('counters');
   gpuEng.renderIndirectBuf = fakeBuf('renderIndirect');
   gpuEng.renderGpuStateBuf = fakeBuf('renderGpuState');
-  gpuEng.bucketCountsBuf = fakeBuf('bucketCounts');
   gpuEng.slabCellCountsBuf = fakeBuf('slabCellCounts');
+  gpuEng.activeRangesBuf = fakeBuf('activeRanges');
+  gpuEng.bucketRockIdsBuf = fakeBuf('bucketRockIds');
   gpuEng.stagingBufs = [fakeBuf('staging0'), fakeBuf('staging1')];
   gpuEng.countBufs = [fakeBuf('count0'), fakeBuf('count1')];
   gpuEng.rockBufs = [fakeBuf('rock0'), fakeBuf('rock1')];
@@ -1290,7 +1293,7 @@ test('Wave C: lazy compaction only fires when dead threshold/capacity triggers +
   gpuEng.prefixSumBucketsPipeline = 'PREFIX_SUM_BUCKETS';
   gpuEng.scatterBucketsPipeline = 'SCATTER_BUCKETS';
   gpuEng.activePrepPipeline = 'ACTIVE_PREP';
-  gpuEng.activeScatterPipeline = 'ACTIVE_SCATTER';
+  gpuEng.findWinnersPipeline = 'FIND_WINNERS';
   gpuEng.stepPipeline = 'STEP';
   gpuEng.finalizePipeline = 'FINALIZE';
   gpuEng.prepareBindGroups = ['P0', 'P1'];
@@ -1299,7 +1302,7 @@ test('Wave C: lazy compaction only fires when dead threshold/capacity triggers +
   gpuEng.prefixSumBucketsBindGroups = ['PSB0', 'PSB1'];
   gpuEng.scatterBucketsBindGroups = ['SB0', 'SB1'];
   gpuEng.activePrepBindGroups = ['AP0', 'AP1'];
-  gpuEng.activeScatterBindGroup = 'AS';
+  gpuEng.findWinnersBindGroups = ['FW0', 'FW1'];
   gpuEng.stepBindGroups = ['S0', 'S1'];
   gpuEng.finalizeBindGroups = ['F0', 'F1'];
   gpuEng.spawnWave = () => { gpuEng.lastKnownRocksAlive = 5000; return true; };
@@ -1725,10 +1728,9 @@ test('Wave D: GPU temporal bucketing + 16x speed + discard-free COMPUTE_RASTER_W
       if (code.includes('slabCellCounts') && code.includes('atomicAdd')) return 'COUNT_BUCKETS';
       if (code.includes('slabCellStart') && code.includes('slabCellWrite') && !code.includes('bucketRockIds')) return 'PREFIX_SUM_BUCKETS';
       if (code.includes('bucketRockIds') && code.includes('slabCellWrite')) return 'SCATTER_BUCKETS';
-      if (code.includes('rebase_rock') && code.includes('local_invocation_id')) return 'REBASE_COMPACT';
-      if (code.includes('let lid = lid_v.x;\n  let total')) return 'BUILD_ACTIVE_PREP';
-      if (code.includes('activeRockIds') && code.includes('bucketRockIds')) return 'BUILD_ACTIVE_SCATTER';
-      if (code.includes('bulletDeadId') && code.includes('activeRockIds')) return 'STEP_EASY';
+      if (code.includes('rocksOut[out_idx]') && code.includes('local_invocation_id')) return 'REBASE_COMPACT';
+      if (code.includes('is_bucket_active_800')) return 'BUILD_ACTIVE_PREP';
+      if (code.includes('bulletDeadId') && code.includes('activeRanges')) return 'STEP_EASY';
       if (code.includes('renderIndirect')) return 'FINALIZE_TICK';
       if (code.includes('dispatchArgs.x')) return 'PREPARE';
       if (code.includes('pcg_hash') && code.includes('SpawnUniforms')) return 'SPAWN_WAVE';
@@ -1813,18 +1815,19 @@ test('Wave D: GPU temporal bucketing + 16x speed + discard-free COMPUTE_RASTER_W
     assert.equal(ok, true);
     gpuEng.setActive(true);
 
-    // Spawn Wave 1,000 (<= DESKTOP_MAX_RENDER_ROCKS=8192) -> vertex drawIndirect, then Wave 100,000 (250k > 8192) -> COMPUTE_RASTER (16x13)
-    assert.equal(gpuEng.spawnWave(1000), true);
+    // Spawn Wave 10 (8 rocks <= COMPUTE_RASTER_THRESHOLD=128) -> vertex drawIndirect, then Wave 100,000 (250k > 128) -> COMPUTE_RASTER (32x25)
+    assert.equal(gpuEng.spawnWave(10), true);
     dispatches.length = 0;
     gpuEng.renderFrame({ ship: null, bullets: [], stars: [], rockSetIndex: 0, tick: 0, config: { drawStarfield: true, drawShrapnel: true } });
-    assert.ok(dispatches.some((d) => d.tag === 'RENDER_INDIRECT' && d.buf === gpuEng.renderIndirectBuf), 'Wave 1000 uses vertex drawIndirect rock pass');
+    assert.ok(dispatches.some((d) => d.tag === 'RENDER_INDIRECT' && d.buf === gpuEng.renderIndirectBuf), 'Wave 10 uses vertex drawIndirect rock pass');
 
     assert.equal(gpuEng.spawnWave(100000), true);
     assert.equal(gpuEng.epochValid, false);
     dispatches.length = 0;
     gpuEng.renderFrame({ ship: null, bullets: [], stars: [], rockSetIndex: 0, tick: 0, config: { drawStarfield: true, drawShrapnel: true } });
     assert.equal(gpuEng.epochValid, true, 'renderFrame lazy-builds temporal buckets when dense');
-    assert.ok(dispatches.some((d) => d.tag === 'COMPUTE_RASTER' && d.x === 16 && d.y === 13), 'dense wave dispatches 16x13 compute tile rasterizer');
+    assert.ok(!dispatches.some((d) => d.tag === 'REBASE_COMPACT'), 'initial dt=0 dead=0 rebuild skips REBASE_COMPACT');
+    assert.ok(dispatches.some((d) => d.tag === 'COMPUTE_RASTER' && d.x === 32 && d.y === 25), 'dense wave dispatches 32x25 compute tile rasterizer');
     assert.ok(dispatches.some((d) => d.tag === 'RENDER_DRAW' && d.vc === 6 && d.ic === 1), 'render pass blits raster quad without vertex rock quads');
     assert.ok(!dispatches.some((d) => d.tag === 'RENDER_INDIRECT' && d.buf === gpuEng.renderIndirectBuf), 'dense wave skips vertex drawIndirect rock pass');
 
@@ -1839,7 +1842,7 @@ test('Wave D: GPU temporal bucketing + 16x speed + discard-free COMPUTE_RASTER_W
     assert.equal(gpuEng.epochDt, 2, 'epochDt wrapped cleanly across T=16 boundary inside a 4x batch (14 -> 15 -> 16 -> rebuild -> 1 -> 2)');
     assert.ok(dispatches.some((d) => d.tag === 'REBASE_COMPACT'), 'epoch boundary triggered REBASE_COMPACT');
     assert.equal(dispatches.filter((d) => d.tag === 'BUILD_ACTIVE_PREP').length, 4, 'all 4 substeps dispatched bucketed activePrep');
-    assert.equal(dispatches.filter((d) => d.tag === 'BUILD_ACTIVE_SCATTER').length, 4, 'all 4 substeps dispatched bucketed activeScatter');
+    assert.equal(dispatches.filter((d) => d.tag === 'STEP_EASY').length, 4, 'all 4 substeps dispatched STEP_EASY reading activeRanges directly');
 
     // readBackRocks rebases non-zero epochDt back to t0=0 before mapping
     dispatches.length = 0;
@@ -2497,6 +2500,308 @@ test('Wave E1: compactRocksWasm, outermostFirst Tile32/JS queries, _destroyRocks
     }
   } finally {
     setWasmSimdEnabled(prevWasm);
+  }
+});
+
+test('Wave E2: 32x25 800-cell mask, packRockSetsRowMasks 512KB parity, COMPUTE_RASTER_WGSL & direct-range STEP_EASY_WGSL', async () => {
+  const assets = await getAssets();
+  const {
+    COMPUTE_RASTER_THRESHOLD,
+    COMPUTE_RASTER_WGSL,
+    STEP_EASY_WGSL,
+    TILE32_CELLS,
+    TILE32_COLS,
+    TILE32_MASK_WORDS,
+    TILE32_ROWS,
+    buildActiveCellMask800,
+    packRockSetsRowMasks,
+  } = await import('../mods/gpu-easy-shaders.js');
+  const { wrapX, wrapY } = await import('../src/spatial_ballistics.js');
+
+  assert.equal(TILE32_COLS, 32);
+  assert.equal(TILE32_ROWS, 25);
+  assert.equal(TILE32_CELLS, 800);
+  assert.equal(TILE32_MASK_WORDS, 25);
+  assert.equal(COMPUTE_RASTER_THRESHOLD, 128);
+
+  // 1) packRockSetsRowMasks exact pixel-for-bit parity across all 8 rock sets, 4 sizes, and 32 frames
+  const packedMasks = packRockSetsRowMasks(assets.rockSets);
+  assert.equal(packedMasks.byteLength, 8 * 128 * 128 * 4);
+  const sizes = [24, 32, 48, 64];
+  for (let rs = 0; rs < 8; rs++) {
+    for (let sc = 0; sc < 4; sc++) {
+      const sz = sizes[sc];
+      for (let f0 = 0; f0 < 32; f0++) {
+        const sprite = assets.rockSets[rs][sz][f0 + 1];
+        const base = (rs << 14) + (((sc << 5) | f0) << 7);
+        for (let row = 0; row < sz; row++) {
+          const w0 = packedMasks[base + row * 2] >>> 0;
+          const w1 = packedMasks[base + row * 2 + 1] >>> 0;
+          for (let col = 0; col < sz; col++) {
+            const expectedOpaque = sprite.pixels[row * sz + col] !== 0;
+            const actualBit = col < 32
+              ? ((w0 >>> col) & 1) !== 0
+              : ((w1 >>> (col - 32)) & 1) !== 0;
+            assert.equal(actualBit, expectedOpaque, `rowMask mismatch rs=${rs} sz=${sz} f=${f0 + 1} (${col},${row})`);
+          }
+        }
+      }
+    }
+  }
+
+  // 2) buildActiveCellMask800 covers every colliding rock across wraps + babyRocks shrink
+  const mask800 = new Uint32Array(TILE32_MASK_WORDS);
+  const bullets = [{ x: 4, y: 12, width: 8, height: 8, radius: 3, dead: false }];
+  const ship = { x: 486, y: 396, width: 32, height: 32, radius: 14, alive: true };
+  buildActiveCellMask800(mask800, {
+    bullets,
+    bulletStart: 0,
+    bulletCount: 1,
+    ship,
+    includeShip: true,
+    tick: 10,
+    respawnEndTick: 0,
+    dt: 4,
+    fastRocks: false,
+    maxRockRadius: 11,
+    maxHalfSize: 12,
+  });
+  let babyBits = 0;
+  for (let w = 0; w < TILE32_MASK_WORDS; w++) {
+    let v = mask800[w] >>> 0;
+    while (v !== 0) { v &= v - 1; babyBits++; }
+  }
+  assert.ok(babyBits > 0 && babyBits < 220, `babyRocks active 800-cell count should be tight, got ${babyBits}`);
+
+  // Verify every colliding rock at dt=4 has its initial cell marked in mask800
+  let seed = 0x9E3779B9 >>> 0;
+  const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+  for (let i = 0; i < 4000; i++) {
+    const rx0 = rnd() * 500;
+    const ry0 = 24 + rnd() * 400;
+    const vx = (rnd() - 0.5) * 5;
+    const vy = (rnd() - 0.5) * 5;
+    const rx1 = wrapX(rx0 + vx * 4);
+    const ry1 = wrapY(ry0 - vy * 4, 24);
+    const rcx1 = rx1 + 12;
+    const rcy1 = ry1 - 12;
+    const bHit = Math.hypot(rcx1 - 8, rcy1 - 8) <= 14;
+    const sHit = Math.hypot(rcx1 - 502, rcy1 - 380) <= 25;
+    if (bHit || sHit) {
+      const gx = Math.max(0, Math.min(31, Math.floor((rx0 + 12) / 16)));
+      const gy = Math.max(0, Math.min(24, Math.floor((ry0 - 12) / 16)));
+      assert.ok((mask800[gy] & (1 << gx)) !== 0, `missed colliding rock cell (${gx},${gy}) from (${rx0},${ry0})`);
+    }
+  }
+
+  // 3) Structural WGSL checks for Wave E2
+  assert.ok(COMPUTE_RASTER_WGSL.includes('@workgroup_size(8, 8)'));
+  assert.ok(COMPUTE_RASTER_WGSL.includes('rockRowMasks'));
+  assert.ok(COMPUTE_RASTER_WGSL.includes('wg_cov_snap'));
+  assert.ok(COMPUTE_RASTER_WGSL.includes('wg_ux0'));
+  assert.ok(!COMPUTE_RASTER_WGSL.includes('discard'));
+  assert.ok(STEP_EASY_WGSL.includes('activeRanges'));
+  assert.ok(STEP_EASY_WGSL.includes('bucketRockIds'));
+  assert.ok(!STEP_EASY_WGSL.includes('activeRockIds'));
+
+  // 4) uploadFromRocks sets waveMaxHalf=12 for 24px-only waves and 32 when 64px rock is present
+  const prevBuf = globalThis.GPUBufferUsage;
+  const prevTex = globalThis.GPUTextureUsage;
+  const prevShd = globalThis.GPUShaderStage;
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_SRC: 4, COPY_DST: 8, INDIRECT: 16, MAP_READ: 32 };
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4, STORAGE_BINDING: 8 };
+  globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  try {
+    const fakeBuf = () => ({ destroy() {} });
+    const mockDevice = {
+      limits: { maxStorageBufferBindingSize: 64 * 1024 * 1024, maxBufferSize: 64 * 1024 * 1024 },
+      lost: new Promise(() => {}),
+      queue: { writeTexture() {}, writeBuffer() {}, submit() {} },
+      createCommandEncoder: () => ({
+        clearBuffer() {}, copyBufferToBuffer() {},
+        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {}, end() {} }),
+        finish: () => ({}),
+      }),
+      createTexture: () => ({ createView: () => ({}), destroy() {} }),
+      createSampler: () => ({}),
+      createBuffer: () => fakeBuf(),
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createComputePipelineAsync: async () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createBindGroup: () => ({}),
+    };
+    const mockCanvas = {
+      hidden: true,
+      getContext: (type) => (type === 'webgpu' ? { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) } : null),
+    };
+    const ge = new WebGPUEasyEngine({ canvas: mockCanvas, assets, isMobile: false });
+    const initOk = await ge.init({
+      supported: true,
+      isMobile: false,
+      maxStorageBufferBindingSize: 64 * 1024 * 1024,
+      maxBufferSize: 64 * 1024 * 1024,
+      adapter: { requestDevice: async () => mockDevice },
+    });
+    assert.equal(initOk, true);
+    ge.uploadFromRocks([{ x: 10, y: 34, vx: 1, vy: 1, size: 24, frame: 1, spin: 1 }], 4);
+    assert.equal(ge.waveMaxHalf, 12);
+    ge.uploadFromRocks([
+      { x: 10, y: 34, vx: 1, vy: 1, size: 24, frame: 1, spin: 1 },
+      { x: 20, y: 84, vx: 1, vy: 1, size: 64, frame: 1, spin: 1 },
+    ], 5);
+    assert.equal(ge.waveMaxHalf, 32);
+    ge.destroy();
+  } finally {
+    globalThis.GPUBufferUsage = prevBuf;
+    globalThis.GPUTextureUsage = prevTex;
+    globalThis.GPUShaderStage = prevShd;
+  }
+});
+
+test('Wave E2 outermost-first GPU bullet winner pass & mid-epoch capacity growth epochDt preservation', () => {
+  // 1) WGSL structural contract for FIND_BULLET_WINNERS_WGSL + STEP_EASY_WGSL
+  assert.ok(FIND_BULLET_WINNERS_WGSL.includes('atomicMax(&bulletDeadId[1024u + b], winner_val)'));
+  assert.ok(FIND_BULLET_WINNERS_WGSL.includes('uniforms.destructo_shield != 0u'));
+  assert.ok(STEP_EASY_WGSL.includes('if (atomicLoad(&bulletDeadId[1024u + b]) != idx + 1u) { continue; }'));
+
+  // 2) cpuStepEasyReference kills outermost rock first and ignores shield-killed rocks for bullet claims
+  const counters = new Uint32Array(COUNTERS_U32);
+  const deadIds = new Uint32Array(BULLET_DEAD_TABLE_LEN);
+  const rocks = [
+    // Deep rock (idx 0, 24px, center at (112, 88))
+    { x: 100, y: 100, vx: 0, vy: 0, size: 24, frame: 1, spin: 1 },
+    // Outermost non-shield rock (idx 1, 64px, center at (132, 68)) overlapping same bullet
+    { x: 100, y: 100, vx: 0, vy: 0, size: 64, frame: 2, spin: 1 },
+    // Shield-killed outer rock (idx 2, 24px, center at (312, 188)) overlapping shield AND bullet 99
+    { x: 300, y: 200, vx: 0, vy: 0, size: 24, frame: 3, spin: 1 },
+  ];
+  const res = cpuStepEasyReference(
+    rocks,
+    {
+      shipCx: 312,
+      shipCy: 188,
+      shipVx: 0,
+      shipVy: 0,
+      shieldActive: true,
+      destructoShield: true,
+      repulsorShield: false,
+      tick: 10,
+      shrapnelEnabled: false,
+      bullets: [
+        { x: 112, y: 88, vx: 0, vy: 0, id: 77 },
+        { x: 308, y: 192, vx: 0, vy: 0, id: 99 },
+      ],
+    },
+    counters,
+    deadIds,
+  );
+  // idx 0 (24px) must SURVIVE because idx 1 (64px) was outermost for bullet 77 and split into [48, 32, 24]!
+  assert.deepEqual(res.rocksOut.map((r) => r.size), [24, 48, 32, 24]);
+  assert.equal(deadIds[77 & 1023], 77, 'bullet 77 killed outermost rock idx 1');
+  assert.equal(deadIds[99 & 1023], 0, 'shield-killed idx 2 must NOT consume bullet 99');
+
+  // 3) commitSubSteps preserves epochDt across mid-epoch _ensureRockCapacity growth & skips findWinners when 0 bullets
+  const prevBuf = globalThis.GPUBufferUsage;
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_SRC: 4, COPY_DST: 8, INDIRECT: 16, MAP_READ: 32 };
+  try {
+    const fakeBuf = (name) => ({ name, destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {} });
+    const ge = new WebGPUEasyEngine({ isMobile: false });
+    ge.ready = true;
+    ge.active = true;
+    ge.rockCapacity = 65536;
+    ge.maxRockCapacity = 262144;
+    ge.lastKnownTailCount = 50000;
+    ge.lastKnownRocksAlive = 50000; // > 0.65 * 65536 triggers _ensureRockCapacity mid-epoch!
+    ge.epochValid = true;
+    ge.epochDt = 3;
+
+    const passes = [];
+    let rebuiltPrevDt = null;
+    ge.spawnUniformBuf = fakeBuf('spawn');
+    ge.stepUniformBuf = fakeBuf('step');
+    ge.renderUniformBuf = fakeBuf('renderU');
+    ge.epochRebuildUniformBuf = fakeBuf('epochU');
+    ge.dispatchArgsBuf = fakeBuf('disp');
+    ge.activeDispatchArgsBuf = fakeBuf('actDisp');
+    ge.countersBuf = fakeBuf('counters');
+    ge.renderIndirectBuf = fakeBuf('renderInd');
+    ge.renderGpuStateBuf = fakeBuf('renderState');
+    ge.slabCellCountsBuf = fakeBuf('slabCnt');
+    ge.slabCellStartBuf = fakeBuf('slabStart');
+    ge.slabCellWriteBuf = fakeBuf('slabWrite');
+    ge.activeRangesBuf = fakeBuf('actRanges');
+    ge.bulletDeadIdBuf = fakeBuf('bDead');
+    ge.shrapnelBuf = fakeBuf('shrap');
+    ge.stagingBufs = [fakeBuf('s0'), fakeBuf('s1')];
+    ge.countBufs = [fakeBuf('c0'), fakeBuf('c1')];
+    ge.rockBufs = [fakeBuf('r0'), fakeBuf('r1')];
+    ge.bucketRockIdsBuf = fakeBuf('bIds');
+    ge.prepareLayout = {};
+    ge.rebaseCompactLayout = {};
+    ge.countBucketsLayout = {};
+    ge.prefixSumBucketsLayout = {};
+    ge.scatterBucketsLayout = {};
+    ge.activePrepLayout = {};
+    ge.findWinnersLayout = {};
+    ge.computeRasterLayout = {};
+    ge.finalizeLayout = {};
+    ge.stepLayout = {};
+    ge.renderLayout0 = {};
+    ge.atlasTex = { createView: () => ({}) };
+    ge.rockRasterView = {};
+    ge.atlasSampler = {};
+    ge.rockRowMasksBuf = fakeBuf('rowMasks');
+
+    ge.preparePipeline = 'PREP';
+    ge.rebaseCompactPipeline = 'REBASE';
+    ge.countBucketsPipeline = 'COUNT';
+    ge.prefixSumBucketsPipeline = 'PREFIX';
+    ge.scatterBucketsPipeline = 'SCATTER';
+    ge.activePrepPipeline = 'ACTIVE_PREP';
+    ge.findWinnersPipeline = 'FIND_WINNERS';
+    ge.stepPipeline = 'STEP';
+    ge.finalizePipeline = 'FINALIZE';
+    ge.device = {
+      createBuffer: (desc) => fakeBuf(`buf:${desc.size}`),
+      createBindGroup: () => ({}),
+      queue: {
+        writeBuffer(buf, _off, data, srcOff = 0) {
+          if (buf === ge.epochRebuildUniformBuf && data instanceof Uint8Array) {
+            const view = new Uint32Array(data.buffer, data.byteOffset + srcOff, 1);
+            rebuiltPrevDt = view[0];
+          }
+        },
+        submit() {},
+      },
+      createCommandEncoder() {
+        return {
+          clearBuffer() {},
+          copyBufferToBuffer() {},
+          beginComputePass() {
+            return {
+              setPipeline(p) { passes.push(p); },
+              setBindGroup() {},
+              dispatchWorkgroups() {},
+              dispatchWorkgroupsIndirect() {},
+              end() {},
+            };
+          },
+          finish() { return {}; },
+        };
+      },
+    };
+
+    // Sub-step 0 has 0 bullets, sub-step 1 has 1 bullet
+    ge.packSubStep(0, { ship: { x: 250, y: 200, vx: 0, vy: 0, shieldOn: false }, bullets: [], tick: 1, config: {} });
+    ge.packSubStep(1, { ship: { x: 250, y: 200, vx: 0, vy: 0, shieldOn: false }, bullets: [{ x: 100, y: 100, vx: 1, vy: 0, _gpuId: 5, dead: false }], tick: 2, config: {} });
+    ge.commitSubSteps(2);
+
+    assert.equal(rebuiltPrevDt, 3, 'mid-epoch growth rebuild must pass prevDt=3 instead of 0');
+    assert.equal(passes.filter((p) => p === 'FIND_WINNERS').length, 1, 'FIND_WINNERS dispatched only for the sub-step with bullets');
+  } finally {
+    globalThis.GPUBufferUsage = prevBuf;
   }
 });
 

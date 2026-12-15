@@ -30,13 +30,20 @@ import {
   TEMPORAL_GRID_COLS,
   TEMPORAL_GRID_ROWS,
   TEMPORAL_MASK_WORDS,
+  TILE32_CELLS,
+  TILE32_COLS,
+  TILE32_MASK_WORDS,
+  TILE32_ROWS,
+  TILE32_SLABS,
   WGSL_ANALYTICAL_BALLISTICS_HELPERS,
   buildActiveCellMask208,
+  buildActiveCellMask800,
   computeEpochInterval,
   computeEpochRockMaxSpeed,
   wrapX,
   wrapY,
 } from '../src/spatial_ballistics.js';
+import { packRockSetsRowMasks } from '../src/assets.js';
 
 export {
   ROCK_INV_POS_SCALE,
@@ -50,9 +57,16 @@ export {
   TEMPORAL_GRID_COLS,
   TEMPORAL_GRID_ROWS,
   TEMPORAL_MASK_WORDS,
+  TILE32_CELLS,
+  TILE32_COLS,
+  TILE32_MASK_WORDS,
+  TILE32_ROWS,
+  TILE32_SLABS,
   buildActiveCellMask208,
+  buildActiveCellMask800,
   computeEpochInterval,
   computeEpochRockMaxSpeed,
+  packRockSetsRowMasks,
   wrapX as wrapXJs,
   wrapY as wrapYJs,
 };
@@ -66,18 +80,19 @@ export const COUNTERS_U32 = 16;
 export const COUNTERS_BYTES = COUNTERS_U32 * 4; // 64 bytes (48B Counters + 16B SimState)
 export const RENDER_GPU_STATE_BYTES = 32; // 8 x u32: tail_count, render_rocks, shrapnel_count, _pad, dead_bullet_mask[4]
 export const MAX_GPU_BULLETS = 128;
-export const BULLET_GRID_COLS = TEMPORAL_GRID_COLS;
-export const BULLET_GRID_ROWS = TEMPORAL_GRID_ROWS;
-export const BULLET_GRID_CELLS = TEMPORAL_GRID_CELLS; // 208 cells (32x32 px)
+export const RENDER_UNIFORM_BYTES = 64 + MAX_GPU_BULLETS * 32 + 100 * 32; // 7360 bytes
+export const BULLET_GRID_COLS = TILE32_COLS; // 32 (16px cells)
+export const BULLET_GRID_ROWS = TILE32_ROWS; // 25 (16px cells)
+export const BULLET_GRID_CELLS = TILE32_CELLS; // 800 cells (16x16 px)
 export const STEP_UNIFORM_HEADER_U32S = 12;
-export const STEP_BULLETS_U32_OFFSET = STEP_UNIFORM_HEADER_U32S + BULLET_GRID_CELLS * 4; // 844
-export const STEP_EPOCH_META_U32_OFFSET = STEP_BULLETS_U32_OFFSET + MAX_GPU_BULLETS * 8; // 1868 (epoch_dt, fast_rocks, _p0, _p1)
-export const STEP_EPOCH_MASK_U32_OFFSET = STEP_EPOCH_META_U32_OFFSET + 4; // 1872 (8 u32 = 256 bits)
-export const STEP_UNIFORM_BYTES = (STEP_EPOCH_MASK_U32_OFFSET + 8) * 4; // 7520 bytes
-export const STEP_UNIFORM_STRIDE = Math.ceil(STEP_UNIFORM_BYTES / 256) * 256; // 7680 bytes (256B aligned)
-export const GPU_Z_SLABS = 32;
-export const GPU_BUCKET_CELLS = TEMPORAL_GRID_CELLS + 1; // 208 spatial cells + 1 fast-hot bucket (#208)
-export const GPU_BUCKET_SLOTS = GPU_Z_SLABS * GPU_BUCKET_CELLS; // 6688 slots
+export const STEP_BULLETS_U32_OFFSET = STEP_UNIFORM_HEADER_U32S + BULLET_GRID_CELLS * 4; // 3212
+export const STEP_EPOCH_META_U32_OFFSET = STEP_BULLETS_U32_OFFSET + MAX_GPU_BULLETS * 8; // 4236 (epoch_dt, fast_rocks, max_half, flags)
+export const STEP_EPOCH_MASK_U32_OFFSET = STEP_EPOCH_META_U32_OFFSET + 4; // 4240 (28 u32 = 7 vec4, first 25 words = 32x25 row masks)
+export const STEP_UNIFORM_BYTES = (STEP_EPOCH_MASK_U32_OFFSET + 28) * 4; // 17072 bytes
+export const STEP_UNIFORM_STRIDE = Math.ceil(STEP_UNIFORM_BYTES / 256) * 256; // 17152 bytes (256B aligned)
+export const GPU_Z_SLABS = TILE32_SLABS; // 32
+export const GPU_BUCKET_CELLS = TILE32_CELLS + 1; // 800 spatial cells + 1 fast-hot bucket (#800)
+export const GPU_BUCKET_SLOTS = GPU_Z_SLABS * GPU_BUCKET_CELLS; // 25632 slots
 export const EPOCH_REBUILD_UNIFORM_STRIDE = 256;
 export const EPOCH_REBUILD_UNIFORM_SLOTS = 4;
 export const ACTIVE_RANGE_BYTES = 16;
@@ -86,6 +101,7 @@ export const GPU_SHRAPNEL_CAP = 16384;
 export const MOBILE_GPU_SHRAPNEL_CAP = 2048;
 export const MOBILE_MAX_RENDER_ROCKS = 1536;
 export const DESKTOP_MAX_RENDER_ROCKS = 8192;
+export const COMPUTE_RASTER_THRESHOLD = 128;
 export const DEFAULT_GPU_SYNC_TICKS = 10;
 export const MOBILE_DEFAULT_GPU_SYNC_TICKS = 30;
 export const MIN_GPU_SYNC_TICKS = 1;
@@ -141,18 +157,19 @@ export function readPackedRock8(u32, idx) {
   };
 }
 
-export function buildBulletBitmaskGrid(bullets, start, bcount, outU32, gridOffsetU32) {
+export function buildBulletBitmaskGrid(bullets, start, bcount, outU32, gridOffsetU32, maxHalf = 32) {
   outU32.fill(0, gridOffsetU32, gridOffsetU32 + BULLET_GRID_CELLS * 4);
   const count = Math.min(bcount | 0, MAX_GPU_BULLETS);
+  const reach = (maxHalf <= 12 ? 11 : (maxHalf <= 16 ? 14 : (maxHalf <= 24 ? 21 : 28))) + 3.5;
   for (let b = 0; b < count; b++) {
     const bul = bullets[start + b];
     if (!bul || !bul._gpuId || bul.dead) continue;
     const bcx = bul.x + 4;
     const bcy = bul.y - 4;
-    const gx0 = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor((bcx - 31.5) / 32)));
-    const gx1 = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor((bcx + 31.5) / 32)));
-    const gy0 = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor((bcy - 31.5) / 32)));
-    const gy1 = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor((bcy + 31.5) / 32)));
+    const gx0 = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor((bcx - reach) / 16)));
+    const gx1 = Math.max(0, Math.min(BULLET_GRID_COLS - 1, Math.floor((bcx + reach) / 16)));
+    const gy0 = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor((bcy - reach) / 16)));
+    const gy1 = Math.max(0, Math.min(BULLET_GRID_ROWS - 1, Math.floor((bcy + reach) / 16)));
     const word = b >> 5;
     const bit = (1 << (b & 31)) >>> 0;
     for (let gy = gy0; gy <= gy1; gy++) {
@@ -266,8 +283,8 @@ const INV_POS_SCALE: f32 = 1.0 / 128.0;
 const VEL_SCALE: f32 = 32.0;
 const INV_VEL_SCALE: f32 = 1.0 / 32.0;
 const VEL_BIAS: i32 = 1024;
-const BULLET_GRID_COLS: i32 = 16;
-const BULLET_GRID_ROWS: i32 = 13;
+const BULLET_GRID_COLS: i32 = ${BULLET_GRID_COLS};
+const BULLET_GRID_ROWS: i32 = ${BULLET_GRID_ROWS};
 
 struct Rock {
   w0: u32, // qx16 (0..15, 1/128 px) | (qy16 << 16) (16..31, 1/128 px)
@@ -414,13 +431,13 @@ struct StepUniforms {
   max_rocks: u32,
   shrapnel_enabled: u32,
   shrapnel_cap: u32,
-  bullet_grid: array<vec4<u32>, 208>,
+  bullet_grid: array<vec4<u32>, ${BULLET_GRID_CELLS}>,
   bullets: array<BulletUniform, 128>,
   epoch_dt: u32,
   fast_rocks: u32,
-  _pad_ep0: u32,
+  max_half_px: u32,
   _pad_ep1: u32,
-  active_cell_mask: array<vec4<u32>, 2>,
+  active_cell_mask: array<vec4<u32>, 7>,
 };
 `;
 
@@ -494,7 +511,11 @@ fn main(
   if (keep) {
     let out_idx = wg_base + wg_scan[lid] - 1u;
     if (out_idx < dispatchArgs.max_rocks) {
-      rocksOut[out_idx] = rebase_rock(r, epochParams.prev_dt);
+      if (epochParams.prev_dt == 0u) {
+        rocksOut[out_idx] = r;
+      } else {
+        rocksOut[out_idx] = rebase_rock(r, epochParams.prev_dt);
+      }
     }
   }
 }
@@ -527,15 +548,16 @@ fn main(
   let slab = min((idx * GPU_Z_SLABS_U) / max(snap, 1u), GPU_Z_SLABS_U - 1u);
   let vx = unpack_vx(r.w1);
   let vy = unpack_vy(r.w1);
-  var cell: u32 = TEMPORAL_GRID_CELLS_U;
+  var cell: u32 = TILE32_CELLS_U;
   if (abs(vx) <= epochParams.max_speed && abs(vy) <= epochParams.max_speed) {
-    cell = rock_cell_u32(unpack_x(r.w0), unpack_y(r.w0), f32(unpack_size(r.w1)));
+    cell = rock_cell_800_u32(unpack_x(r.w0), unpack_y(r.w0), f32(unpack_size(r.w1)));
   }
   atomicAdd(&slabCellCounts[slab * GPU_BUCKET_CELLS_U + cell], 1u);
 }
 `;
 
 export const PREFIX_SUM_BUCKETS_WGSL = /* wgsl */ `
+${WGSL_ROCK_PACK_HELPERS}
 ${WGSL_SIM_STRUCTS}
 
 @group(0) @binding(0) var<storage, read> slabCellCounts: array<u32>;
@@ -544,61 +566,36 @@ ${WGSL_SIM_STRUCTS}
 @group(0) @binding(3) var<storage, read_write> simState: SimState;
 
 var<workgroup> wg_scan: array<u32, 256>;
-var<workgroup> wg_chunk_totals: array<u32, 256>;
-var<workgroup> wg_chunk_offsets: array<u32, 256>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
   let lid = lid_v.x;
-  let chunks: u32 = (GPU_BUCKET_SLOTS_U + 255u) / 256u; // 27
-
-  for (var c: u32 = 0u; c < chunks; c = c + 1u) {
-    let i = c * 256u + lid;
-    let v = select(0u, slabCellCounts[i], i < GPU_BUCKET_SLOTS_U);
-    wg_scan[lid] = v;
-    workgroupBarrier();
-
-    for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
-      let val = select(0u, wg_scan[lid - offset], lid >= offset);
-      workgroupBarrier();
-      wg_scan[lid] += val;
-      workgroupBarrier();
-    }
-
-    if (lid == 255u) {
-      wg_chunk_totals[c] = wg_scan[255u];
-    }
-    if (i < GPU_BUCKET_SLOTS_U) {
-      slabCellStart[i] = wg_scan[lid] - v;
-    }
-    workgroupBarrier();
+  let i0 = lid * 101u;
+  let i1 = min(i0 + 101u, GPU_BUCKET_SLOTS_U);
+  var local_sum: u32 = 0u;
+  for (var i: u32 = i0; i < i1; i = i + 1u) {
+    local_sum += slabCellCounts[i];
   }
-
-  let ct = select(0u, wg_chunk_totals[lid], lid < chunks);
-  wg_scan[lid] = ct;
+  wg_scan[lid] = local_sum;
   workgroupBarrier();
+
   for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
     let val = select(0u, wg_scan[lid - offset], lid >= offset);
     workgroupBarrier();
     wg_scan[lid] += val;
     workgroupBarrier();
   }
-  if (lid <= chunks) {
-    wg_chunk_offsets[lid] = wg_scan[lid] - ct;
-  }
-  workgroupBarrier();
 
-  for (var c: u32 = 0u; c < chunks; c = c + 1u) {
-    let i = c * 256u + lid;
-    if (i < GPU_BUCKET_SLOTS_U) {
-      let ex = wg_chunk_offsets[c] + slabCellStart[i];
-      slabCellStart[i] = ex;
-      slabCellWrite[i] = ex;
-    }
+  var prefix = wg_scan[lid] - local_sum;
+  for (var i: u32 = i0; i < i1; i = i + 1u) {
+    let c = slabCellCounts[i];
+    slabCellStart[i] = prefix;
+    slabCellWrite[i] = prefix;
+    prefix += c;
   }
 
-  if (lid == 0u) {
-    slabCellStart[GPU_BUCKET_SLOTS_U] = wg_chunk_offsets[chunks];
+  if (lid == 255u) {
+    slabCellStart[GPU_BUCKET_SLOTS_U] = prefix;
     simState.epoch_rock_count = simState.snap_tail;
   }
 }
@@ -632,9 +629,9 @@ fn main(
   let slab = min((idx * GPU_Z_SLABS_U) / max(snap, 1u), GPU_Z_SLABS_U - 1u);
   let vx = unpack_vx(r.w1);
   let vy = unpack_vy(r.w1);
-  var cell: u32 = TEMPORAL_GRID_CELLS_U;
+  var cell: u32 = TILE32_CELLS_U;
   if (abs(vx) <= epochParams.max_speed && abs(vy) <= epochParams.max_speed) {
-    cell = rock_cell_u32(unpack_x(r.w0), unpack_y(r.w0), f32(unpack_size(r.w1)));
+    cell = rock_cell_800_u32(unpack_x(r.w0), unpack_y(r.w0), f32(unpack_size(r.w1)));
   }
   let out_pos = atomicAdd(&slabCellWrite[slab * GPU_BUCKET_CELLS_U + cell], 1u);
   if (out_pos < dispatchArgs.max_rocks) {
@@ -644,6 +641,7 @@ fn main(
 `;
 
 export const BUILD_ACTIVE_PREP_WGSL = /* wgsl */ `
+${WGSL_ROCK_PACK_HELPERS}
 ${WGSL_SIM_STRUCTS}
 
 @group(0) @binding(0) var<storage, read> simState: SimState;
@@ -651,77 +649,63 @@ ${WGSL_SIM_STRUCTS}
 @group(0) @binding(2) var<storage, read_write> activeRanges: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> activeDispatchArgs: ActiveDispatchArgs;
 @group(0) @binding(4) var<uniform> uniforms: StepUniforms;
+@group(0) @binding(5) var<storage, read_write> bulletWinner: array<atomic<u32>, 128>;
 
 var<workgroup> wg_r_scan: array<u32, 256>;
 var<workgroup> wg_c_scan: array<u32, 256>;
-var<workgroup> wg_r_chunk_tot: array<u32, 256>;
-var<workgroup> wg_c_chunk_tot: array<u32, 256>;
-var<workgroup> wg_r_chunk_off: array<u32, 256>;
-var<workgroup> wg_c_chunk_off: array<u32, 256>;
 
-fn is_bucket_active(cell: u32) -> bool {
-  if (cell >= 208u) {
+fn is_bucket_active_800(cell: u32) -> bool {
+  if (cell >= TILE32_CELLS_U) {
     return true;
   }
-  let word = cell >> 5u;
-  let bit = 1u << (cell & 31u);
-  let vec = uniforms.active_cell_mask[word >> 2u];
+  let gy = cell >> 5u;
+  let gx = cell & 31u;
+  let vec = uniforms.active_cell_mask[gy >> 2u];
   var m: u32 = vec.x;
-  let lane = word & 3u;
+  let lane = gy & 3u;
   if (lane == 1u) { m = vec.y; }
   else if (lane == 2u) { m = vec.z; }
   else if (lane == 3u) { m = vec.w; }
-  return (m & bit) != 0u;
+  return (m & (1u << gx)) != 0u;
 }
 
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
   let lid = lid_v.x;
-  let total_slots: u32 = GPU_BUCKET_SLOTS_U + 1u; // 6689 (includes hotTail)
-  let chunks: u32 = (total_slots + 255u) / 256u;   // 27
+  if (lid < 128u) {
+    atomicStore(&bulletWinner[lid], 0u);
+  }
+  let total_slots: u32 = GPU_BUCKET_SLOTS_U + 1u; // 25633 (includes hotTail)
   let tail = min(simState.tail_count, uniforms.max_rocks);
   let ep = min(simState.epoch_rock_count, tail);
+  let i0 = lid * 101u;
+  let i1 = min(i0 + 101u, total_slots);
 
-  for (var c: u32 = 0u; c < chunks; c = c + 1u) {
-    let i = c * 256u + lid;
+  var local_ranges: u32 = 0u;
+  var local_rocks: u32 = 0u;
+  for (var i: u32 = i0; i < i1; i = i + 1u) {
     var cnt: u32 = 0u;
     if (i < GPU_BUCKET_SLOTS_U) {
       let slab = i / GPU_BUCKET_CELLS_U;
       let cell = i - slab * GPU_BUCKET_CELLS_U;
-      if (is_bucket_active(cell)) {
+      if (is_bucket_active_800(cell)) {
         let s0 = slabCellStart[i];
         let s1 = slabCellStart[i + 1u];
         cnt = select(0u, s1 - s0, s1 > s0);
       }
-    } else if (i == GPU_BUCKET_SLOTS_U) {
+    } else {
       cnt = tail - ep;
     }
-    let has_r: u32 = select(0u, 1u, cnt > 0u);
-    wg_r_scan[lid] = has_r;
-    wg_c_scan[lid] = cnt;
-    workgroupBarrier();
-
-    for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
-      let vr = select(0u, wg_r_scan[lid - offset], lid >= offset);
-      let vc = select(0u, wg_c_scan[lid - offset], lid >= offset);
-      workgroupBarrier();
-      wg_r_scan[lid] += vr;
-      wg_c_scan[lid] += vc;
-      workgroupBarrier();
+    if (cnt > 0u) {
+      local_ranges += 1u;
+      local_rocks += cnt;
     }
-
-    if (lid == 255u) {
-      wg_r_chunk_tot[c] = wg_r_scan[255u];
-      wg_c_chunk_tot[c] = wg_c_scan[255u];
-    }
-    workgroupBarrier();
   }
 
-  let rt = select(0u, wg_r_chunk_tot[lid], lid < chunks);
-  let ct = select(0u, wg_c_chunk_tot[lid], lid < chunks);
-  wg_r_scan[lid] = rt;
-  wg_c_scan[lid] = ct;
+  wg_r_scan[lid] = local_ranges;
+  wg_c_scan[lid] = local_rocks;
   workgroupBarrier();
+
   for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
     let vr = select(0u, wg_r_scan[lid - offset], lid >= offset);
     let vc = select(0u, wg_c_scan[lid - offset], lid >= offset);
@@ -730,56 +714,13 @@ fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     wg_c_scan[lid] += vc;
     workgroupBarrier();
   }
-  if (lid <= chunks) {
-    wg_r_chunk_off[lid] = wg_r_scan[lid] - rt;
-    wg_c_chunk_off[lid] = wg_c_scan[lid] - ct;
-  }
-  workgroupBarrier();
 
-  for (var c: u32 = 0u; c < chunks; c = c + 1u) {
-    let i = c * 256u + lid;
-    var src_start: u32 = 0u;
-    var cnt: u32 = 0u;
-    if (i < GPU_BUCKET_SLOTS_U) {
-      let slab = i / GPU_BUCKET_CELLS_U;
-      let cell = i - slab * GPU_BUCKET_CELLS_U;
-      if (is_bucket_active(cell)) {
-        let s0 = slabCellStart[i];
-        let s1 = slabCellStart[i + 1u];
-        if (s1 > s0) {
-          src_start = s0;
-          cnt = s1 - s0;
-        }
-      }
-    } else if (i == GPU_BUCKET_SLOTS_U) {
-      src_start = ep;
-      cnt = tail - ep;
-    }
-    let has_r: u32 = select(0u, 1u, cnt > 0u);
-    wg_r_scan[lid] = has_r;
-    wg_c_scan[lid] = cnt;
-    workgroupBarrier();
+  var cur_r = wg_r_scan[lid] - local_ranges;
+  var cur_c = wg_c_scan[lid] - local_rocks;
 
-    for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
-      let vr = select(0u, wg_r_scan[lid - offset], lid >= offset);
-      let vc = select(0u, wg_c_scan[lid - offset], lid >= offset);
-      workgroupBarrier();
-      wg_r_scan[lid] += vr;
-      wg_c_scan[lid] += vc;
-      workgroupBarrier();
-    }
-
-    if (cnt > 0u) {
-      let out_r = wg_r_chunk_off[c] + (wg_r_scan[lid] - has_r);
-      let out_d = wg_c_chunk_off[c] + (wg_c_scan[lid] - cnt);
-      activeRanges[out_r] = vec4<u32>(src_start, cnt, out_d, select(0u, 1u, i == GPU_BUCKET_SLOTS_U));
-    }
-    workgroupBarrier();
-  }
-
-  if (lid == 0u) {
-    let total_active = wg_c_chunk_off[chunks];
-    let range_count = wg_r_chunk_off[chunks];
+  if (lid == 255u) {
+    let total_active = wg_c_scan[255u];
+    let range_count = wg_r_scan[255u];
     let total_wgs = (total_active + 255u) / 256u;
     let wx = min(total_wgs, 65535u);
     let safe_wx = max(wx, 1u);
@@ -789,39 +730,130 @@ fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     activeDispatchArgs.active_count = total_active;
     activeDispatchArgs.range_count = range_count;
   }
+
+  for (var i: u32 = i0; i < i1; i = i + 1u) {
+    var src_start: u32 = 0u;
+    var cnt: u32 = 0u;
+    if (i < GPU_BUCKET_SLOTS_U) {
+      let slab = i / GPU_BUCKET_CELLS_U;
+      let cell = i - slab * GPU_BUCKET_CELLS_U;
+      if (is_bucket_active_800(cell)) {
+        let s0 = slabCellStart[i];
+        let s1 = slabCellStart[i + 1u];
+        if (s1 > s0) {
+          src_start = s0;
+          cnt = s1 - s0;
+        }
+      }
+    } else {
+      src_start = ep;
+      cnt = tail - ep;
+    }
+    if (cnt > 0u) {
+      activeRanges[cur_r] = vec4<u32>(src_start, cnt, cur_c, select(0u, 1u, i == GPU_BUCKET_SLOTS_U));
+      cur_r += 1u;
+      cur_c += cnt;
+    }
+  }
 }
 `;
 
-export const BUILD_ACTIVE_SCATTER_WGSL = /* wgsl */ `
+export const FIND_BULLET_WINNERS_WGSL = /* wgsl */ `
+${WGSL_ROCK_PACK_HELPERS}
 ${WGSL_SIM_STRUCTS}
 
-@group(0) @binding(0) var<storage, read> activeRanges: array<vec4<u32>>;
-@group(0) @binding(1) var<storage, read> bucketRockIds: array<u32>;
-@group(0) @binding(2) var<storage, read_write> activeRockIds: array<u32>;
+@group(0) @binding(0) var<uniform> uniforms: StepUniforms;
+@group(0) @binding(1) var<storage, read> rocks: array<Rock>;
+@group(0) @binding(2) var<storage, read> activeRanges: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> activeDispatchArgs: ActiveDispatchArgs;
+@group(0) @binding(4) var<storage, read> bucketRockIds: array<u32>;
+@group(0) @binding(5) var<storage, read_write> bulletDeadId: array<atomic<u32>, 1152>;
+
+fn tier_radius(size: u32) -> f32 {
+  if (size == 64u) { return 28.0; }
+  if (size == 48u) { return 21.0; }
+  if (size == 32u) { return 14.0; }
+  return 11.0;
+}
 
 @compute @workgroup_size(256)
 fn main(
   @builtin(global_invocation_id) gid_v: vec3<u32>,
   @builtin(num_workgroups) nwg: vec3<u32>
 ) {
-  let t = gid_v.y * (nwg.x * 256u) + gid_v.x;
-  if (t >= activeDispatchArgs.active_count || activeDispatchArgs.range_count == 0u) {
+  let t_idx = gid_v.y * (nwg.x * 256u) + gid_v.x;
+  let active_total = activeDispatchArgs.active_count;
+  if (t_idx >= active_total || activeDispatchArgs.range_count == 0u) {
     return;
   }
+  let bcount = min(uniforms.bullet_count, 128u);
+  if (bcount == 0u) {
+    return;
+  }
+
   var lo: u32 = 0u;
   var hi: u32 = activeDispatchArgs.range_count;
   while (lo + 1u < hi) {
     let mid = (lo + hi) >> 1u;
-    if (activeRanges[mid].z <= t) {
+    if (activeRanges[mid].z <= t_idx) {
       lo = mid;
     } else {
       hi = mid;
     }
   }
   let rng = activeRanges[lo];
-  let src_idx = rng.x + (t - rng.z);
-  activeRockIds[t] = select(bucketRockIds[src_idx], src_idx, rng.w != 0u);
+  let src_idx = rng.x + (t_idx - rng.z);
+  let idx = select(bucketRockIds[src_idx], src_idx, rng.w != 0u);
+  let raw = rocks[idx];
+  if (rock_is_dead(raw.w1)) {
+    return;
+  }
+
+  let pf = eval_rock_pos_frame(raw, uniforms.epoch_dt);
+  let fsize = pf.w;
+  let half = fsize * 0.5;
+  let rcx = pf.x + half;
+  let rcy = pf.y - half;
+  let rad = tier_radius(u32(fsize));
+
+  // Rocks killed by Destructo Shield do not consume player bullets.
+  if (uniforms.shield_active != 0u && uniforms.destructo_shield != 0u) {
+    let sdx = rcx - uniforms.ship_cx;
+    let sdy = rcy - uniforms.ship_cy;
+    let srad = 15.0 + rad;
+    if (sdx * sdx + sdy * sdy <= srad * srad) {
+      return;
+    }
+  }
+
+  let gx = clamp(i32(floor(rcx * (1.0 / 16.0))), 0, BULLET_GRID_COLS - 1);
+  let gy = clamp(i32(floor(rcy * (1.0 / 16.0))), 0, BULLET_GRID_ROWS - 1);
+  let gmask = uniforms.bullet_grid[u32(gy) * u32(BULLET_GRID_COLS) + u32(gx)];
+  if ((gmask.x | gmask.y | gmask.z | gmask.w) == 0u) {
+    return;
+  }
+
+  let brad = 3.0 + rad;
+  let brad2 = brad * brad;
+  let winner_val = idx + 1u;
+  for (var w: u32 = 0u; w < 4u; w = w + 1u) {
+    var bits = gmask[w];
+    while (bits != 0u) {
+      let tz = countTrailingZeros(bits);
+      bits &= bits - 1u;
+      let b = (w << 5u) | tz;
+      if (b >= bcount) { continue; }
+      let bid = uniforms.bullets[b].info.x;
+      if (bid == 0u || uniforms.bullets[b].info.y == 0u) { continue; }
+      if (atomicLoad(&bulletDeadId[bid & 1023u]) == bid) { continue; }
+      let bpos = uniforms.bullets[b].pos_vel;
+      let dx = rcx - (bpos.x + 4.0);
+      let dy = rcy - (bpos.y - 4.0);
+      if (dx * dx + dy * dy <= brad2) {
+        atomicMax(&bulletDeadId[1024u + b], winner_val);
+      }
+    }
+  }
 }
 `;
 
@@ -852,6 +884,10 @@ struct RenderUniformsR {
   ship_y: f32,
   epoch_dt: u32,
   fast_rocks: u32,
+  max_half_px: u32,
+  _pad_r0: u32,
+  _pad_r1: u32,
+  _pad_r2: u32,
   bullets: array<BulletUniformR, 128>,
   stars: array<StarUniformR, 100>,
 };
@@ -863,31 +899,36 @@ struct RenderUniformsR {
 @group(0) @binding(4) var<storage, read> bucketRockIds: array<u32>;
 @group(0) @binding(5) var atlasTex: texture_2d<f32>;
 @group(0) @binding(6) var outTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(7) var<storage, read> rockRowMasks: array<u32>;
 
-var<workgroup> wg_cells: array<u32, 209>;
+var<workgroup> wg_cells: array<u32, 801>;
 var<workgroup> wg_cell_count: u32;
 var<workgroup> wg_tail: u32;
 var<workgroup> wg_ep: u32;
 var<workgroup> wg_uncovered_u: u32;
-var<workgroup> wg_cell_off: array<u32, 256>;
+var<workgroup> wg_ux0: i32;
+var<workgroup> wg_uy0: i32;
+var<workgroup> wg_ux1: i32;
+var<workgroup> wg_uy1: i32;
+var<workgroup> wg_cell_off: array<u32, 802>;
+var<workgroup> wg_scan64: array<u32, 64>;
 var<workgroup> wg_slab_total: u32;
-var<workgroup> wg_uncovered: atomic<u32>;
+var<workgroup> wg_slab_hit: atomic<u32>;
+var<workgroup> wg_slab_hit_u: u32;
+var<workgroup> wg_uncov_rows: array<atomic<u32>, 16>;
+var<workgroup> wg_cov_snap: array<u32, 16>;
 var<workgroup> wg_rock_cnt: atomic<u32>;
-var<workgroup> wg_rocks: array<vec4<i32>, 256>;
-var<workgroup> wg_rock_ids: array<u32, 256>;
+var<workgroup> wg_rocks: array<vec4<i32>, 64>;
+var<workgroup> wg_rock_ids: array<u32, 64>;
 
-fn stamp_rect_tile(mask: ptr<function, array<u32, 7>>, x_min: f32, x_max: f32, y_min: f32, y_max: f32) {
-  let gx0 = clamp(i32(floor(x_min * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_COLS_U) - 1);
-  let gx1 = clamp(i32(floor(x_max * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_COLS_U) - 1);
-  let gy0 = clamp(i32(floor(y_min * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_ROWS_U) - 1);
-  let gy1 = clamp(i32(floor(y_max * (1.0 / 32.0))), 0, i32(TEMPORAL_GRID_ROWS_U) - 1);
+fn stamp_rect_tile_800(mask: ptr<function, array<u32, 25>>, x_min: f32, x_max: f32, y_min: f32, y_max: f32) {
+  let gx0 = clamp(i32(floor(x_min * (1.0 / 16.0))), 0, i32(TILE32_COLS_U) - 1);
+  let gx1 = clamp(i32(floor(x_max * (1.0 / 16.0))), 0, i32(TILE32_COLS_U) - 1);
+  let gy0 = clamp(i32(floor(y_min * (1.0 / 16.0))), 0, i32(TILE32_ROWS_U) - 1);
+  let gy1 = clamp(i32(floor(y_max * (1.0 / 16.0))), 0, i32(TILE32_ROWS_U) - 1);
+  let row_bits = (0xFFFFFFFFu >> u32(31 - (gx1 - gx0))) << u32(gx0);
   for (var gy: i32 = gy0; gy <= gy1; gy = gy + 1) {
-    let row_base = u32(gy) * TEMPORAL_GRID_COLS_U;
-    for (var gx: i32 = gx0; gx <= gx1; gx = gx + 1) {
-      let cell = row_base + u32(gx);
-      let w = cell >> 5u;
-      (*mask)[w] = (*mask)[w] | (1u << (cell & 31u));
-    }
+    (*mask)[u32(gy)] = (*mask)[u32(gy)] | row_bits;
   }
 }
 
@@ -911,18 +952,57 @@ fn rock_atlas_uv(rs_base: u32, rsize: u32, rframe: u32) -> i32 {
   return i32((u0 & 0xFFFFu) | ((v0 & 0xFFFFu) << 16u));
 }
 
-@compute @workgroup_size(16, 16)
+fn rock_hits_uncov_mask(
+  rs_idx: u32,
+  sz_code: u32,
+  rframe: u32,
+  rx_i: i32,
+  ry_i: i32,
+  sz_i: i32,
+  tile_x0_i: i32,
+  tile_y0_i: i32,
+  ux_y0: i32,
+  ux_y1: i32
+) -> bool {
+  let rm_base = (rs_idx << 14u) | (((sz_code << 5u) | ((rframe - 1u) & 31u)) << 7u);
+  let dx = tile_x0_i - rx_i;
+  let ov_y0 = max(ry_i, ux_y0);
+  let ov_y1 = min(ry_i + sz_i, ux_y1);
+  for (var yy: i32 = ov_y0; yy < ov_y1; yy = yy + 1) {
+    let cov_row = wg_cov_snap[u32(yy - tile_y0_i)];
+    if (cov_row == 0u) { continue; }
+    let sy = u32(yy - ry_i);
+    let w0 = rockRowMasks[rm_base + sy * 2u];
+    let w1 = rockRowMasks[rm_base + sy * 2u + 1u];
+    var spr16: u32 = 0u;
+    if (dx >= 32) {
+      spr16 = w1 >> u32(dx - 32);
+    } else if (dx > 16) {
+      spr16 = (w0 >> u32(dx)) | (w1 << u32(32 - dx));
+    } else if (dx >= 0) {
+      spr16 = w0 >> u32(dx);
+    } else {
+      spr16 = w0 << u32(-dx);
+    }
+    if ((spr16 & cov_row) != 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+@compute @workgroup_size(8, 8)
 fn main(
   @builtin(local_invocation_id) lid_v: vec3<u32>,
   @builtin(workgroup_id) wgid: vec3<u32>
 ) {
-  let lid = lid_v.y * 16u + lid_v.x;
+  let lid = lid_v.y * 8u + lid_v.x;
   let tx = wgid.x;
   let ty = wgid.y;
-  let tile_x0_i = i32(tx * 32u);
-  let tile_y0_i = i32(ty * 32u);
-  let tile_x1_i = min(tile_x0_i + 32, 500);
-  let tile_y1_i = min(tile_y0_i + 32, 400);
+  let tile_x0_i = i32(tx * 16u);
+  let tile_y0_i = i32(ty * 16u);
+  let tile_x1_i = min(tile_x0_i + 16, 500);
+  let tile_y1_i = min(tile_y0_i + 16, 400);
 
   let px0 = tile_x0_i + i32(lid_v.x * 2u);
   let py0 = tile_y0_i + i32(lid_v.y * 2u);
@@ -935,55 +1015,79 @@ fn main(
   var best1: u32 = select(0xFFFFFFFFu, 0u, ib1);
   var best2: u32 = select(0xFFFFFFFFu, 0u, ib2);
   var best3: u32 = select(0xFFFFFFFFu, 0u, ib3);
+  var uncov_mask: u32 =
+    select(0u, 1u, ib0) |
+    select(0u, 2u, ib1) |
+    select(0u, 4u, ib2) |
+    select(0u, 8u, ib3);
   var col0 = vec4<f32>(0.0);
   var col1 = vec4<f32>(0.0);
   var col2 = vec4<f32>(0.0);
   var col3 = vec4<f32>(0.0);
 
-  let rs_base = (u.rock_set_index % 8u) * 280u;
+  let rs_idx = u.rock_set_index % 8u;
+  let rs_base = rs_idx * 280u;
+
+  if (lid < 16u) {
+    let w_tile = u32(max(0, tile_x1_i - tile_x0_i));
+    let h_tile = u32(max(0, tile_y1_i - tile_y0_i));
+    let row_full = select(0u, 0xFFFFu >> (16u - w_tile), w_tile > 0u && lid < h_tile);
+    wg_cov_snap[lid] = row_full;
+    atomicStore(&wg_uncov_rows[lid], 0u);
+  }
 
   if (lid == 0u) {
     let t_raw = min(simState.tail_count, arrayLength(&rocks));
     wg_tail = t_raw;
     wg_ep = min(simState.epoch_rock_count, t_raw);
-    let tcx = f32(tile_x0_i) + 16.0;
-    let tcy = f32(tile_y0_i) + 16.0;
+    wg_ux0 = tile_x0_i;
+    wg_uy0 = tile_y0_i;
+    wg_ux1 = tile_x1_i;
+    wg_uy1 = tile_y1_i;
+    wg_uncovered_u = select(0u, 1u, tile_x0_i < tile_x1_i && tile_y0_i < tile_y1_i);
+    atomicStore(&wg_slab_hit, 0u);
+
+    let tcx = f32(tile_x0_i) + 8.0;
+    let tcy = f32(tile_y0_i) + 8.0;
     let drift = f32(u.epoch_dt) * select(2.5, 5.0, u.fast_rocks != 0u);
-    let margin = 16.0 + 32.0 + drift + 2.0;
+    let max_half = f32(clamp(u.max_half_px, 12u, 32u));
+    let margin = 8.0 + max_half + drift + 2.0;
+    let clamp_pad = max(32.0, max_half);
     let x_min = tcx - margin;
     let x_max = tcx + margin;
     let y_min = tcy - margin;
     let y_max = tcy + margin;
 
-    var mask = array<u32, 7>(0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    stamp_rect_tile(&mask, x_min, x_max, y_min, y_max);
-    let wl = x_min < 32.0;
-    let wr = x_max >= FIELD_W - 32.0;
-    let wt = y_min < 32.0;
-    let wb = y_max >= FIELD_H - 64.0;
-    if (wl) { stamp_rect_tile(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min, y_max); }
-    if (wr) { stamp_rect_tile(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min, y_max); }
-    if (wt) { stamp_rect_tile(&mask, x_min, x_max, y_min + FIELD_H, y_max + FIELD_H); }
-    if (wb) { stamp_rect_tile(&mask, x_min, x_max, y_min - FIELD_H, y_max - FIELD_H); }
-    if (wl && wt) { stamp_rect_tile(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min + FIELD_H, y_max + FIELD_H); }
-    if (wl && wb) { stamp_rect_tile(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min - FIELD_H, y_max - FIELD_H); }
-    if (wr && wt) { stamp_rect_tile(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min + FIELD_H, y_max + FIELD_H); }
-    if (wr && wb) { stamp_rect_tile(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min - FIELD_H, y_max - FIELD_H); }
+    var mask = array<u32, 25>(
+      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    );
+    stamp_rect_tile_800(&mask, x_min, x_max, y_min, y_max);
+    let wl = x_min < clamp_pad;
+    let wr = x_max >= FIELD_W - clamp_pad;
+    let wt = y_min < clamp_pad;
+    let wb = y_max >= FIELD_H - max(clamp_pad, 64.0);
+    if (wl) { stamp_rect_tile_800(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min, y_max); }
+    if (wr) { stamp_rect_tile_800(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min, y_max); }
+    if (wt) { stamp_rect_tile_800(&mask, x_min, x_max, y_min + FIELD_H, y_max + FIELD_H); }
+    if (wb) { stamp_rect_tile_800(&mask, x_min, x_max, y_min - FIELD_H, y_max - FIELD_H); }
+    if (wl && wt) { stamp_rect_tile_800(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min + FIELD_H, y_max + FIELD_H); }
+    if (wl && wb) { stamp_rect_tile_800(&mask, x_min + FIELD_W, x_max + FIELD_W, y_min - FIELD_H, y_max - FIELD_H); }
+    if (wr && wt) { stamp_rect_tile_800(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min + FIELD_H, y_max + FIELD_H); }
+    if (wr && wb) { stamp_rect_tile_800(&mask, x_min - FIELD_W, x_max - FIELD_W, y_min - FIELD_H, y_max - FIELD_H); }
 
     var cnt: u32 = 0u;
-    for (var w: u32 = 0u; w < 7u; w = w + 1u) {
-      var bits = mask[w];
+    for (var gy: u32 = 0u; gy < TILE32_ROWS_U; gy = gy + 1u) {
+      var bits = mask[gy];
+      let row_base = gy * TILE32_COLS_U;
       while (bits != 0u) {
-        let tz = countTrailingZeros(bits);
+        let gx = countTrailingZeros(bits);
         bits &= bits - 1u;
-        let cell = (w << 5u) | tz;
-        if (cell < TEMPORAL_GRID_CELLS_U) {
-          wg_cells[cnt] = cell;
-          cnt += 1u;
-        }
+        wg_cells[cnt] = row_base + gx;
+        cnt += 1u;
       }
     }
-    wg_cells[cnt] = TEMPORAL_GRID_CELLS_U; // fast-hot bucket 208
+    wg_cells[cnt] = TILE32_CELLS_U; // fast-hot bucket 800
     wg_cell_count = cnt + 1u;
   }
   let tail = workgroupUniformLoad(&wg_tail);
@@ -994,6 +1098,11 @@ fn main(
     // 1. Stream hotTail [ep .. tail) first (highest rockIdx)
     let hot_len = tail - ep;
     var h_base: u32 = 0u;
+    var hot_covered = false;
+    let init_ux0 = wg_ux0;
+    let init_uy0 = wg_uy0;
+    let init_ux1 = wg_ux1;
+    let init_uy1 = wg_uy1;
     loop {
       if (h_base >= hot_len) { break; }
       if (lid == 0u) { atomicStore(&wg_rock_cnt, 0u); }
@@ -1008,81 +1117,141 @@ fn main(
           let sz_i = i32(rsize);
           let rx_i = i32(round(pf.x));
           let ry_i = i32(round(pf.y)) - sz_i;
-          if (rx_i < tile_x1_i && rx_i + sz_i > tile_x0_i && ry_i < tile_y1_i && ry_i + sz_i > tile_y0_i) {
-            let slot = atomicAdd(&wg_rock_cnt, 1u);
-            if (slot < 256u) {
-              wg_rocks[slot] = vec4<i32>(rx_i, ry_i, sz_i, rock_atlas_uv(rs_base, rsize, u32(pf.z)));
-              wg_rock_ids[slot] = r_idx + 1u;
+          if (rx_i < init_ux1 && rx_i + sz_i > init_ux0 && ry_i < init_uy1 && ry_i + sz_i > init_uy0) {
+            let sz_code = (raw.w1 >> 27u) & 3u;
+            let rframe = u32(pf.z);
+            if (rock_hits_uncov_mask(rs_idx, sz_code, rframe, rx_i, ry_i, sz_i, tile_x0_i, tile_y0_i, init_uy0, init_uy1)) {
+              let slot = atomicAdd(&wg_rock_cnt, 1u);
+              if (slot < 64u) {
+                wg_rocks[slot] = vec4<i32>(rx_i, ry_i, sz_i, rock_atlas_uv(rs_base, rsize, rframe));
+                wg_rock_ids[slot] = r_idx + 1u;
+              }
             }
           }
         }
       }
       workgroupBarrier();
-      let bcnt = min(atomicLoad(&wg_rock_cnt), 256u);
-      for (var k: u32 = 0u; k < bcnt; k = k + 1u) {
-        let rm = wg_rocks[k];
-        let rid1 = wg_rock_ids[k];
-        let rx_i = rm.x;
-        let ry_i = rm.y;
-        let rx_end = rx_i + rm.z;
-        let ry_end = ry_i + rm.z;
-        let u0 = u32(rm.w) & 0xFFFFu;
-        let v0 = u32(rm.w) >> 16u;
-        if (rid1 > best0 && px0 >= rx_i && px0 < rx_end && py0 >= ry_i && py0 < ry_end) {
-          let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 - ry_i)), 0);
-          if (c.a >= 0.5) { best0 = rid1; col0 = c; }
-        }
-        if (rid1 > best1 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && py0 >= ry_i && py0 < ry_end) {
-          let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 - ry_i)), 0);
-          if (c.a >= 0.5) { best1 = rid1; col1 = c; }
-        }
-        if (rid1 > best2 && px0 >= rx_i && px0 < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
-          let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
-          if (c.a >= 0.5) { best2 = rid1; col2 = c; }
-        }
-        if (rid1 > best3 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
-          let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
-          if (c.a >= 0.5) { best3 = rid1; col3 = c; }
+      let bcnt = min(atomicLoad(&wg_rock_cnt), 64u);
+      if (uncov_mask != 0u) {
+        for (var k: u32 = 0u; k < bcnt; k = k + 1u) {
+          let rm = wg_rocks[k];
+          let rid1 = wg_rock_ids[k];
+          let rx_i = rm.x;
+          let ry_i = rm.y;
+          let rx_end = rx_i + rm.z;
+          let ry_end = ry_i + rm.z;
+          let u0 = u32(rm.w) & 0xFFFFu;
+          let v0 = u32(rm.w) >> 16u;
+          if (rid1 > best0 && px0 >= rx_i && px0 < rx_end && py0 >= ry_i && py0 < ry_end) {
+            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 - ry_i)), 0);
+            if (c.a >= 0.5) { best0 = rid1; col0 = c; hot_covered = true; }
+          }
+          if (rid1 > best1 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && py0 >= ry_i && py0 < ry_end) {
+            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 - ry_i)), 0);
+            if (c.a >= 0.5) { best1 = rid1; col1 = c; hot_covered = true; }
+          }
+          if (rid1 > best2 && px0 >= rx_i && px0 < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
+            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
+            if (c.a >= 0.5) { best2 = rid1; col2 = c; hot_covered = true; }
+          }
+          if (rid1 > best3 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
+            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
+            if (c.a >= 0.5) { best3 = rid1; col3 = c; hot_covered = true; }
+          }
         }
       }
       workgroupBarrier();
-      h_base += 256u;
+      h_base += 64u;
     }
 
-    // 2. Front-to-back 32-slab sweep with tile-wide early-out when all pixels are covered
-    for (var s: i32 = i32(GPU_Z_SLABS_U) - 1; s >= 0; s = s - 1) {
-      if (lid == 0u) { atomicStore(&wg_uncovered, 0u); }
+    if (hot_len > 0u) {
+      if (best0 != 0u && best0 != 0xFFFFFFFFu) { best0 = 0xFFFFFFFFu; uncov_mask &= ~1u; }
+      if (best1 != 0u && best1 != 0xFFFFFFFFu) { best1 = 0xFFFFFFFFu; uncov_mask &= ~2u; }
+      if (best2 != 0u && best2 != 0xFFFFFFFFu) { best2 = 0xFFFFFFFFu; uncov_mask &= ~4u; }
+      if (best3 != 0u && best3 != 0xFFFFFFFFu) { best3 = 0xFFFFFFFFu; uncov_mask &= ~8u; }
+      if (hot_covered) { atomicStore(&wg_slab_hit, 1u); }
       workgroupBarrier();
-      if (best0 == 0u || best1 == 0u || best2 == 0u || best3 == 0u) {
-        atomicStore(&wg_uncovered, 1u);
+      if (lid == 0u) { wg_slab_hit_u = atomicLoad(&wg_slab_hit); }
+      if (workgroupUniformLoad(&wg_slab_hit_u) != 0u) {
+        if (lid < 16u) { atomicStore(&wg_uncov_rows[lid], 0u); }
+        workgroupBarrier();
+        if (uncov_mask != 0u) {
+          let row_e = (uncov_mask & 3u) << (lid_v.x * 2u);
+          if (row_e != 0u) { atomicOr(&wg_uncov_rows[lid_v.y * 2u], row_e); }
+          let row_o = ((uncov_mask >> 2u) & 3u) << (lid_v.x * 2u);
+          if (row_o != 0u) { atomicOr(&wg_uncov_rows[lid_v.y * 2u + 1u], row_o); }
+        }
+        workgroupBarrier();
+        if (lid == 0u) {
+          var u_or: u32 = 0u;
+          var uy0_l: i32 = 16;
+          var uy1_l: i32 = -1;
+          for (var ry: u32 = 0u; ry < 16u; ry = ry + 1u) {
+            let rm = atomicLoad(&wg_uncov_rows[ry]);
+            wg_cov_snap[ry] = rm;
+            if (rm != 0u) {
+              u_or |= rm;
+              if (uy0_l == 16) { uy0_l = i32(ry); }
+              uy1_l = i32(ry);
+            }
+          }
+          wg_uncovered_u = select(0u, 1u, u_or != 0u);
+          if (u_or != 0u) {
+            wg_ux0 = tile_x0_i + i32(countTrailingZeros(u_or));
+            wg_ux1 = tile_x0_i + i32(31u - countLeadingZeros(u_or)) + 1;
+            wg_uy0 = tile_y0_i + uy0_l;
+            wg_uy1 = tile_y0_i + uy1_l + 1;
+          }
+        }
       }
-      workgroupBarrier();
-      if (lid == 0u) { wg_uncovered_u = atomicLoad(&wg_uncovered); }
+    }
+
+    // 2. Front-to-back 32-slab sweep with coverage mask + uncovered bbox pinhole cull
+    for (var s: i32 = i32(GPU_Z_SLABS_U) - 1; s >= 0; s = s - 1) {
       if (workgroupUniformLoad(&wg_uncovered_u) == 0u) {
         break;
       }
+      let ux0 = wg_ux0;
+      let uy0 = wg_uy0;
+      let ux1 = wg_ux1;
+      let uy1 = wg_uy1;
 
-      var c_cnt: u32 = 0u;
-      if (lid < n_cells) {
-        let slot = u32(s) * GPU_BUCKET_CELLS_U + wg_cells[lid];
-        let s0 = slabCellStart[slot];
-        let s1 = slabCellStart[slot + 1u];
-        c_cnt = select(0u, s1 - s0, s1 > s0);
-      }
-      wg_cell_off[lid] = c_cnt;
-      workgroupBarrier();
-
-      for (var offset: u32 = 1u; offset < 256u; offset <<= 1u) {
-        let val = select(0u, wg_cell_off[lid - offset], lid >= offset);
+      let slot_base = u32(s) * GPU_BUCKET_CELLS_U;
+      var running_total: u32 = 0u;
+      for (var base: u32 = 0u; base < n_cells; base += 64u) {
+        let ci = base + lid;
+        var c_len: u32 = 0u;
+        if (ci < n_cells) {
+          let slot = slot_base + wg_cells[ci];
+          let s0 = slabCellStart[slot];
+          let s1 = slabCellStart[slot + 1u];
+          c_len = select(0u, s1 - s0, s1 > s0);
+        }
+        wg_scan64[lid] = c_len;
         workgroupBarrier();
-        wg_cell_off[lid] += val;
+        for (var off: u32 = 1u; off < 64u; off <<= 1u) {
+          let val = select(0u, wg_scan64[lid - off], lid >= off);
+          workgroupBarrier();
+          wg_scan64[lid] += val;
+          workgroupBarrier();
+        }
+        if (ci < n_cells) {
+          wg_cell_off[ci] = running_total + wg_scan64[lid] - c_len;
+        }
+        running_total += wg_scan64[63u];
         workgroupBarrier();
       }
-      wg_cell_off[lid] -= c_cnt;
-      if (lid == n_cells - 1u) {
-        wg_slab_total = wg_cell_off[lid] + c_cnt;
+      if (lid == 0u) {
+        wg_cell_off[n_cells] = running_total;
+        wg_slab_total = running_total;
+        atomicStore(&wg_slab_hit, 0u);
       }
       let slab_total = workgroupUniformLoad(&wg_slab_total);
+      if (slab_total == 0u) {
+        continue;
+      }
+
+      var slab_covered = false;
       var s_base: u32 = 0u;
       loop {
         if (s_base >= slab_total) { break; }
@@ -1101,7 +1270,7 @@ fn main(
             }
           }
           let local_off = off - wg_cell_off[lo];
-          let slot = u32(s) * GPU_BUCKET_CELLS_U + wg_cells[lo];
+          let slot = slot_base + wg_cells[lo];
           let r_idx = bucketRockIds[slabCellStart[slot] + local_off];
           let raw = rocks[r_idx];
           if (!rock_is_dead(raw.w1)) {
@@ -1110,45 +1279,91 @@ fn main(
             let sz_i = i32(rsize);
             let rx_i = i32(round(pf.x));
             let ry_i = i32(round(pf.y)) - sz_i;
-            if (rx_i < tile_x1_i && rx_i + sz_i > tile_x0_i && ry_i < tile_y1_i && ry_i + sz_i > tile_y0_i) {
-              let slot_out = atomicAdd(&wg_rock_cnt, 1u);
-              if (slot_out < 256u) {
-                wg_rocks[slot_out] = vec4<i32>(rx_i, ry_i, sz_i, rock_atlas_uv(rs_base, rsize, u32(pf.z)));
-                wg_rock_ids[slot_out] = r_idx + 1u;
+            if (rx_i < ux1 && rx_i + sz_i > ux0 && ry_i < uy1 && ry_i + sz_i > uy0) {
+              let sz_code = (raw.w1 >> 27u) & 3u;
+              let rframe = u32(pf.z);
+              if (rock_hits_uncov_mask(rs_idx, sz_code, rframe, rx_i, ry_i, sz_i, tile_x0_i, tile_y0_i, uy0, uy1)) {
+                let slot_out = atomicAdd(&wg_rock_cnt, 1u);
+                if (slot_out < 64u) {
+                  wg_rocks[slot_out] = vec4<i32>(rx_i, ry_i, sz_i, rock_atlas_uv(rs_base, rsize, rframe));
+                  wg_rock_ids[slot_out] = r_idx + 1u;
+                }
               }
             }
           }
         }
         workgroupBarrier();
-        let bcnt = min(atomicLoad(&wg_rock_cnt), 256u);
-        for (var k: u32 = 0u; k < bcnt; k = k + 1u) {
-          let rm = wg_rocks[k];
-          let rid1 = wg_rock_ids[k];
-          let rx_i = rm.x;
-          let ry_i = rm.y;
-          let rx_end = rx_i + rm.z;
-          let ry_end = ry_i + rm.z;
-          let u0 = u32(rm.w) & 0xFFFFu;
-          let v0 = u32(rm.w) >> 16u;
-          if (rid1 > best0 && px0 >= rx_i && px0 < rx_end && py0 >= ry_i && py0 < ry_end) {
-            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 - ry_i)), 0);
-            if (c.a >= 0.5) { best0 = rid1; col0 = c; }
-          }
-          if (rid1 > best1 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && py0 >= ry_i && py0 < ry_end) {
-            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 - ry_i)), 0);
-            if (c.a >= 0.5) { best1 = rid1; col1 = c; }
-          }
-          if (rid1 > best2 && px0 >= rx_i && px0 < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
-            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
-            if (c.a >= 0.5) { best2 = rid1; col2 = c; }
-          }
-          if (rid1 > best3 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
-            let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
-            if (c.a >= 0.5) { best3 = rid1; col3 = c; }
+        let bcnt = min(atomicLoad(&wg_rock_cnt), 64u);
+        if (uncov_mask != 0u) {
+          for (var k: u32 = 0u; k < bcnt; k = k + 1u) {
+            let rm = wg_rocks[k];
+            let rid1 = wg_rock_ids[k];
+            let rx_i = rm.x;
+            let ry_i = rm.y;
+            let rx_end = rx_i + rm.z;
+            let ry_end = ry_i + rm.z;
+            let u0 = u32(rm.w) & 0xFFFFu;
+            let v0 = u32(rm.w) >> 16u;
+            if (rid1 > best0 && px0 >= rx_i && px0 < rx_end && py0 >= ry_i && py0 < ry_end) {
+              let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 - ry_i)), 0);
+              if (c.a >= 0.5) { best0 = rid1; col0 = c; slab_covered = true; }
+            }
+            if (rid1 > best1 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && py0 >= ry_i && py0 < ry_end) {
+              let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 - ry_i)), 0);
+              if (c.a >= 0.5) { best1 = rid1; col1 = c; slab_covered = true; }
+            }
+            if (rid1 > best2 && px0 >= rx_i && px0 < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
+              let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
+              if (c.a >= 0.5) { best2 = rid1; col2 = c; slab_covered = true; }
+            }
+            if (rid1 > best3 && (px0 + 1) >= rx_i && (px0 + 1) < rx_end && (py0 + 1) >= ry_i && (py0 + 1) < ry_end) {
+              let c = textureLoad(atlasTex, vec2<i32>(i32(u0) + (px0 + 1 - rx_i), i32(v0) + (py0 + 1 - ry_i)), 0);
+              if (c.a >= 0.5) { best3 = rid1; col3 = c; slab_covered = true; }
+            }
           }
         }
         workgroupBarrier();
-        s_base += 256u;
+        s_base += 64u;
+      }
+
+      if (best0 != 0u && best0 != 0xFFFFFFFFu) { best0 = 0xFFFFFFFFu; uncov_mask &= ~1u; }
+      if (best1 != 0u && best1 != 0xFFFFFFFFu) { best1 = 0xFFFFFFFFu; uncov_mask &= ~2u; }
+      if (best2 != 0u && best2 != 0xFFFFFFFFu) { best2 = 0xFFFFFFFFu; uncov_mask &= ~4u; }
+      if (best3 != 0u && best3 != 0xFFFFFFFFu) { best3 = 0xFFFFFFFFu; uncov_mask &= ~8u; }
+      if (slab_covered) { atomicStore(&wg_slab_hit, 1u); }
+      workgroupBarrier();
+      if (lid == 0u) { wg_slab_hit_u = atomicLoad(&wg_slab_hit); }
+      if (workgroupUniformLoad(&wg_slab_hit_u) != 0u) {
+        if (lid < 16u) { atomicStore(&wg_uncov_rows[lid], 0u); }
+        workgroupBarrier();
+        if (uncov_mask != 0u) {
+          let row_e = (uncov_mask & 3u) << (lid_v.x * 2u);
+          if (row_e != 0u) { atomicOr(&wg_uncov_rows[lid_v.y * 2u], row_e); }
+          let row_o = ((uncov_mask >> 2u) & 3u) << (lid_v.x * 2u);
+          if (row_o != 0u) { atomicOr(&wg_uncov_rows[lid_v.y * 2u + 1u], row_o); }
+        }
+        workgroupBarrier();
+        if (lid == 0u) {
+          var u_or: u32 = 0u;
+          var uy0_l: i32 = 16;
+          var uy1_l: i32 = -1;
+          for (var ry: u32 = 0u; ry < 16u; ry = ry + 1u) {
+            let rm = atomicLoad(&wg_uncov_rows[ry]);
+            wg_cov_snap[ry] = rm;
+            if (rm != 0u) {
+              u_or |= rm;
+              if (uy0_l == 16) { uy0_l = i32(ry); }
+              uy1_l = i32(ry);
+            }
+          }
+          wg_uncovered_u = select(0u, 1u, u_or != 0u);
+          if (u_or != 0u) {
+            wg_ux0 = tile_x0_i + i32(countTrailingZeros(u_or));
+            wg_ux1 = tile_x0_i + i32(31u - countLeadingZeros(u_or)) + 1;
+            wg_uy0 = tile_y0_i + uy0_l;
+            wg_uy1 = tile_y0_i + uy1_l + 1;
+          }
+        }
       }
     }
   }
@@ -1349,10 +1564,11 @@ struct Counters {
 @group(0) @binding(1) var<storage, read_write> rocks: array<Rock>;
 @group(0) @binding(2) var<storage, read_write> simState: AtomicSimState;
 @group(0) @binding(3) var<storage, read_write> counters: Counters;
-@group(0) @binding(4) var<storage, read_write> bulletDeadId: array<atomic<u32>, 1024>;
+@group(0) @binding(4) var<storage, read_write> bulletDeadId: array<atomic<u32>, 1152>;
 @group(0) @binding(5) var<storage, read_write> shrapnelOut: array<Shrapnel>;
-@group(0) @binding(6) var<storage, read> activeRockIds: array<u32>;
+@group(0) @binding(6) var<storage, read> activeRanges: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read> activeDispatchArgs: ActiveDispatchArgs;
+@group(0) @binding(8) var<storage, read> bucketRockIds: array<u32>;
 
 var<workgroup> wg_any_hit: atomic<u32>;
 var<workgroup> wg_child_alloc: atomic<u32>;
@@ -1416,8 +1632,20 @@ fn main(
   var idx: u32 = 0u;
   var raw = Rock(0u, ROCK_DEAD_BIT);
   var is_alive = false;
-  if (in_range) {
-    idx = activeRockIds[t_idx];
+  if (in_range && activeDispatchArgs.range_count > 0u) {
+    var lo: u32 = 0u;
+    var hi: u32 = activeDispatchArgs.range_count;
+    while (lo + 1u < hi) {
+      let mid = (lo + hi) >> 1u;
+      if (activeRanges[mid].z <= t_idx) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    let rng = activeRanges[lo];
+    let src_idx = rng.x + (t_idx - rng.z);
+    idx = select(bucketRockIds[src_idx], src_idx, rng.w != 0u);
     raw = rocks[idx];
     is_alive = !rock_is_dead(raw.w1);
   }
@@ -1481,8 +1709,8 @@ fn main(
     if (!killed) {
       let bcount = min(uniforms.bullet_count, 128u);
       if (bcount > 0u) {
-        let gx = clamp(i32(floor(rcx * (1.0 / 32.0))), 0, BULLET_GRID_COLS - 1);
-        let gy = clamp(i32(floor(rcy * (1.0 / 32.0))), 0, BULLET_GRID_ROWS - 1);
+        let gx = clamp(i32(floor(rcx * (1.0 / 16.0))), 0, BULLET_GRID_COLS - 1);
+        let gy = clamp(i32(floor(rcy * (1.0 / 16.0))), 0, BULLET_GRID_ROWS - 1);
         let gmask = uniforms.bullet_grid[u32(gy) * u32(BULLET_GRID_COLS) + u32(gx)];
         if ((gmask.x | gmask.y | gmask.z | gmask.w) != 0u) {
           let brad = 3.0 + rad;
@@ -1494,6 +1722,7 @@ fn main(
               bits &= bits - 1u;
               let b = (w << 5u) | tz;
               if (b >= bcount) { continue; }
+              if (atomicLoad(&bulletDeadId[1024u + b]) != idx + 1u) { continue; }
               let bid = uniforms.bullets[b].info.x;
               if (bid == 0u || uniforms.bullets[b].info.y == 0u) { continue; }
               let bpos = uniforms.bullets[b].pos_vel;
@@ -1730,6 +1959,10 @@ struct RenderUniforms {
   ship_y: f32,
   epoch_dt: u32,
   fast_rocks: u32,
+  max_half_px: u32,
+  _pad_r0: u32,
+  _pad_r1: u32,
+  _pad_r2: u32,
   bullets: array<BulletUniform, 128>,
   stars: array<StarUniform, 100>,
 };
@@ -2030,6 +2263,41 @@ export function cpuStepEasyReference(rocksIn, uniforms, countersU32, bulletDeadI
   const bullets = uniforms.bullets || [];
   const bcount = Math.min(bullets.length, MAX_GPU_BULLETS);
   const shrapnelSpawned = [];
+  const bulletWinners = new Int32Array(bcount);
+  bulletWinners.fill(-1);
+
+  if (bcount > 0) {
+    for (let i = rocksIn.length - 1; i >= 0; i--) {
+      const src = rocksIn[i];
+      const vx = Math.max(-24, Math.min(24, src.vx));
+      const vy = Math.max(-24, Math.min(24, src.vy));
+      const x = wrapX(src.x + vx);
+      const y = wrapY(src.y - vy, src.size);
+      const half = src.size * 0.5;
+      const rcx = x + half;
+      const rcy = y - half;
+      const rad = (ROCK_TIERS[src.size] || ROCK_TIERS[24]).radius;
+      if (uniforms.shieldActive && uniforms.destructoShield) {
+        const sdx = rcx - uniforms.shipCx;
+        const sdy = rcy - uniforms.shipCy;
+        const srad = 15 + rad;
+        if (sdx * sdx + sdy * sdy <= srad * srad) continue;
+      }
+      const brad2 = (3 + rad) * (3 + rad);
+      for (let b = 0; b < bcount; b++) {
+        if (bulletWinners[b] !== -1) continue;
+        const bul = bullets[b];
+        if (!bul || !bul.id) continue;
+        const bslot = bul.id & 1023;
+        if (bulletDeadIds[bslot] === (bul.id >>> 0)) continue;
+        const dx = rcx - (bul.x + 4);
+        const dy = rcy - (bul.y - 4);
+        if (dx * dx + dy * dy <= brad2) {
+          bulletWinners[b] = i;
+        }
+      }
+    }
+  }
 
   for (let i = 0; i < rocksIn.length; i++) {
     const src = rocksIn[i];
@@ -2073,6 +2341,7 @@ export function cpuStepEasyReference(rocksIn, uniforms, countersU32, bulletDeadI
     if (!killed) {
       const brad2 = (3 + rad) * (3 + rad);
       for (let b = 0; b < bcount; b++) {
+        if (bulletWinners[b] !== i) continue;
         const bul = bullets[b];
         if (!bul || !bul.id) continue;
         const bslot = bul.id & 1023;
