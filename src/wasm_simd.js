@@ -1273,6 +1273,8 @@ export function allocRockPoolMemory(cap) {
       unionBox: allocS(TILE32_CELLS * 8),
       activeTiles: allocS(TILE32_CELLS * 2),
       tileBox: allocS(TILE32_CELLS * 4),
+      cellDenseSlabs: allocS(TILE32_CELLS),
+      tileIdleSlabs: allocS(TILE32_CELLS),
       rasterMeta: allocS(320),
       queryMeta: allocS(128),
     };

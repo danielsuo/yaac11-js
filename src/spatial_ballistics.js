@@ -1131,8 +1131,8 @@ export function queryEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst
       qmF[6] = qx;
       qmF[7] = qy;
       qmF[8] = entR;
-      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 50;
-      qmF[10] = Math.max(32, maxHalf * 2 + 2);
+      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 2;
+      qmF[10] = Math.max(32, maxHalf + 2);
       return pool._wasmInst.exports.queryEpochFirstHitWasm(
         o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, pool.length, so.queryMeta
       );
@@ -1407,8 +1407,8 @@ export function queryEpochAllHits(pool, epoch, dt, qx, qy, entR, outHits) {
       qmF[6] = qx;
       qmF[7] = qy;
       qmF[8] = entR;
-      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 50;
-      qmF[10] = Math.max(32, maxHalf * 2 + 2);
+      qmF[9] = MAX_ROCK_RADIUS + entR + maxDrift + 2;
+      qmF[10] = Math.max(32, maxHalf + 2);
       const hitCount = pool._wasmInst.exports.queryEpochAllHitsWasm(
         o.packed, o.x, o.y, o.vx, o.vy, epoch.epochRockCount, pool.length, so.queryMeta
       );

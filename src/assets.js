@@ -713,6 +713,11 @@ export class IndexedFramebuffer {
           rmI[48] = so.unionColMask;
           rmI[49] = so.unionBox;
           rmI[50] = 0;
+          rmI[56] = so.cellDenseSlabs;
+          rmI[57] = 0;
+          rmI[58] = epoch.epochRockCount >= 3500000 ? so.tileIdleSlabs : 0;
+          rmI[59] = 0;
+          rmI[60] = 0;
           rmF[10] = maxDrift;
           rmF[11] = maxHalf;
           const uncov = pool._wasmInst.exports.rasterizeRocksTile32Wasm(

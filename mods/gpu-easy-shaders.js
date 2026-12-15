@@ -1343,6 +1343,7 @@ fn main(
 
     // 2. Front-to-back 32-slab sweep with O(1) cellSlabMask skip + dynamic wg_cells re-cull
     var cur_s: i32 = i32(GPU_Z_SLABS_U) - 1;
+    var idle_slabs: u32 = 0u;
     loop {
       if (workgroupUniformLoad(&wg_uncovered_u) == 0u || cur_s < 0) {
         break;
@@ -1479,6 +1480,7 @@ fn main(
       workgroupBarrier();
       if (lid == 0u) { wg_slab_hit_u = atomicLoad(&wg_slab_hit); }
       if (workgroupUniformLoad(&wg_slab_hit_u) != 0u) {
+        idle_slabs = 0u;
         if (lid < 16u) { atomicStore(&wg_uncov_rows[lid], 0u); }
         workgroupBarrier();
         if (uncov_mask != 0u) {
@@ -1510,6 +1512,11 @@ fn main(
             let rem_mask = select(0u, (1u << u32(s)) - 1u, s > 0);
             recull_wg_cells(rem_mask, max_half, drift);
           }
+        }
+      } else if (ep >= 3500000u && slab_total >= 4096u) {
+        idle_slabs += 1u;
+        if (idle_slabs >= 3u) {
+          break;
         }
       }
     }

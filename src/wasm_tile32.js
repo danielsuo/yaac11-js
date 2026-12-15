@@ -685,6 +685,132 @@ function buildEpochTile32Body() {
   ];
 }
 
+// Shared 4-wide f32x4 SIMD proxy sweep helpers for queryEpochFirstHitWasm & queryEpochAllHitsWasm
+function emitSimdQueryInit(vBase, fdt32Loc, qx32Loc, qy32Loc, entR32Loc) {
+  return [
+    ...lg(fdt32Loc), 0xfd, 0x13, ...ls(vBase + 0),     // vFdt
+    ...fc32(500.0), 0xfd, 0x13, ...ls(vBase + 1),     // v500
+    ...fc32(400.0), 0xfd, 0x13, ...ls(vBase + 2),     // v400
+    ...fc32(-0.5), 0xfd, 0x13, ...ls(vBase + 3),      // vNeg05
+    ...fc32(499.5), 0xfd, 0x13, ...ls(vBase + 4),     // v4995
+    ...fc32(399.5), 0xfd, 0x13, ...ls(vBase + 5),     // v3995
+    ...fc32(0.5), 0xfd, 0x13, ...ls(vBase + 6),       // vHalf
+    ...fc32(250.0), 0xfd, 0x13, ...ls(vBase + 7),     // v250
+    ...fc32(200.0), 0xfd, 0x13, ...ls(vBase + 8),     // v200
+    ...lg(qx32Loc), 0xfd, 0x13, ...ls(vBase + 9),     // vQx
+    ...lg(qy32Loc), 0xfd, 0x13, ...ls(vBase + 10),    // vQy
+    ...lg(entR32Loc), ...fc32(1.5), 0x92, 0xfd, 0x13, ...ls(vBase + 11), // vEntR15
+  ];
+}
+
+function emitProxySweep4x({
+  vBase, iBase, bpLoc, bpBoundLoc, dtLoc, bestIdxLoc, foundLoc,
+  isOutermost, isFirstHit, onHitBody,
+}) {
+  const shufI32 = (i0, i1, i2, i3) => [
+    0xfd, 0x0d,
+    i0 * 4, i0 * 4 + 1, i0 * 4 + 2, i0 * 4 + 3,
+    i1 * 4, i1 * 4 + 1, i1 * 4 + 2, i1 * 4 + 3,
+    i2 * 4, i2 * 4 + 1, i2 * 4 + 2, i2 * 4 + 3,
+    i3 * 4, i3 * 4 + 1, i3 * 4 + 2, i3 * 4 + 3,
+  ];
+  const t0 = vBase + 12, t1 = vBase + 13, t2 = vBase + 14, t3 = vBase + 15, t4 = vBase + 16, t5 = vBase + 17;
+  const bpBase = iBase + 0, hitMask4 = iBase + 1, bpCur = iBase + 2, laneK = iBase + 3;
+  return [
+    0x02, 0x40, 0x03, 0x40,
+      ...(isOutermost
+        ? [...lg(bpLoc), ...ic(48), 0x6b, ...lt(bpBase), ...lg(bpBoundLoc), 0x48, 0x0d, 1]
+        : [...lg(bpLoc), ...ic(64), 0x6a, ...lg(bpBoundLoc), 0x4a, 0x0d, 1, ...lg(bpLoc), ...ls(bpBase)]),
+      // Load 4 x 16B [w0, w1, w2, w3] and 4x4 transpose -> t0=w0_4, t1=w1_4, t2=w2_4, t3=w3_4
+      ...lg(bpBase), 0xfd, 0x00, 0x02, 0, ...ls(t0),
+      ...lg(bpBase), 0xfd, 0x00, 0x02, 16, ...ls(t1),
+      ...lg(bpBase), 0xfd, 0x00, 0x02, 32, ...ls(t2),
+      ...lg(bpBase), 0xfd, 0x00, 0x02, 48, ...ls(t3),
+      ...lg(t0), ...lg(t1), ...shufI32(0, 1, 4, 5), ...ls(t4),
+      ...lg(t0), ...lg(t1), ...shufI32(2, 3, 6, 7), ...ls(t0),
+      ...lg(t2), ...lg(t3), ...shufI32(0, 1, 4, 5), ...ls(t1),
+      ...lg(t2), ...lg(t3), ...shufI32(2, 3, 6, 7), ...ls(t2),
+      ...lg(t4), ...lg(t1), ...shufI32(0, 2, 4, 6), ...ls(t5), // w0_4
+      ...lg(t4), ...lg(t1), ...shufI32(1, 3, 5, 7), ...ls(t1), // w1_4
+      ...lg(t0), ...lg(t2), ...shufI32(0, 2, 4, 6), ...ls(t4), // w2_4
+      ...lg(t0), ...lg(t2), ...shufI32(1, 3, 5, 7), ...ls(t3), // w3_4
+      ...lg(t5), ...ls(t0),
+      ...lg(t4), ...ls(t2),
+      // Early bestIdx bound check across 4 sorted rocks
+      ...(isFirstHit
+        ? (isOutermost
+            ? [
+                ...lg(t3), 0xfd, 0x1b, 3, ...ic(0x01ffffff), 0x71, ...lg(bestIdxLoc), 0x4c,
+                0x04, 0x40, ...lg(bpBoundLoc), ...ic(16), 0x6b, ...ls(bpLoc), 0x0c, 2, 0x0b,
+              ]
+            : [
+                ...lg(foundLoc),
+                0x04, 0x40,
+                  ...lg(t3), 0xfd, 0x1b, 0, ...ic(0x01ffffff), 0x71, ...lg(bestIdxLoc), 0x4e,
+                  0x04, 0x40, ...lg(bpBoundLoc), ...ls(bpLoc), 0x0c, 3, 0x0b,
+                0x0b,
+              ])
+        : []),
+      // sz4 -> t4; rBound4 -> t5
+      ...vc32(0x40302018, 0, 0, 0),
+      ...lg(t3), ...ic(25), 0xfd, 0xad, 0x01, ...ic(3), 0xfd, 0x11, 0xfd, 0x4e,
+      0xfd, 0x0e, ...ic(255), 0xfd, 0x11, 0xfd, 0x4e, 0xfd, 0xfa, 0x01, ...ls(t4),
+      ...lg(t4), ...lg(vBase + 6), 0xfd, 0xe6, 0x01, ...lg(vBase + 11), 0xfd, 0xe4, 0x01, ...ls(t5),
+      // x4 -> t0; wrap [-0.5, 499.5) if dt > 0
+      ...lg(t0), ...lg(t2), ...ic(16), 0xfd, 0xab, 0x01, ...ic(16), 0xfd, 0xac, 0x01, 0xfd, 0xfa, 0x01,
+      ...lg(vBase + 0), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, ...ls(t0),
+      ...lg(dtLoc), ...ic(0), 0x4a,
+      0x04, 0x40,
+        ...lg(t0), ...lg(vBase + 1), 0xfd, 0xe4, 0x01, ...lg(t0), ...lg(t0), ...lg(vBase + 3), 0xfd, 0x43, 0xfd, 0x52, ...ls(t0),
+        ...lg(t0), ...lg(vBase + 1), 0xfd, 0xe5, 0x01, ...lg(t0), ...lg(t0), ...lg(vBase + 4), 0xfd, 0x46, 0xfd, 0x52, ...lt(t0),
+        ...lg(vBase + 3), 0xfd, 0x43, ...lg(t0), ...lg(vBase + 4), 0xfd, 0x46, 0xfd, 0x50, 0xfd, 0xa4, 0x01,
+        0x04, 0x40,
+          ...lg(t0), ...lg(t0), ...lg(vBase + 6), 0xfd, 0xe4, 0x01, ...lg(vBase + 1), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
+          ...lg(vBase + 1), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(t0),
+        0x0b,
+      0x0b,
+      // dx4 = abs(x4 + sz4*0.5 - qx); wrap > 250 -> 500 - dx4
+      ...lg(t0), ...lg(t4), ...lg(vBase + 6), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01, ...lg(vBase + 9), 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01, ...ls(t0),
+      ...lg(vBase + 1), ...lg(t0), 0xfd, 0xe5, 0x01, ...lg(t0), ...lg(vBase + 7), ...lg(t0), 0xfd, 0x43, 0xfd, 0x52, ...lt(t0),
+      ...lg(t5), 0xfd, 0x43, 0xfd, 0xa4, 0x01,
+      0x04, 0x40,
+        // y4 -> t1; wrap y4 - sz4 in [-0.5, 399.5) if dt > 0
+        ...lg(t1), ...lg(t2), ...ic(16), 0xfd, 0xac, 0x01, 0xfd, 0xfa, 0x01,
+        ...lg(vBase + 0), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(t1),
+        ...lg(dtLoc), ...ic(0), 0x4a,
+        0x04, 0x40,
+          ...lg(t1), ...lg(vBase + 2), 0xfd, 0xe4, 0x01, ...lg(t1), ...lg(t1), ...lg(t4), 0xfd, 0xe5, 0x01, ...lg(vBase + 3), 0xfd, 0x43, 0xfd, 0x52, ...ls(t1),
+          ...lg(t1), ...lg(vBase + 2), 0xfd, 0xe5, 0x01, ...lg(t1), ...lg(t1), ...lg(t4), 0xfd, 0xe5, 0x01, ...lg(vBase + 5), 0xfd, 0x46, 0xfd, 0x52, ...ls(t1),
+          ...lg(t1), ...lg(t4), 0xfd, 0xe5, 0x01, ...lg(vBase + 3), 0xfd, 0x43,
+          ...lg(t1), ...lg(t4), 0xfd, 0xe5, 0x01, ...lg(vBase + 5), 0xfd, 0x46, 0xfd, 0x50, 0xfd, 0xa4, 0x01,
+          0x04, 0x40,
+            ...lg(t1), ...lg(t1), ...lg(t4), 0xfd, 0xe5, 0x01, ...lg(vBase + 6), 0xfd, 0xe4, 0x01, ...lg(vBase + 2), 0xfd, 0xe7, 0x01, 0xfd, 0x68, 0x01,
+            ...lg(vBase + 2), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...ls(t1),
+          0x0b,
+        0x0b,
+        // dy4 = abs(y4 - sz4*0.5 - qy); wrap > 200 -> 400 - dy4
+        ...lg(t1), ...lg(t4), ...lg(vBase + 6), 0xfd, 0xe6, 0x01, 0xfd, 0xe5, 0x01, ...lg(vBase + 10), 0xfd, 0xe5, 0x01, 0xfd, 0xe0, 0x01, ...ls(t1),
+        ...lg(vBase + 2), ...lg(t1), 0xfd, 0xe5, 0x01, ...lg(t1), ...lg(vBase + 8), ...lg(t1), 0xfd, 0x43, 0xfd, 0x52, ...ls(t1),
+        // hitMask4 = bitmask(dx4^2 + dy4^2 < rBound4^2)
+        ...lg(t0), ...lg(t0), 0xfd, 0xe6, 0x01,
+        ...lg(t1), ...lg(t1), 0xfd, 0xe6, 0x01, 0xfd, 0xe4, 0x01,
+        ...lg(t5), ...lg(t5), 0xfd, 0xe6, 0x01, 0xfd, 0x43, 0xfd, 0xa4, 0x01, ...ls(hitMask4),
+        0x02, 0x40, 0x03, 0x40,
+          ...lg(hitMask4), 0x45, 0x0d, 1,
+          ...(isOutermost
+              ? [...ic(31), ...lg(hitMask4), 0x67, 0x6b, ...ls(laneK)]
+              : [...lg(hitMask4), 0x68, ...ls(laneK)]),
+          ...lg(hitMask4), ...ic(1), ...lg(laneK), 0x74, 0x73, ...ls(hitMask4),
+          ...lg(bpBase), ...lg(laneK), ...ic(4), 0x74, 0x6a, ...ls(bpCur),
+          ...onHitBody(bpCur, hitMask4),
+          0x0c, 0,
+        0x0b, 0x0b,
+      0x0b,
+      ...lg(bpLoc), ...ic(64), isOutermost ? 0x6b : 0x6a, ...ls(bpLoc), 0x0c, 0,
+    0x0b, 0x0b,
+  ];
+}
+
 // Exported 1 (fnBase + 4): queryEpochFirstHitWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, epCount, len, metaPtr) -> hitIdx
 // metaPtr: i32[0..8]=dt, hotBitsPtr, slabStartPtr, bucketPtr, hotInPtr, hotInCount, queryMaskPtr, candCellsPtr, nonEmptyPtr
 //          f64[6..10]=qx, qy, entR, margin, clampPad
@@ -745,18 +871,69 @@ function buildQueryEpochFirstHitBody(fnBase) {
       0x0b,
     0x0b,
   ];
+  const emitFirstHit4x = (isOutermost) => emitProxySweep4x({
+    vBase: 48,
+    iBase: 66,
+    bpLoc: 46,
+    bpBoundLoc: 47,
+    dtLoc: 8,
+    bestIdxLoc: 16,
+    foundLoc: 17,
+    isOutermost,
+    isFirstHit: true,
+    onHitBody: (bpCur, hitMask4) => [
+      ...lg(bpCur), 0x28, 0x02, 0x0c, ...ic(0x01ffffff), 0x71, ...ls(19),
+      ...(isOutermost
+        ? [...lg(19), ...lg(16), 0x4a]
+        : [...lg(17), 0x45, ...lg(19), ...lg(16), 0x48, 0x72]),
+      0x04, 0x40,
+        ...lg(9), ...lg(19), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+        ...ic(1), ...lg(19), ...ic(31), 0x71, 0x74, 0x71, 0x45,
+        0x04, 0x40,
+          ...lg(0), ...lg(19), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(20),
+          ...ic(0), 0x4e,
+          0x04, 0x40,
+            ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(20), ...lg(19), ...lg(8), ...lg(28), ...lg(29), ...lg(30),
+            0x10, fnBase + 2,
+            0x04, 0x40,
+              ...lg(19), ...ls(16), ...ic(1), ...ls(17), ...ic(0), ...ls(hitMask4),
+              ...(isOutermost ? [...lg(47), ...ic(16), 0x6b, ...ls(46)] : [...lg(47), ...ls(46)]),
+              0x0c, 8,
+            0x0b,
+          0x0b,
+        0x0b,
+      0x05,
+        ...ic(0), ...ls(hitMask4),
+        ...(isOutermost ? [...lg(47), ...ic(16), 0x6b, ...ls(46)] : [...lg(47), ...ls(46)]),
+        0x0c, 5,
+      0x0b,
+    ],
+  });
+  const emitCellDistSq = (cellLoc, qxILoc, qyILoc, tmpLoc) => [
+    ...lg(cellLoc), ...ic(31), 0x71, ...ic(4), 0x74, ...ic(8), 0x6a, ...lg(qxILoc), 0x6b, ...ls(tmpLoc),
+    ...lg(tmpLoc), ...ic(0), 0x48, 0x04, 0x40, ...ic(0), ...lg(tmpLoc), 0x6b, ...ls(tmpLoc), 0x0b,
+    ...lg(tmpLoc), ...ic(250), 0x4a, 0x04, 0x40, ...ic(500), ...lg(tmpLoc), 0x6b, ...ls(tmpLoc), 0x0b,
+    ...lg(tmpLoc), ...lg(tmpLoc), 0x6c,
+    ...lg(cellLoc), ...ic(5), 0x76, ...ic(4), 0x74, ...ic(8), 0x6a, ...lg(qyILoc), 0x6b, ...ls(tmpLoc),
+    ...lg(tmpLoc), ...ic(0), 0x48, 0x04, 0x40, ...ic(0), ...lg(tmpLoc), 0x6b, ...ls(tmpLoc), 0x0b,
+    ...lg(tmpLoc), ...ic(200), 0x4a, 0x04, 0x40, ...ic(400), ...lg(tmpLoc), 0x6b, ...ls(tmpLoc), 0x0b,
+    ...lg(tmpLoc), ...lg(tmpLoc), 0x6c, 0x6a,
+  ];
   return [
-    5,
+    7,
     20, 0x7f,
     3, 0x7c,
     4, 0x7f,
     10, 0x7d,
     3, 0x7f,
+    18, 0x7b,
+    6, 0x7f,
     // 8=dt, 9=hotBitsPtr, 10=slabStartPtr, 11=bucketPtr, 12=hotInPtr, 13=hotInCount
     // 14=candCellsPtr, 15=nCand, 16=bestIdx, 17=found, 18=k, 19=j, 20=p, 21=s, 22=slabBase, 23=m, 24=s0, 25=s1, 26=slabMin, 27=slabNextMin
     // 28=qx, 29=qy, 30=entR, 31=ixMin, 32=ixMax, 33=iyMin, 34=iyMax
     // 35=fdt32, 36=qx32, 37=qy32, 38=entR32, 39=x32, 40=y32, 41=sz32, 42=dx32, 43=dy32, 44=rBound32
     // 45=bpPtrBase, 46=bp, 47=bpEnd
+    // 48..65=v128 SIMD constants & scratch; 66..69=SIMD i32 scratch; 70=qxI, 71=qyI
     ...lg(7), 0x28, 0x02, 0x00, ...ls(8),
     ...lg(7), 0x28, 0x02, 0x04, ...ls(9),
     ...lg(7), 0x28, 0x02, 0x08, ...ls(10),
@@ -772,6 +949,7 @@ function buildQueryEpochFirstHitBody(fnBase) {
     ...lg(28), 0xb6, ...ls(36),
     ...lg(29), 0xb6, ...ls(37),
     ...lg(30), 0xb6, ...ls(38),
+    ...emitSimdQueryInit(48, 35, 36, 37, 38),
     ...lg(28), ...lg(30), 0xa1, ...fc(66.0), 0xa0, 0x9c, 0xfc, 0x02, ...ls(31),
     ...lg(28), ...lg(30), 0xa0, ...fc(129.0), 0xa0, 0x9b, 0xfc, 0x02, ...ls(32),
     ...lg(29), ...lg(30), 0xa1, ...fc(127.0), 0xa0, 0x9c, 0xfc, 0x02, ...ls(33),
@@ -788,6 +966,28 @@ function buildQueryEpochFirstHitBody(fnBase) {
     0x10, fnBase + 9, ...ls(15),
     ...lg(7), 0x28, 0x02, 0x5c,
     0x04, 0x40,
+      // Insertion-sort candCells[0..nCand-1] ascending by toroidal squared distance to (qx, qy)
+      ...lg(15), ...ic(1), 0x4a,
+      0x04, 0x40,
+        ...lg(28), ...fc(0.5), 0xa0, 0xfc, 0x02, ...ls(70),
+        ...lg(29), ...fc(0.5), 0xa0, 0xfc, 0x02, ...ls(71),
+        ...ic(1), ...ls(18),
+        0x02, 0x40, 0x03, 0x40,
+          ...lg(18), ...lg(15), 0x4e, 0x0d, 1,
+          ...lg(14), ...lg(18), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ls(19), // c
+          ...emitCellDistSq(19, 70, 71, 23), ...ls(20), // d
+          ...lg(18), ...ic(1), 0x6b, ...ls(21), // j = i - 1
+          0x02, 0x40, 0x03, 0x40,
+            ...lg(21), ...ic(0), 0x48, 0x0d, 1,
+            ...lg(14), ...lg(21), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ls(22), // cj
+            ...emitCellDistSq(22, 70, 71, 23), ...lg(20), 0x4e, 0x0d, 1,
+            ...lg(14), ...lg(21), ...ic(1), 0x6a, ...ic(2), 0x74, 0x6a, ...lg(22), 0x36, 0x02, 0x00,
+            ...lg(21), ...ic(1), 0x6b, ...ls(21), 0x0c, 0,
+          0x0b, 0x0b,
+          ...lg(14), ...lg(21), ...ic(1), 0x6a, ...ic(2), 0x74, 0x6a, ...lg(19), 0x36, 0x02, 0x00,
+          ...lg(18), ...ic(1), 0x6a, ...ls(18), 0x0c, 0,
+        0x0b, 0x0b,
+      0x0b,
       // Outermost-first mode (EASY): check hotTail descending first [len-1 .. epCount] (dt = 0)
       ...lg(6), ...ic(1), 0x6b, ...ls(18),
       0x02, 0x40, 0x03, 0x40,
@@ -851,6 +1051,7 @@ function buildQueryEpochFirstHitBody(fnBase) {
             0x04, 0x40,
               ...lg(45), ...lg(25), ...ic(1), 0x6b, ...ic(4), 0x74, 0x6a, ...ls(46),
               ...lg(45), ...lg(24), ...ic(4), 0x74, 0x6a, ...ls(47),
+              ...emitFirstHit4x(true),
               0x02, 0x40, 0x03, 0x40,
                 ...lg(46), ...lg(47), 0x48, 0x0d, 1,
                 ...emitProxyFilterAndCheck(true),
@@ -927,6 +1128,7 @@ function buildQueryEpochFirstHitBody(fnBase) {
           0x04, 0x40,
             ...lg(45), ...lg(24), ...ic(4), 0x74, 0x6a, ...ls(46),
             ...lg(45), ...lg(25), ...ic(4), 0x74, 0x6a, ...ls(47),
+            ...emitFirstHit4x(false),
             0x02, 0x40, 0x03, 0x40,
               ...lg(46), ...lg(47), 0x4e, 0x0d, 1,
               ...emitProxyFilterAndCheck(false),
@@ -990,13 +1192,45 @@ function buildQueryEpochFirstHitBody(fnBase) {
 // Exported 2 (fnBase + 5): queryEpochAllHitsWasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, epCount, len, metaPtr) -> hitCount
 function buildQueryEpochAllHitsBody(fnBase) {
   // Locals 8..27 (20 i32), 28..30 (3 f64), 31..39 (9 f32), 40..43 (4 i32: ixMin..iyMax), 44..45 (2 f32: rBound32, rInner32)
+  // 46..63 (18 v128), 64..67 (4 i32: bpBase, hitMask4, bpCur, laneK)
+  const emitAllHits4x = () => emitProxySweep4x({
+    vBase: 46,
+    iBase: 64,
+    bpLoc: 19,
+    bpBoundLoc: 26,
+    dtLoc: 8,
+    bestIdxLoc: 0,
+    foundLoc: 0,
+    isOutermost: false,
+    isFirstHit: false,
+    onHitBody: (bpCur) => [
+      ...lg(bpCur), 0x28, 0x02, 0x0c, ...ic(0x01ffffff), 0x71, ...ls(20),
+      ...lg(9), ...lg(20), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+      ...ic(1), ...lg(20), ...ic(31), 0x71, 0x74, 0x71, 0x45,
+      0x04, 0x40,
+        ...lg(0), ...lg(20), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(21),
+        ...ic(0), 0x4e,
+        0x04, 0x40,
+          ...lg(1), ...lg(2), ...lg(3), ...lg(4), ...lg(21), ...lg(20), ...lg(8), ...lg(28), ...lg(29), ...lg(30),
+          0x10, fnBase + 2,
+          0x04, 0x40,
+            ...lg(18), ...lg(17), 0x48,
+            0x04, 0x40, ...lg(16), ...lg(18), ...ic(2), 0x74, 0x6a, ...lg(20), 0x36, 0x02, 0x00, ...lg(18), ...ic(1), 0x6a, ...ls(18),
+            0x05, ...lg(7), ...ic(1), 0x36, 0x02, 0x2c, 0x0b,
+          0x0b,
+        0x0b,
+      0x0b,
+    ],
+  });
   return [
-    5,
+    7,
     20, 0x7f,
     3, 0x7c,
     9, 0x7d,
     4, 0x7f,
     2, 0x7d,
+    18, 0x7b,
+    4, 0x7f,
     // 8=dt, 9=hotBitsPtr, 10=slabStartPtr, 11=bucketPtr, 12=hotInPtr, 13=hotInCount
     // 14=candCellsPtr, 15=nCand, 16=hitsOutPtr, 17=hitsCap, 18=hitCount, 19=k/bp, 20=j, 21=p, 22=s, 23=slabBase, 24=m, 25=s0, 26=s1/bpEnd, 27=tmp
     // 28=qx, 29=qy, 30=entR; 31=fdt32, 32=qx32, 33=qy32, 34=entR32, 35=x32, 36=y32, 37=sz32, 38=tmp32/dy32, 39=dx32
@@ -1022,6 +1256,7 @@ function buildQueryEpochAllHitsBody(fnBase) {
     ...lg(28), 0xb6, ...ls(32),
     ...lg(29), 0xb6, ...ls(33),
     ...lg(30), 0xb6, ...ls(34),
+    ...emitSimdQueryInit(46, 31, 32, 33, 34),
     ...lg(7), 0x28, 0x02, 0x18,
     ...lg(7), 0x28, 0x02, 0x20,
     ...lg(14),
@@ -1074,6 +1309,7 @@ function buildQueryEpochAllHitsBody(fnBase) {
           0x04, 0x40,
             ...lg(27), ...lg(25), ...ic(4), 0x74, 0x6a, ...ls(19), // bp
             ...lg(27), ...lg(26), ...ic(4), 0x74, 0x6a, ...ls(26), // bpEnd
+            ...emitAllHits4x(),
             0x02, 0x40, 0x03, 0x40,
               ...lg(19), ...lg(26), 0x4e, 0x0d, 1,
               ...lg(19), 0x28, 0x02, 0x0c, ...ls(21), // w3 (origIdx25 | sc2<<25)
@@ -1964,7 +2200,9 @@ function buildRasterizeRocksTile32Body(fnBase) {
         ...lg(25), ...ic(65536), 0x4a, 0x71,
         ...lg(7), 0x28, 0x02, 0x74, ...ic(256), 0x4e, 0x71,
         ...lg(7), 0x28, 0x02, 0x7c, ...ic(4), 0x4c, ...lg(7), 0x28, 0x02, 0x78, ...ic(256), 0x4c, 0x71,
-        ...lg(7), 0x28, 0x02, 0x7c, ...ic(192), 0x4c,
+        ...lg(7), 0x28, 0x02, 0x7c, ...ic(256), 0x4c,
+        ...lg(24), ...ic(30), 0x4c, ...lg(7), 0x28, 0x02, 0x7c, ...ic(400), 0x4c, 0x71,
+        0x72,
         0x72, 0x71,
         0x04, 0x40,
           ...lg(24), ...ic(1), 0x6b, ...ls(28), ...lg(25), ...ic(1), 0x6b, ...ls(27), 0x0c, 2,
@@ -2564,6 +2802,11 @@ function buildPhase1BBlock(fnBase) {
                           ...lg(9), ...lg(19), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
                           ...ic(1), ...lg(19), ...ic(31), 0x71, 0x74, 0x71, 0x45,
                           ...lg(0), ...lg(19), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...ic(0), 0x4e, 0x71,
+                          ...lt(27), 0x45,
+                          0x04, 0x40,
+                            ...lg(7), ...lg(7), 0x28, 0x02, 0xec, 0x01, ...ic(1), 0x6a, 0x36, 0x02, 0xec, 0x01,
+                          0x0b,
+                          ...lg(27),
                         0x0b,
                       ] : [...ic(1)]),
                       0x04, 0x40,
@@ -2660,6 +2903,15 @@ function buildPhase1BBlock(fnBase) {
       ...fc32(399.5), 0xfd, 0x13, ...ls(51),
       // Mask unionSlabMask (metaPtr[46]) to slabs <= curSlab
       ...lg(7), ...lg(7), 0x28, 0x02, 0xb8, 0x01, ...ic(-1), ...ic(31), ...lg(28), 0x6b, 0x76, 0x71, 0x36, 0x02, 0xb8, 0x01,
+      // Zero tileIdleSlabs[0..799] (50 x 16B = 800B) if metaPtr[58] != 0
+      ...lg(7), 0x28, 0x02, 0xe8, 0x01, ...lt(35), ...ic(0), 0x47,
+      0x04, 0x40,
+        ...ic(0), ...ls(29),
+        0x03, 0x40,
+          ...lg(35), ...lg(29), 0x6a, ...vc32(0, 0, 0, 0), 0xfd, 0x0b, 0x04, 0x00,
+          ...lg(29), ...ic(16), 0x6a, ...lt(29), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
+        0x0b,
+      0x0b,
       // Loop over set bits of unionSlabMask (metaPtr[46]) via clz
       0x02, 0x40, 0x03, 0x40,
         ...lg(7), 0x28, 0x02, 0xb8, 0x01, ...lt(35), 0x45,
@@ -2668,6 +2920,15 @@ function buildPhase1BBlock(fnBase) {
         0x0b,
         ...ic(31), ...lg(35), 0x67, 0x6b, ...ls(24), // s = 31 - clz(remMask)
         ...lg(7), ...lg(35), ...ic(1), ...lg(24), 0x74, 0x73, 0x36, 0x02, 0xb8, 0x01,
+        // Zero tileDenseTouch[0..799] (first 800B of metaPtr[56]) if metaPtr[56] != 0
+        ...lg(7), 0x28, 0x02, 0xe0, 0x01, ...lt(35), ...ic(0), 0x47,
+        0x04, 0x40,
+          ...ic(0), ...ls(29),
+          0x03, 0x40,
+            ...lg(35), ...lg(29), 0x6a, ...vc32(0, 0, 0, 0), 0xfd, 0x0b, 0x04, 0x00,
+            ...lg(29), ...ic(16), 0x6a, ...lt(29), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
+          0x0b,
+        0x0b,
         // Clear slabCovAll[t] for all active tiles
         ...lg(7), 0x28, 0x02, 0x8c, 0x01, ...ls(27),
         ...ic(0), ...ls(29),
@@ -2699,6 +2960,8 @@ function buildPhase1BBlock(fnBase) {
           ...lg(24), ...ic(TILE32_CELLS), 0x6c, 0x6a, ...ic(2), 0x74, ...lg(10), 0x6a, ...lt(37),
           0x28, 0x02, 0x00, ...ls(36), // s0 in 36
           ...lg(37), 0x28, 0x02, 0x04, ...ls(18), // s1 in 18
+          ...lg(7), ...lg(18), ...lg(36), 0x6b, 0x36, 0x02, 0xf0, 0x01, // cellCount = s1 - s0 in metaPtr[60]
+          ...lg(7), ...ic(0), 0x36, 0x02, 0xec, 0x01, // deadSkippedInCell = 0 in metaPtr[59]
           ...lg(7), 0x28, 0x02, 0x70, ...lt(25), ...ic(0), 0x47, // bucketProxyPtr (metaPtr[28] = 0x70)
           0x04, 0x40,
             // Backward pointer sweep (outermost -> innermost so inner rocks skip slabBest/fb writes!):
@@ -2867,6 +3130,28 @@ function buildPhase1BBlock(fnBase) {
               ...lg(18), ...ic(1), 0x6b, ...ls(18), 0x0c, 0,
             0x0b, 0x0b,
           0x0b,
+          // If metaPtr[56] != 0 && (cellCount - deadSkippedInCell) >= 1024, mark tileDenseTouch[t] = 1 for active tiles in (cellRowMask, cellColMask)
+          ...lg(7), 0x28, 0x02, 0xe0, 0x01, ...lt(35), ...ic(0), 0x47,
+          ...lg(7), 0x28, 0x02, 0xf0, 0x01, ...lg(7), 0x28, 0x02, 0xec, 0x01, 0x6b, ...ic(1024), 0x4e, 0x71,
+          0x04, 0x40,
+            ...lg(7), 0x28, 0x02, 0xd8, 0x01, ...ls(19), // remRowMask
+            ...lg(7), 0x28, 0x02, 0xdc, 0x01, ...ls(22), // cellColMask
+            0x02, 0x40, 0x03, 0x40,
+              ...lg(19), 0x45, 0x0d, 1,
+              ...lg(19), 0x68, ...ls(18), // ty = ctz(remRowMask)
+              ...lg(19), ...lg(19), ...ic(1), 0x6b, 0x71, ...ls(19), // remRowMask &= remRowMask - 1
+              ...lg(7), 0x28, 0x02, 0x40, ...lg(18), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lg(22), 0x71, ...ls(21), // colRem = queryMask[ty] & cellColMask
+              ...lg(18), ...ic(5), 0x74, ...ls(23), // rowBase = ty << 5
+              0x02, 0x40, 0x03, 0x40,
+                ...lg(21), 0x45, 0x0d, 1,
+                ...lg(21), 0x68, ...ls(20), // tx = ctz(colRem)
+                ...lg(21), ...lg(21), ...ic(1), 0x6b, 0x71, ...ls(21),
+                ...lg(35), ...lg(23), ...lg(20), 0x6a, 0x6a, ...ic(1), 0x3a, 0x00, 0x00,
+                0x0c, 0,
+              0x0b, 0x0b,
+              0x0c, 0,
+            0x0b, 0x0b,
+          0x0b,
           0x0b,
           ...lg(7), ...lg(7), 0x28, 0x02, 0x98, 0x01, ...ic(1), 0x6a, 0x36, 0x02, 0x98, 0x01, 0x0c, 0,
         0x0b, 0x0b,
@@ -2892,6 +3177,10 @@ function buildPhase1BBlock(fnBase) {
           ...lg(7), 0x28, 0x02, 0x34, ...lg(25), ...ic(5), 0x74, 0x6a, ...ls(36), // slabCov + (t<<5)
           ...lg(36), 0xfd, 0x00, 0x04, 0x00, ...lg(36), 0xfd, 0x00, 0x04, 0x10, 0xfd, 0x50, 0xfd, 0x53, // any_true(slabCov)
           0x04, 0x40,
+            ...lg(7), 0x28, 0x02, 0xe8, 0x01, ...lt(35), ...ic(0), 0x47,
+            0x04, 0x40,
+              ...lg(35), ...lg(25), 0x6a, ...ic(0), 0x3a, 0x00, 0x00,
+            0x0b,
             ...lg(15), ...lg(25), ...ic(5), 0x74, 0x6a, ...ls(37), // tcPtr + (t<<5)
             ...lg(37), ...lg(37), 0xfd, 0x00, 0x04, 0x00, ...lg(36), 0xfd, 0x00, 0x04, 0x00, 0xfd, 0x50, 0xfd, 0x0b, 0x04, 0x00,
             ...lg(37), ...lg(37), 0xfd, 0x00, 0x04, 0x10, ...lg(36), 0xfd, 0x00, 0x04, 0x10, 0xfd, 0x50, 0xfd, 0x0b, 0x04, 0x10,
@@ -2906,6 +3195,27 @@ function buildPhase1BBlock(fnBase) {
               ...lg(7), 0x28, 0x02, 0x88, 0x01, ...lg(29), ...ic(1), 0x74, 0x6a,
               ...lg(7), 0x28, 0x02, 0x88, 0x01, ...lg(35), ...ic(1), 0x74, 0x6a, 0x2f, 0x01, 0x00,
               0x3b, 0x01, 0x00,
+            0x0b,
+          0x05,
+            ...lg(7), 0x28, 0x02, 0xe8, 0x01, ...lt(35), ...ic(0), 0x47,
+            ...lg(7), 0x28, 0x02, 0xe0, 0x01, ...lt(36), ...ic(0), 0x47, 0x71,
+            0x04, 0x40,
+              ...lg(36), ...lg(25), 0x6a, 0x2d, 0x00, 0x00,
+              0x04, 0x40,
+                ...lg(35), ...lg(25), 0x6a, 0x2d, 0x00, 0x00, ...ic(1), 0x6a, ...lt(37), ...ic(3), 0x4e,
+                0x04, 0x40,
+                  ...lg(17), ...lg(25), 0x6a, ...ic(0), 0x3a, 0x00, 0x00,
+                  ...lg(7), ...lg(7), 0x28, 0x02, 0x7c, ...ic(1), 0x6b, 0x36, 0x02, 0x7c,
+                  ...ic(1), ...ls(27),
+                  ...lg(7), 0x28, 0x02, 0x8c, 0x01, ...ic(1), 0x6b, ...ls(35),
+                  ...lg(7), ...lg(35), 0x36, 0x02, 0x8c, 0x01,
+                  ...lg(7), 0x28, 0x02, 0x88, 0x01, ...lg(29), ...ic(1), 0x74, 0x6a,
+                  ...lg(7), 0x28, 0x02, 0x88, 0x01, ...lg(35), ...ic(1), 0x74, 0x6a, 0x2f, 0x01, 0x00,
+                  0x3b, 0x01, 0x00,
+                0x05,
+                  ...lg(35), ...lg(25), 0x6a, ...lg(37), 0x3a, 0x00, 0x00,
+                0x0b,
+              0x0b,
             0x0b,
           0x0b,
           ...lg(29), ...ic(1), 0x6b, ...ls(29), 0x0c, 0,

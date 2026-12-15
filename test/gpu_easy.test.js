@@ -4009,6 +4009,110 @@ test('Wave F5: WebGPU fireball blast-ring parity, adaptive HUD sync scheduler, a
   }
 });
 
+test('Wave G1: SIMD 4-wide epoch query parity (wraps/high-speed/dead/outermost) and Phase 1B tileIdleSlabs edge-ring early-out + kill-reveal', async () => {
+  assert.ok(COMPUTE_RASTER_WGSL.includes('idle_slabs >= 3u'), 'WGSL COMPUTE_RASTER_WGSL includes dense idle_slabs early-out');
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  const makePrng = (seed = 0x517cc1b7) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  };
+  try {
+    // 1) SIMD 4-wide queryEpochFirstHit (outermostFirst=true/false) & queryEpochAllHits parity across wraps + high-speed + dead rocks
+    for (const [n, vScale] of [[5000, 4], [100000, 4], [32768, 24]]) {
+      setWasmSimdEnabled(true);
+      const pool = new RockPool(n);
+      const rnd = makePrng(0x517cc1b7 + n + vScale);
+      for (let i = 0; i < n; i++) {
+        const sz = ROCK_TIERS[(rnd() * 4) | 0];
+        pool.add(sz, rnd() * 500, rnd() * 400, (rnd() - 0.5) * vScale, (rnd() - 0.5) * vScale, ((rnd() * 32) | 0) + 1, 0, false);
+      }
+      for (let i = 0; i < n; i += 17) pool.packed[i] = -1;
+      const ep = buildCpuEpochState(pool, false);
+      const wa = [];
+      const ja = [];
+      for (const dt of [0, 5, 16]) {
+        for (const [qx, qy, r] of [[250, 200, 14], [1.2, 399.1, 18], [498.9, 0.4, 24], [123.4, 234.5, 4]]) {
+          for (const om of [true, false]) {
+            setWasmSimdEnabled(true);
+            const w = queryEpochFirstHit(pool, ep, dt, qx, qy, r, om);
+            setWasmSimdEnabled(false);
+            const j = queryEpochFirstHit(pool, ep, dt, qx, qy, r, om);
+            assert.equal(w, j, `queryEpochFirstHit parity n=${n} v=${vScale} dt=${dt} om=${om} q=(${qx},${qy},${r})`);
+          }
+          setWasmSimdEnabled(true);
+          queryEpochAllHits(pool, ep, dt, qx, qy, r, wa);
+          const ws = wa.slice().sort((a, b) => a - b);
+          setWasmSimdEnabled(false);
+          queryEpochAllHits(pool, ep, dt, qx, qy, r, ja);
+          const js = ja.slice().sort((a, b) => a - b);
+          assert.deepEqual(ws, js, `queryEpochAllHits parity n=${n} v=${vScale} dt=${dt} q=(${qx},${qy},${r})`);
+        }
+      }
+    }
 
+    // 2) Sparse/normal wave 0-px parity before and after shield blast kill/reveal (W400K = 1M rocks)
+    {
+      const engine = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(0x1234567 + 400000) });
+      const sc = createUnboundedScoreController({ engine, storage: null });
+      sc.startAtWave(400000);
+      for (let t = 0; t < 3; t++) {
+        if (t === 2) {
+          engine.ship.x = 180;
+          engine.ship.y = 200;
+          engine.ship.shieldOn = true;
+          engine.shlCur = 100;
+        }
+        engine.stepTick();
+        const rockSet = engine.assets.rockSets[engine.rockSetIndex] || engine.assets.rockSets[0];
+        const fbWasm = new IndexedFramebuffer(assets.palette);
+        const fbJs = new IndexedFramebuffer(assets.palette);
+        setWasmSimdEnabled(true);
+        fbWasm.clear();
+        fbWasm.beginOccludedBatch();
+        fbWasm.drawRocksSoAFrontToBack(engine._rockPool, rockSet, engine._epoch);
+        setWasmSimdEnabled(false);
+        fbJs.clear();
+        fbJs.beginOccludedBatch();
+        fbJs.drawRocksSoAFrontToBack(engine._rockPool, rockSet, engine._epoch);
+        setWasmSimdEnabled(true);
+        let diff = 0;
+        for (let k = 0; k < fbWasm.indices.length; k++) if (fbWasm.indices[k] !== fbJs.indices[k]) diff++;
+        assert.equal(diff, 0, `W400K t=${t} pixel parity`);
+      }
+    }
 
-
+    // 3) Phase 1B tileIdleSlabs early-out on dense edge-ring wave (10M rocks >= 3.5M threshold) + kill-reveal
+    setWasmSimdEnabled(true);
+    const engine = new YaacEngine(assets, { instantTransitions: true, rng: makePrng(0x9e3779b9) });
+    const sc = createUnboundedScoreController({ engine, storage: null });
+    sc.startAtWave(4000000); // 10,000,015 rocks spawned along screen edges
+    engine.stepTick();
+    engine.renderPlayfield();
+    const rmI = engine._rockPool._wasmScratch.rasterMetaI32;
+    assert.ok(rmI[31] < 64, `tileIdleSlabs prunes border tiles at t=0 (remaining=${rmI[31]})`);
+    engine.stepTick();
+    engine.renderPlayfield();
+    assert.ok(rmI[31] < 16, `tileIdleSlabs deactivates unreachable border tiles in dense edge-ring wave (remaining=${rmI[31]})`);
+    assert.ok(engine.fb._uncovered > 0, 'dense edge-ring wave keeps empty center uncovered');
+    // Kill front rocks near edge (24, 24) via shield; deeper slabs must immediately fill the pixels cleanly
+    engine.ship.x = 12;
+    engine.ship.y = 36;
+    engine.ship.shieldOn = true;
+    engine.shlCur = 100;
+    engine.stepTick();
+    engine.renderPlayfield();
+    let coveredInHole = 0;
+    for (let y = 16; y < 32; y++) {
+      for (let x = 16; x < 32; x++) {
+        if (engine.fb.indices[y * 500 + x] !== 0) coveredInHole++;
+      }
+    }
+    assert.ok(coveredInHole >= 200, `deeper rocks fill cleared edge tile without tombstones (covered=${coveredInHole}/256)`);
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
+});
