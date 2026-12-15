@@ -82,13 +82,17 @@ import {
   buildSpriteRowMasks,
   computeWaveMaxHalf,
   markEpochRockHot,
+  materializeSingleEpochRock,
   queryEpochAllHits,
   queryEpochFirstHit,
   shouldCompactRocks,
 } from '../src/spatial_ballistics.js';
 import {
   DENSE_F32_THRESHOLD,
+  DOUBLE_BUFFER_EPOCH_THRESHOLD,
+  WASM32_MAX_BYTES,
   allocRockPoolMemory,
+  computeRockPoolLayout,
   estimateRockPoolBytes,
   getMaxDenseRockCap,
   isWasmSimdEnabled,
@@ -4874,4 +4878,330 @@ test('Wave G4: Non-EASY WebGPU mode (uniforms, ship_hit decoding, wave > 500 rou
 
   scoreCtrl.destroy();
   easyCtrl.destroy();
+});
+
+test('Wave G5: time-sliced double-buffered buildEpoch parity across mid-build kills/splits, wave-jump/compaction aborts, 3.8 GiB guard & dense HUD throttle', async () => {
+  const assets = await getAssets();
+  const prevSimd = isWasmSimdEnabled();
+  setWasmSimdEnabled(true);
+
+  try {
+    // 1) Exact pixel & query parity vs synchronous buildEpoch + mid-build kills/splits/repulsor hits (0 ghost hits / 0 missed hits)
+    {
+      const makeSeededRng = (seed) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+          return s / 4294967296;
+        };
+      };
+      const eInc = new YaacEngine(assets, { instantTransitions: true, rng: makeSeededRng(0x5767a11) });
+      const eSync = new YaacEngine(assets, { instantTransitions: true, rng: makeSeededRng(0x5767a11) });
+      const scInc = createUnboundedScoreController({ engine: eInc, storage: null });
+      const scSync = createUnboundedScoreController({ engine: eSync, storage: null });
+      // Keep ship shielded (repulsor, non-destructo) & fire periodically so /8 compaction doesn't reset dt before horizon
+      for (const eng of [eInc, eSync]) {
+        eng.invulnerable = true;
+      }
+
+      // Wave 100,000 -> 250,015 rocks (>= DOUBLE_BUFFER_EPOCH_THRESHOLD)
+      scInc.startAtWave(100_000);
+      scSync.startAtWave(100_000);
+      eSync._rockPool._incDisabled = true;
+
+      for (const eng of [eInc, eSync]) {
+        eng.repulsorShield = true;
+        eng.destructoShield = false;
+        eng.mainGuns = 3;
+      }
+
+      eInc.stepTick();
+      eSync.stepTick();
+
+      assert.ok(eInc._rockPool.length >= DOUBLE_BUFFER_EPOCH_THRESHOLD);
+      assert.ok(eInc._rockPool._wasmEpochBack !== null, '250k+ pool allocates back epoch buffer');
+      const horizon = eInc._epoch.horizon;
+      assert.ok(horizon >= 48, `dense wave horizon=${horizon} >= 48`);
+
+      let sawPass1 = false;
+      let sawPass2 = false;
+      let sawReady = false;
+      let flipOccurred = false;
+
+      // Step across dt = 1..horizon+10 with firing + movement + targeted mid-build kills & repulsor deflections
+      for (let t = 0; t < horizon + 10; t++) {
+        const fire = (t === 8 || t === horizon - 6 || t === horizon - 2 || t === horizon + 2);
+        const shield = (t >= horizon - 4 && t <= horizon - 2);
+        const thrust = (t % 3) === 0;
+        const spinCW = (t % 5) === 0;
+        for (const eng of [eInc, eSync]) {
+          eng.setAction('fire', fire);
+          eng.setAction('shield', shield);
+          eng.setAction('thrust', thrust);
+          eng.setAction('spinCW', spinCW);
+        }
+
+        // Explicitly kill rocks in both early (idx 7) and late (idx length - 500) segments during Pass 1 & Pass 2!
+        if (eInc._epoch._inc.phase === 'pass1' && !sawPass1) {
+          sawPass1 = true;
+          for (const eng of [eInc, eSync]) {
+            const p = eng._rockPool;
+            eng._materializeDeadEpochRockPos(p, eng._epoch, 7);
+            eng._destroyRocksBatch([7, p.length - 500], true);
+          }
+        }
+        if (eInc._epoch._inc.phase === 'pass2' && !sawPass2) {
+          sawPass2 = true;
+          for (const eng of [eInc, eSync]) {
+            const p = eng._rockPool;
+            const rMid = Math.floor(p.length * 0.45);
+            // Kill one rock and Repulsor-hit another inside already-scanned Pass 1 region!
+            eng._materializeDeadEpochRockPos(p, eng._epoch, 19);
+            eng._destroyRocksBatch([19, rMid], true);
+            const repIdx = 29;
+            materializeSingleEpochRock(p, eng._epoch, repIdx, true);
+            p.vx[repIdx] = 6.25;
+            p.vy[repIdx] = -4.5;
+          }
+        }
+
+        const prevDt = eInc._epoch.dt;
+        eInc.stepTick();
+        eSync.stepTick();
+
+        if (eInc._epoch._inc.ready) sawReady = true;
+        if (prevDt === horizon && eInc._epoch.dt === 1) {
+          flipOccurred = true;
+          assert.equal(eInc._epoch.active, true, 'atomic flip keeps epoch active across boundary');
+          assert.equal(eInc._epoch._inc.active, false, 'atomic flip resets incremental state');
+        }
+
+        assert.equal(eInc.score, eSync.score, `tick ${t} score parity`);
+        assert.equal(eInc._rockPool.aliveCount, eSync._rockPool.aliveCount, `tick ${t} aliveCount parity`);
+        assert.equal(eInc._rockPool.length, eSync._rockPool.length, `tick ${t} pool length parity`);
+
+        // Verify exact framebuffer & query parity right around and after atomic flip!
+        if (t >= horizon - 2 && t <= horizon + 5) {
+          eInc.renderPlayfield();
+          eSync.renderPlayfield();
+          assert.equal(
+            Buffer.compare(Buffer.from(eInc.fb.indices), Buffer.from(eSync.fb.indices)),
+            0,
+            `tick ${t} exact 0-byte framebuffer parity`
+          );
+
+          const probes = [
+            [250, 200, 16, false],
+            [250, 200, 16, true],
+            [12, 12, 24, false],
+            [495, 395, 24, true],
+            [128, 300, 32, false],
+            [370, 90, 20, true],
+          ];
+          const hitsA = [];
+          const hitsB = [];
+          for (const [qx, qy, qr, outer] of probes) {
+            const fInc = queryEpochFirstHit(eInc._rockPool, eInc._epoch, eInc._epoch.dt, qx, qy, qr, outer);
+            const fSync = queryEpochFirstHit(eSync._rockPool, eSync._epoch, eSync._epoch.dt, qx, qy, qr, outer);
+            assert.equal(fInc, fSync, `tick ${t} firstHit parity (${qx},${qy},${qr},${outer})`);
+
+            queryEpochAllHits(eInc._rockPool, eInc._epoch, eInc._epoch.dt, qx, qy, qr, hitsA);
+            queryEpochAllHits(eSync._rockPool, eSync._epoch, eSync._epoch.dt, qx, qy, qr, hitsB);
+            assert.deepEqual(hitsA, hitsB, `tick ${t} allHits parity (${qx},${qy},${qr})`);
+          }
+        }
+      }
+
+      assert.equal(sawPass1, true, 'Pass 1 ran during incremental window');
+      assert.equal(sawPass2, true, 'Pass 2 ran during incremental window');
+      assert.equal(sawReady, true, 'incremental build finished before flip');
+      assert.equal(flipOccurred, true, 'atomic flip executed at horizon');
+
+      scInc.destroy();
+      scSync.destroy();
+    }
+
+    // 2) Wave-clear, wave-jump, and compaction mid-build abort cleanly without corrupting subsequent ticks
+    {
+      const e = new YaacEngine(assets, { instantTransitions: true });
+      const sc = createUnboundedScoreController({ engine: e, storage: null });
+      e.invulnerable = true;
+      sc.startAtWave(120_000);
+      e.stepTick();
+      const startDt = e._epoch.horizon - 8;
+      for (let t = 1; t <= startDt + 1; t++) e.stepTick();
+      assert.equal(e._epoch._inc.active, true, 'mid-build active before wave jump');
+
+      // (a) Wave jump mid-build aborts cleanly
+      sc.startAtWave(120_004);
+      assert.ok(!e._epoch || (!e._epoch.active && !e._epoch._inc.active), 'wave jump aborts active incremental build');
+      assert.equal(e._epoch ? e._epoch._inc.mutatedMap.size : 0, 0);
+
+      // (b) Compaction mid-build aborts cleanly
+      e.stepTick();
+      const startDt2 = e._epoch.horizon - 8;
+      for (let t = 1; t <= startDt2 + 2; t++) e.stepTick();
+      assert.equal(e._epoch._inc.active, true, 'mid-build active before compaction');
+      const p = e._rockPool;
+      const toKill = Math.ceil(p.length / 7);
+      const batch = new Int32Array(toKill);
+      for (let k = 0; k < toKill; k++) batch[k] = k;
+      e._destroyRocksBatch(batch, false);
+      e.stepTick();
+      assert.equal(e._epoch._inc.active, false, 'compaction mid-build aborts cleanly');
+      assert.equal(e._epoch._inc.mutatedMap.size, 0);
+
+      // (c) Wave clear / quitToTitle mid-build aborts cleanly
+      const startDt3 = e._epoch.horizon - 8;
+      for (let t = 1; t <= startDt3 + 1; t++) e.stepTick();
+      assert.equal(e._epoch._inc.active, true);
+      e.quitToTitle();
+      assert.equal(e._epoch.active, false);
+      assert.equal(e._epoch._inc.active, false);
+
+      sc.destroy();
+    }
+
+    // 3) WASM memory guard when double-buffering would exceed 3.8 GiB (WASM32_MAX_BYTES)
+    {
+      const maxCap = getMaxDenseRockCap();
+      assert.ok(maxCap >= 160_000_000, `getMaxDenseRockCap preserved (${maxCap})`);
+
+      const l25M = computeRockPoolLayout(25_000_000);
+      assert.ok(l25M.epochBackOffsets !== null, '25M (W10M) rocks enable double-buffered epoch layout');
+      assert.ok(l25M.backTotalBytes <= WASM32_MAX_BYTES, '25M backTotalBytes <= 3.8 GiB');
+
+      const lMax = computeRockPoolLayout(maxCap);
+      assert.equal(lMax.epochBackOffsets, null, 'extreme cap gracefully disables double-buffering');
+      assert.ok(lMax.totalBytes <= WASM32_MAX_BYTES, 'single-buffer maxCap stays <= 3.8 GiB');
+      assert.equal(lMax.backTotalBytes, lMax.totalBytes);
+
+      const mSmall = allocRockPoolMemory(250_000);
+      assert.ok(mSmall && mSmall.epochBackOffsets !== null, '250k pool supports double-buffering');
+    }
+
+    // 4) Dense CPU HUD DOM flush throttling (<= 15 Hz at N >= 100k, immediate on critical events)
+    {
+      let fakeNow = 1000;
+      const nowFn = () => fakeNow;
+      const e = new YaacEngine(assets, { instantTransitions: true });
+      const { YaacUI } = await import('../src/ui.js');
+      let scoreWrites = 0;
+      let waveWrites = 0;
+      let msgWrites = 0;
+      let domFlushes = 0;
+
+      const makeCounterEl = (onWrite) => {
+        let val = '';
+        return {
+          style: {},
+          setAttribute() {},
+          get textContent() { return val; },
+          set textContent(v) { val = String(v); onWrite(); },
+        };
+      };
+      const fakeUi = Object.create(YaacUI.prototype);
+      fakeUi.engine = e;
+      fakeUi._now = nowFn;
+      fakeUi._lastDenseHudMs = -Infinity;
+      fakeUi._hudCache = { score: null, ships: null, wave: null, eng: null, wpn: null, shl: null, msg: null, caption: null, state: null };
+      fakeUi.captionEl = makeCounterEl(() => {});
+      fakeUi.scorePanel = makeCounterEl(() => { scoreWrites++; });
+      fakeUi.shipsPanel = makeCounterEl(() => {});
+      fakeUi.wavePanel = makeCounterEl(() => { waveWrites++; });
+      fakeUi.messagePanel = makeCounterEl(() => { msgWrites++; });
+      fakeUi.enginesFill = { style: {} };
+      fakeUi.weaponsFill = { style: {} };
+      fakeUi.shieldsFill = { style: {} };
+      fakeUi.enginesGauge = { setAttribute() {} };
+      fakeUi.weaponsGauge = { setAttribute() {} };
+      fakeUi.shieldsGauge = { setAttribute() {} };
+      const origDoc = globalThis.document;
+      globalThis.document = { title: '' };
+
+      try {
+        const sc = createUnboundedScoreController({
+          engine: e,
+          ui: fakeUi,
+          storage: null,
+          now: nowFn,
+          onChange: () => { domFlushes++; },
+        });
+        const easyCtrl = createEasyController({
+          engine: e,
+          ui: fakeUi,
+          settings: { ...EASY_DEFAULT_SETTINGS, gpuWgsl: false },
+          storage: null,
+        });
+
+        // Start dense Wave 50,000 (125,015 rocks >= 100,000) -> immediate flush
+        sc.startAtWave(50_000);
+        const baseFlushes = domFlushes;
+        const baseScoreWrites = scoreWrites;
+
+        // 20 ticks at 60 Hz (16.7 ms/tick = 334 ms total): HUD flushes must be throttled to <= 15 Hz (<= 6 flushes)
+        for (let t = 0; t < 20; t++) {
+          fakeNow += 16.7;
+          e.addScore(25);
+          e.stepTick();
+          fakeUi.syncHud(false);
+        }
+        const playingFlushes = domFlushes - baseFlushes;
+        const playingScoreWrites = scoreWrites - baseScoreWrites;
+        assert.ok(playingFlushes <= 6, `SCORE+ flushes throttled to <= 15 Hz (got ${playingFlushes} over 334ms)`);
+        assert.ok(playingScoreWrites <= 6, `YaacUI.syncHud throttled to <= 15 Hz (got ${playingScoreWrites} over 334ms)`);
+
+        // Immediate 0-delay flushes (with fakeNow unchanged!) on critical events:
+        // (a) Score zero
+        const beforeZero = domFlushes;
+        e.setScore(0);
+        assert.ok(domFlushes > beforeZero, 'score=0 flushes SCORE+ immediately');
+
+        // (b) Pause & Resume
+        const beforePause = domFlushes;
+        const beforePauseMsg = msgWrites;
+        e.pauseGame();
+        fakeUi.syncHud(false);
+        assert.ok(domFlushes > beforePause, 'pause flushes SCORE+ immediately');
+        assert.ok(msgWrites > beforePauseMsg, 'pause flushes YaacUI message immediately');
+        e.resumeGame();
+
+        // (c) EASY toggle (ui.syncHud(true))
+        const beforeEasy = scoreWrites;
+        e.addScore(100);
+        easyCtrl.toggle();
+        assert.ok(scoreWrites > beforeEasy, 'EASY toggle flushes YaacUI immediately via syncHud(true)');
+
+        // (d) Wave change
+        const beforeWave = domFlushes;
+        const beforeWaveHud = waveWrites;
+        e.wave++;
+        e._initWave(e.wave);
+        fakeUi.syncHud(false);
+        assert.ok(domFlushes > beforeWave, 'wave change flushes SCORE+ immediately');
+        assert.ok(waveWrites > beforeWaveHud, 'wave change flushes YaacUI immediately');
+
+        // (e) Game Over
+        const beforeGo = domFlushes;
+        e._beginGameOver();
+        assert.ok(domFlushes > beforeGo, 'game over flushes SCORE+ immediately');
+
+        // (f) Below 100k threshold (Wave 1 = 3 rocks) remains completely unthrottled
+        sc.startAtWave(1);
+        const w1Base = domFlushes;
+        for (let t = 0; t < 10; t++) {
+          fakeNow += 5;
+          e.stepTick();
+        }
+        assert.equal(domFlushes - w1Base, 10, 'Wave 1 (< 100k rocks) flushes every tick unthrottled');
+
+        easyCtrl.destroy();
+        sc.destroy();
+      } finally {
+        globalThis.document = origDoc;
+      }
+    }
+  } finally {
+    setWasmSimdEnabled(prevSimd);
+  }
 });

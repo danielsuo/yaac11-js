@@ -154,69 +154,13 @@ export class RockPool {
       this._wasmOffsets = wasmBacking.offsets;
       this._wasmScratchOffsets = wasmBacking.scratchOffsets;
       this._wasmEpochOffsets = wasmBacking.epochOffsets;
+      this._wasmEpochBackOffsets = wasmBacking.epochBackOffsets || null;
+      this._wasmBackTotalBytes = wasmBacking.backTotalBytes || wasmBacking.totalBytes;
+      this._wasmCap = cap;
+      this._wasmEpochBackDisabled = false;
+      this._wasmEpochBack = null;
       this.isDenseF32 = Boolean(wasmBacking.isDenseF32);
-      const buf = wasmBacking.memory.buffer;
-      const CoordArray = this.isDenseF32 ? Float32Array : Float64Array;
-      this.x = new CoordArray(buf, wasmBacking.offsets.x, cap);
-      this.y = new CoordArray(buf, wasmBacking.offsets.y, cap);
-      this.vx = new CoordArray(buf, wasmBacking.offsets.vx, cap);
-      this.vy = new CoordArray(buf, wasmBacking.offsets.vy, cap);
-      this.packed = new Int32Array(buf, wasmBacking.offsets.packed, cap);
-      if (wasmBacking.scratchOffsets) {
-        const s = wasmBacking.scratchOffsets;
-        this._wasmScratch = {
-          m8Lo: new Uint32Array(buf, s.m8Lo, 4096),
-          m8Hi: new Uint32Array(buf, s.m8Hi, 4096),
-          t8or0: new Uint32Array(buf, s.t8or0, 512),
-          t8or1: new Uint32Array(buf, s.t8or1, 512),
-          seen: new Uint32Array(buf, s.seen, 131072),
-          visOut: new Int32Array(buf, s.visOut, 2048),
-          visPackedOut: new Int32Array(buf, s.visPackedOut, 2048),
-          visMeta: new Int32Array(buf, s.visMeta, 16),
-          activeMask: new Uint32Array(buf, s.activeMask, 32),
-          gridPairs: new Int32Array(buf, s.gridPairs, WASM_GRID_PAIR_CAP * 2),
-          fbIndices: new Uint8Array(buf, s.fbIndices, 500 * 400),
-          atlasPixels: new Uint8Array(buf, s.atlasPixels, 4 * 32 * 64 * 64),
-          atlasRowMasksU32: new Uint32Array(buf, s.atlasRowMasks, 4 * 32 * 64 * 2),
-          atlasRowMasks32U32: new Uint32Array(buf, s.atlasRowMasks + 65536, 2 * 32 * 64),
-          hitsOut: new Int32Array(
-            buf,
-            s.hitsOut,
-            cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384
-          ),
-          rasterMetaI32: new Int32Array(buf, s.rasterMeta, 64),
-          rasterMetaF64: new Float64Array(buf, s.rasterMeta, 32),
-          queryMetaI32: new Int32Array(buf, s.queryMeta, 32),
-          queryMetaF64: new Float64Array(buf, s.queryMeta, 16),
-          tileSeen: new BigUint64Array(buf, s.tileSeen, 512),
-          _tile32SeenGen: 0,
-          _tile32TileIter: 0,
-          cachedRockSet: null,
-          initFb: null,
-        };
-      } else {
-        this._wasmScratch = null;
-      }
-      if (wasmBacking.epochOffsets) {
-        const e = wasmBacking.epochOffsets;
-        const hotWords = (cap + 31) >>> 5;
-        this._wasmEpoch = {
-          bucketRockIdx: new Int32Array(buf, e.bucketRockIdx, cap),
-          bucketProxy: e.bucketProxy ? new Uint32Array(buf, e.bucketProxy, cap * 4) : null,
-          hotBits: new Uint32Array(buf, e.hotBits, hotWords),
-          slabCount: new Int32Array(buf, e.slabCount, TILE32_SLAB_CELLS),
-          slabStart: new Int32Array(buf, e.slabStart, TILE32_SLAB_CELLS + 1),
-          nonEmptyMask: new Uint32Array(buf, e.nonEmptyMask, TILE32_MASK_WORDS),
-          cellSlabMask: new Uint32Array(buf, e.cellSlabMask, TILE32_CELLS),
-          hotListOut: new Int32Array(buf, e.hotListOut, TILE32_HOT_CAP),
-          hotInEpoch: new Int32Array(buf, e.hotInEpoch, TILE32_HOT_CAP),
-          cellBounds: new Float32Array(buf, e.cellBounds, TILE32_CELLS * 9),
-          epochMetaI32: new Int32Array(buf, e.epochMeta, 32),
-          epochMetaF64: new Float64Array(buf, e.epochMeta, 16),
-        };
-      } else {
-        this._wasmEpoch = null;
-      }
+      this._bindWasmViews(cap, false);
       return;
     }
     this._wasmMemory = null;
@@ -226,12 +170,112 @@ export class RockPool {
     this._wasmScratch = null;
     this._wasmEpochOffsets = null;
     this._wasmEpoch = null;
+    this._wasmEpochBackOffsets = null;
+    this._wasmEpochBack = null;
+    this._wasmBackTotalBytes = 0;
+    this._wasmCap = cap;
+    this._wasmEpochBackDisabled = true;
     this.isDenseF32 = false;
     this.x = new Float64Array(cap);
     this.y = new Float64Array(cap);
     this.vx = new Float64Array(cap);
     this.vy = new Float64Array(cap);
     this.packed = new Int32Array(cap);
+  }
+
+  _bindWasmViews(cap, bindBack = Boolean(this._wasmEpochBack)) {
+    const buf = this._wasmMemory.buffer;
+    const o = this._wasmOffsets;
+    const CoordArray = this.isDenseF32 ? Float32Array : Float64Array;
+    this.x = new CoordArray(buf, o.x, cap);
+    this.y = new CoordArray(buf, o.y, cap);
+    this.vx = new CoordArray(buf, o.vx, cap);
+    this.vy = new CoordArray(buf, o.vy, cap);
+    this.packed = new Int32Array(buf, o.packed, cap);
+    if (this._wasmScratchOffsets) {
+      const s = this._wasmScratchOffsets;
+      const prev = this._wasmScratch;
+      this._wasmScratch = {
+        m8Lo: new Uint32Array(buf, s.m8Lo, 4096),
+        m8Hi: new Uint32Array(buf, s.m8Hi, 4096),
+        t8or0: new Uint32Array(buf, s.t8or0, 512),
+        t8or1: new Uint32Array(buf, s.t8or1, 512),
+        seen: new Uint32Array(buf, s.seen, 131072),
+        visOut: new Int32Array(buf, s.visOut, 2048),
+        visPackedOut: new Int32Array(buf, s.visPackedOut, 2048),
+        visMeta: new Int32Array(buf, s.visMeta, 16),
+        activeMask: new Uint32Array(buf, s.activeMask, 32),
+        gridPairs: new Int32Array(buf, s.gridPairs, WASM_GRID_PAIR_CAP * 2),
+        fbIndices: new Uint8Array(buf, s.fbIndices, 500 * 400),
+        atlasPixels: new Uint8Array(buf, s.atlasPixels, 4 * 32 * 64 * 64),
+        atlasRowMasksU32: new Uint32Array(buf, s.atlasRowMasks, 4 * 32 * 64 * 2),
+        atlasRowMasks32U32: new Uint32Array(buf, s.atlasRowMasks + 65536, 2 * 32 * 64),
+        hitsOut: new Int32Array(
+          buf,
+          s.hitsOut,
+          cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384
+        ),
+        rasterMetaI32: new Int32Array(buf, s.rasterMeta, 64),
+        rasterMetaF64: new Float64Array(buf, s.rasterMeta, 32),
+        queryMetaI32: new Int32Array(buf, s.queryMeta, 32),
+        queryMetaF64: new Float64Array(buf, s.queryMeta, 16),
+        tileSeen: new BigUint64Array(buf, s.tileSeen, 512),
+        _tile32SeenGen: prev ? prev._tile32SeenGen : 0,
+        _tile32TileIter: prev ? prev._tile32TileIter : 0,
+        cachedRockSet: prev ? prev.cachedRockSet : null,
+        initFb: prev ? prev.initFb : null,
+      };
+    } else {
+      this._wasmScratch = null;
+    }
+    const makeEpochViews = (e) => {
+      if (!e) return null;
+      const hotWords = (cap + 31) >>> 5;
+      return {
+        bucketRockIdx: new Int32Array(buf, e.bucketRockIdx, cap),
+        bucketProxy: e.bucketProxy ? new Uint32Array(buf, e.bucketProxy, cap * 4) : null,
+        hotBits: new Uint32Array(buf, e.hotBits, hotWords),
+        slabCount: new Int32Array(buf, e.slabCount, TILE32_SLAB_CELLS),
+        slabStart: new Int32Array(buf, e.slabStart, TILE32_SLAB_CELLS + 1),
+        nonEmptyMask: new Uint32Array(buf, e.nonEmptyMask, TILE32_MASK_WORDS),
+        cellSlabMask: new Uint32Array(buf, e.cellSlabMask, TILE32_CELLS),
+        hotListOut: new Int32Array(buf, e.hotListOut, TILE32_HOT_CAP),
+        hotInEpoch: new Int32Array(buf, e.hotInEpoch, TILE32_HOT_CAP),
+        cellBounds: new Float32Array(buf, e.cellBounds, TILE32_CELLS * 9),
+        epochMetaI32: new Int32Array(buf, e.epochMeta, 32),
+        epochMetaF64: new Float64Array(buf, e.epochMeta, 16),
+      };
+    };
+    this._wasmEpoch = makeEpochViews(this._wasmEpochOffsets);
+    this._wasmEpochBack = bindBack ? makeEpochViews(this._wasmEpochBackOffsets) : null;
+  }
+
+  ensureEpochBackBuffer() {
+    if (this._wasmEpochBack) return true;
+    if (this._wasmEpochBackDisabled || !this._wasmMemory || !this._wasmEpochBackOffsets) return false;
+    const targetPages = Math.max(1, Math.ceil(this._wasmBackTotalBytes / 65536));
+    const curPages = this._wasmMemory.buffer.byteLength >>> 16;
+    if (targetPages > curPages) {
+      try {
+        this._wasmMemory.grow(targetPages - curPages);
+      } catch {
+        this._wasmEpochBackDisabled = true;
+        return false;
+      }
+    }
+    this._bindWasmViews(this._wasmCap, true);
+    return Boolean(this._wasmEpochBack);
+  }
+
+  swapWasmEpochBuffers() {
+    if (!this._wasmEpochBack || !this._wasmEpochBackOffsets) return false;
+    const tmpE = this._wasmEpoch;
+    const tmpO = this._wasmEpochOffsets;
+    this._wasmEpoch = this._wasmEpochBack;
+    this._wasmEpochOffsets = this._wasmEpochBackOffsets;
+    this._wasmEpochBack = tmpE;
+    this._wasmEpochBackOffsets = tmpO;
+    return true;
   }
 
   _reallocate(newCap) {

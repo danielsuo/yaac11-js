@@ -1021,6 +1021,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
   const origApplyBonusPickup = typeof engine?.applyBonusPickup === 'function'
     ? engine.applyBonusPickup.bind(engine)
     : null;
+  const origSetState = typeof engine?._setState === 'function' ? engine._setState.bind(engine) : null;
 
   const getEarnedScore = () => {
     const base = toNonNegativeBigInt(counters.startBaselineScore);
@@ -1094,8 +1095,42 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     },
   });
 
-  const emit = (force = false) => {
+  const DENSE_HUD_THROTTLE_THRESHOLD = 100_000;
+  const DENSE_HUD_FLUSH_INTERVAL_MS = 67;
+  let lastHudFlushMs = -Infinity;
+  let lastEmitWave = engine?.wave;
+  let lastEmitScore = score;
+  let lastEmitState = engine?.state;
+
+  const emit = (force = false, { allowThrottle = false } = {}) => {
     if (!force && stepDepth > 0) return;
+    const rockCount = engine?._rockPool
+      ? engine._rockPool.length
+      : (isRockListLike(engine?.rocks) ? engine.rocks.length : 0);
+    const isDenseCpu = rockCount >= DENSE_HUD_THROTTLE_THRESHOLD && !engine?._gpuEasyBridge?.isActive?.();
+    const curState = engine?.state;
+    const curWave = engine?.wave;
+    const critical =
+      curWave !== lastEmitWave ||
+      (score === 0n && lastEmitScore !== 0n) ||
+      curState !== lastEmitState ||
+      curState !== GameState.PLAYING;
+    const tNow = Number(getNow());
+    if (
+      allowThrottle &&
+      !force &&
+      isDenseCpu &&
+      !critical &&
+      lastHudFlushMs >= 0 &&
+      Number.isFinite(tNow) &&
+      (tNow - lastHudFlushMs) < DENSE_HUD_FLUSH_INTERVAL_MS
+    ) {
+      return;
+    }
+    if (Number.isFinite(tNow)) lastHudFlushMs = tNow;
+    lastEmitWave = curWave;
+    lastEmitScore = score;
+    lastEmitState = curState;
     if (typeof onChange === 'function') {
       const wantFull = typeof shouldBuildDetailedStats === 'function' ? Boolean(shouldBuildDetailedStats()) : true;
       onChange(score, score > STOCK_MAX_SCORE, wantFull ? getStats() : getCompactStats());
@@ -1145,7 +1180,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         updateBestIfNeeded();
       }
       const res = origAddScore(points);
-      emit();
+      emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1339,7 +1374,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       } finally {
         stepDepth--;
       }
-      emit(true);
+      emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1366,7 +1401,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     engine.renderPlayfield = function wrappedRenderPlayfield(...args) {
       const res = origRenderPlayfield(...args);
       recordFpsSample();
-      if (stepDepth === 0) emit();
+      if (stepDepth === 0) emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1400,7 +1435,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         rocksLeftDirty = true;
       }
       if (lenAfter > counters.peakRocks) counters.peakRocks = lenAfter;
-      if (stepDepth === 0) emit();
+      if (stepDepth === 0) emit(false, { allowThrottle: true });
       return rock;
     };
   }
@@ -1437,9 +1472,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         } else {
           counters.combat.shieldRamKills++;
         }
-        if (stepDepth === 0) emit();
+        if (stepDepth === 0) emit(false, { allowThrottle: true });
       } else if (wasAlive && rock && rock.dead) {
-        if (stepDepth === 0) emit();
+        if (stepDepth === 0) emit(false, { allowThrottle: true });
       }
       return res;
     };
@@ -1496,9 +1531,9 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           counters.rocks.total += killed;
         }
         counters.combat.shieldRamKills += killed;
-        if (stepDepth === 0) emit();
+        if (stepDepth === 0) emit(false, { allowThrottle: true });
       } else if (killed > 0 && stepDepth === 0) {
-        emit();
+        emit(false, { allowThrottle: true });
       }
       return killed;
     };
@@ -1508,7 +1543,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     engine._spawnPlayerBullet = function wrappedSpawnPlayerBullet(...args) {
       const res = origSpawnPlayerBullet(...args);
       counters.combat.bulletsFired++;
-      emit();
+      emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1522,7 +1557,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         counters.combat.bulletsHit += deltaHits;
       }
       syncRocksLen();
-      emit();
+      emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1545,7 +1580,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           ramKilledAliens.add(a);
         }
       }
-      emit();
+      emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1568,7 +1603,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           counters.combat.bulletKills++;
         }
       }
-      if (pendingDead.length > 0) emit();
+      if (pendingDead.length > 0) emit(false, { allowThrottle: true });
       return res;
     };
   }
@@ -1581,8 +1616,19 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       else if (bonusKind === BonusKind.WEAPON) counters.bonuses.weapon++;
       else if (bonusKind === BonusKind.SHIELD) counters.bonuses.shield++;
       if (label === 'Extra Ship!') counters.bonuses.extraShip++;
-      emit();
+      emit(false, { allowThrottle: true });
       return label;
+    };
+  }
+
+  if (origSetState) {
+    engine._setState = function wrappedSetState(nextState, ...args) {
+      const prevState = engine.state;
+      const res = origSetState(nextState, ...args);
+      if (stepDepth === 0 && engine.state !== prevState) {
+        emit(true);
+      }
+      return res;
     };
   }
 
@@ -1637,7 +1683,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       },
       onGpuFrameRendered() {
         recordFpsSample();
-        emit();
+        emit(false, { allowThrottle: true });
       },
     });
   }
@@ -1668,6 +1714,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     if (origUpdateAliens) engine._updateAliens = origUpdateAliens;
     if (origUpdateShip) engine._updateShip = origUpdateShip;
     if (origApplyBonusPickup) engine.applyBonusPickup = origApplyBonusPickup;
+    if (origSetState) engine._setState = origSetState;
   };
 
   const startAtWave = (waveNum) => {

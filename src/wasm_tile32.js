@@ -519,20 +519,65 @@ function buildCircleHitBody() {
 }
 
 // Exported 0 (fnBase + 3): buildEpochTile32Wasm(pPtr, xPtr, yPtr, vxPtr, vyPtr, n, hotListCap, metaPtr) -> hotCount
-// metaPtr: i32[0..8]=unused, bucketPtr, hotBitsPtr, slabCountPtr, slabStartPtr, hotOutPtr, nonEmptyMaskPtr, overflowFlag, hasHotOut
-//          i32[20]=isDenseF32
-//          f64[5..8]=maxSpeed(in), obsMaxVx(out), obsMaxVy(out), maxHalf(out)
-function buildEpochTile32Body() {
-  // Locals 8..25 (18 i32), 26..35 (10 f64), 36 (1 i32: isDenseF32)
+// metaPtr: i32[0..8]=mode, bucketPtr, hotBitsPtr, slabCountPtr, slabStartPtr, hotOutPtr, nonEmptyMaskPtr, overflowFlag, hasHotOut
+//          i32[9]=cellBoundsPtr, i32[18]=bpPtr, i32[19]=cellSlabMaskPtr, i32[20]=isDenseF32
+//          i32[21]=startIdx, i32[22]=endIdx, i32[23]=buildDt, i32[24]=frontHotBitsPtr, i32[25]=hotCount(in/out), i32[26]=hasHot(in/out)
+//          f64[5..8]=maxSpeed(in), obsMaxVx(in/out), obsMaxVy(in/out), maxHalf(in/out)
+// mode: 0 = full synchronous build (ignores startIdx/endIdx/buildDt/frontHotBitsPtr)
+//       1 = incremental init + Pass 1 [startIdx..endIdx)
+//       2 = incremental Pass 1 continuation [startIdx..endIdx)
+//       3 = incremental prefix sum + Pass 2 [startIdx..endIdx)
+//       4 = incremental Pass 2 continuation [startIdx..endIdx)
+function emitPredictPosAtDt(dtLoc, isF32Loc, xLoc, yLoc, vxLoc, vyLoc, halfLoc, f32xLoc, f32yLoc, f32dtLoc, f32hLoc) {
   return [
-    3,
+    ...lg(dtLoc), ...ic(0), 0x4a, // buildDt > 0
+    0x04, 0x40,
+      ...lg(isF32Loc), ...ic(0), 0x47,
+      0x04, 0x40,
+        // f32 exact match to stepOneEpochScalarF32
+        ...lg(dtLoc), 0xb2, ...ls(f32dtLoc),
+        ...lg(halfLoc), 0xb6, ...fc32(2.0), 0x94, ...ls(f32hLoc),
+        ...lg(xLoc), 0xb6, ...lg(vxLoc), 0xb6, ...lg(f32dtLoc), 0x94, 0x92, ...ls(f32xLoc),
+        ...lg(f32xLoc), ...lg(f32xLoc), ...fc32(0.5), 0x92, ...fc32(500.0), 0x95, 0x8e, ...fc32(500.0), 0x94, 0x93, 0xbb, ...ls(xLoc),
+        ...lg(yLoc), 0xb6, ...lg(vyLoc), 0xb6, ...lg(f32dtLoc), 0x94, 0x93, ...ls(f32yLoc),
+        ...lg(f32yLoc), ...lg(f32yLoc), ...lg(f32hLoc), 0x93, ...fc32(0.5), 0x92, ...fc32(400.0), 0x95, 0x8e, ...fc32(400.0), 0x94, 0x93, 0xbb, ...ls(yLoc),
+      0x05,
+        // f64 exact match to stepOneEpochScalar
+        ...lg(xLoc), ...lg(vxLoc), ...lg(dtLoc), 0xb7, 0xa2, 0xa0, ...ls(xLoc),
+        ...lg(xLoc), ...lg(xLoc), ...fc(0.5), 0xa0, ...fc(500.0), 0xa3, 0x9c, ...fc(500.0), 0xa2, 0xa1, ...ls(xLoc),
+        ...lg(yLoc), ...lg(vyLoc), ...lg(dtLoc), 0xb7, 0xa2, 0xa1, ...ls(yLoc),
+        ...lg(yLoc), ...lg(yLoc), ...lg(halfLoc), ...lg(halfLoc), 0xa0, 0xa1, ...fc(0.5), 0xa0, ...fc(400.0), 0xa3, 0x9c, ...fc(400.0), 0xa2, 0xa1, ...ls(yLoc),
+      0x0b,
+    0x0b,
+  ];
+}
+
+function emitInitSlabFromStart(startIdxLoc, nLoc, slabLoc, slabAccLoc) {
+  return [
+    ...lg(startIdxLoc), ...ic(0), 0x4c, ...lg(nLoc), ...ic(0), 0x4c, 0x72,
+    0x04, 0x40,
+      ...ic(0), ...ls(slabLoc), ...ic(0), ...ls(slabAccLoc),
+    0x05,
+      ...lg(startIdxLoc), 0xad, 0x42, 0x20, 0x7e, ...lg(nLoc), 0xad, 0x80, 0xa7, ...ls(slabLoc),
+      ...lg(startIdxLoc), 0xad, 0x42, 0x20, 0x7e, ...lg(nLoc), 0xad, 0x82, 0xa7, ...ls(slabAccLoc),
+    0x0b,
+  ];
+}
+
+function buildEpochTile32Body() {
+  // Locals 8..25 (18 i32), 26..35 (10 f64), 36..41 (6 i32), 42..45 (4 f32)
+  return [
+    4,
     18, 0x7f,
     10, 0x7c,
-    1, 0x7f,
+    6, 0x7f,
+    4, 0x7d,
     // 8=i, 9=bpPtr, 10=bucketPtr, 11=hotBitsPtr, 12=slabCountPtr, 13=slabStartPtr, 14=hotOutPtr, 15=nonEmptyPtr
     // 16=p, 17=bitWords/off, 18=slab, 19=slabAcc, 20=gx, 21=gy, 22=cell/dst, 23=scell, 24=hotCount, 25=hasHot
     // 26=maxSpeed, 27=negMaxSpeed, 28=obsMaxVx, 29=obsMaxVy, 30=maxHalf, 31=vx, 32=vy, 33=half, 34=x, 35=y
-    // 36=isDenseF32
+    // 36=isDenseF32, 37=mode, 38=startIdx, 39=endIdx, 40=buildDt, 41=frontHotBitsPtr
+    // 42=f32x, 43=f32y, 44=f32dt, 45=f32h
+    ...lg(7), 0x28, 0x02, 0x00, ...ls(37), // mode (metaPtr[0] = 0x00)
     ...lg(7), 0x28, 0x02, 0x48, ...ls(9), // bpPtr (metaPtr[18] = 0x48)
     ...lg(7), 0x28, 0x02, 0x50, ...ls(36), // isDenseF32 (metaPtr[20] = 0x50)
     ...lg(7), 0x28, 0x02, 0x04, ...ls(10),
@@ -541,172 +586,250 @@ function buildEpochTile32Body() {
     ...lg(7), 0x28, 0x02, 0x10, ...ls(13),
     ...lg(7), 0x28, 0x02, 0x14, ...ls(14),
     ...lg(7), 0x28, 0x02, 0x18, ...ls(15),
-    ...lg(7), ...ic(0), 0x36, 0x02, 0x1c, // overflow = 0
-    ...lg(7), ...ic(0), 0x36, 0x02, 0x20, // hasHot = 0
     ...lg(7), 0x2b, 0x03, 0x28, ...lt(26), 0x9a, ...ls(27),
-    ...fc(0), ...ls(28), ...fc(0), ...ls(29), ...fc(0), ...ls(30),
     ...lg(5), ...ic(31), 0x6a, ...ic(5), 0x76, ...ls(17),
-    // Zero hotBits, slabCount[0..25599], nonEmptyMask[0..24]
-    ...ic(0), ...ls(8),
-    0x02, 0x40, 0x03, 0x40,
-      ...lg(8), ...lg(17), 0x4e, 0x0d, 1,
-      ...lg(11), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
-      ...lg(8), ...ic(1), 0x6a, ...ls(8), 0x0c, 0,
-    0x0b, 0x0b,
-    ...ic(0), ...ls(8),
-    0x03, 0x40,
-      ...lg(12), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
-      ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_SLAB_CELLS), 0x48, 0x0d, 0,
-    0x0b,
-    ...ic(0), ...ls(8),
-    0x03, 0x40,
-      ...lg(15), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
-      ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(25), 0x48, 0x0d, 0,
-    0x0b,
-    // Zero cellSlabMask[0..799] if metaPtr[19] (0x4c) != 0
-    ...lg(7), 0x28, 0x02, 0x4c, ...lt(20), ...ic(0), 0x47,
+    ...lg(37), ...ic(0), 0x46,
     0x04, 0x40,
+      ...ic(0), ...ls(38),
+      ...lg(5), ...ls(39),
+      ...ic(0), ...ls(40),
+      ...ic(0), ...ls(41),
+    0x05,
+      ...lg(7), 0x28, 0x02, 0x54, ...ls(38), // startIdx (metaPtr[21] = 0x54)
+      ...lg(7), 0x28, 0x02, 0x58, ...ls(39), // endIdx (metaPtr[22] = 0x58)
+      ...lg(7), 0x28, 0x02, 0x5c, ...ls(40), // buildDt (metaPtr[23] = 0x5c)
+      ...lg(7), 0x28, 0x02, 0x60, ...ls(41), // frontHotBitsPtr (metaPtr[24] = 0x60)
+      ...ic(0), ...lg(38), ...lg(38), ...ic(0), 0x48, 0x1b, ...ls(38),
+      ...lg(5), ...lg(38), ...lg(38), ...lg(5), 0x4a, 0x1b, ...ls(38),
+      ...lg(38), ...lg(39), ...lg(39), ...lg(38), 0x48, 0x1b, ...ls(39),
+      ...lg(5), ...lg(39), ...lg(39), ...lg(5), 0x4a, 0x1b, ...ls(39),
+    0x0b,
+    // Mode <= 1: zero & init epoch accumulators
+    ...lg(37), ...ic(1), 0x4c,
+    0x04, 0x40,
+      ...lg(7), ...ic(0), 0x36, 0x02, 0x1c, // overflow = 0
+      ...lg(7), ...ic(0), 0x36, 0x02, 0x20, // hasHot = 0
+      ...lg(7), ...ic(0), 0x36, 0x02, 0x64, // hotCount = 0
+      ...lg(7), ...ic(0), 0x36, 0x02, 0x68, // hasHot = 0
+      ...fc(0), ...ls(28), ...fc(0), ...ls(29), ...fc(0), ...ls(30),
+      ...ic(0), ...ls(24), ...ic(0), ...ls(25),
+      // Zero hotBits, slabCount[0..25599], nonEmptyMask[0..24]
+      ...ic(0), ...ls(8),
+      0x02, 0x40, 0x03, 0x40,
+        ...lg(8), ...lg(17), 0x4e, 0x0d, 1,
+        ...lg(11), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+        ...lg(8), ...ic(1), 0x6a, ...ls(8), 0x0c, 0,
+      0x0b, 0x0b,
       ...ic(0), ...ls(8),
       0x03, 0x40,
-        ...lg(20), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
-        ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
+        ...lg(12), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+        ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_SLAB_CELLS), 0x48, 0x0d, 0,
       0x0b,
-    0x0b,
-    // Init cellBounds[0..799] (9 x f32 per cell) if metaPtr[9] != 0
-    ...lg(7), 0x28, 0x02, 0x24, ...lt(20), ...ic(0), 0x47,
-    0x04, 0x40,
       ...ic(0), ...ls(8),
       0x03, 0x40,
-        ...lg(20), ...lg(8), ...ic(36), 0x6c, 0x6a, ...lt(21),
-        ...fc32(1e9), 0x38, 0x02, 0x00,
-        ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x04,
-        ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x08,
-        ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x0c,
-        ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x10,
-        ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x14,
-        ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x18,
-        ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x1c,
-        ...lg(21), ...fc32(0), 0x38, 0x02, 0x20,
-        ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
+        ...lg(15), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+        ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(25), 0x48, 0x0d, 0,
       0x0b,
-    0x0b,
-    // Pass 1: count & bin
-    ...ic(0), ...ls(8), ...ic(0), ...ls(18), ...ic(0), ...ls(19), ...ic(0), ...ls(24), ...ic(0), ...ls(25),
-    0x02, 0x40,
-    0x03, 0x40,
-      ...lg(8), ...lg(5), 0x4e, 0x0d, 1,
-      ...lg(0), ...lg(8), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(16),
-      ...ic(0), 0x48,
+      // Zero cellSlabMask[0..799] if metaPtr[19] (0x4c) != 0
+      ...lg(7), 0x28, 0x02, 0x4c, ...lt(20), ...ic(0), 0x47,
       0x04, 0x40,
-        // dead: set hotBit
-        ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(20),
-        ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
-        0x36, 0x02, 0x00,
-      0x05,
-        ...lg(36), ...ic(0), 0x47,
-        0x04, 0x40,
-          ...lg(8), ...ic(2), 0x74, ...ls(17),
-          ...lg(3), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(31),
-          ...lg(4), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(32),
-          ...lg(1), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(34),
-          ...lg(2), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(35),
-        0x05,
-          ...lg(8), ...ic(3), 0x74, ...ls(17), // off8 in 17 (bitWords unused now)
-          ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(31), // vx
-          ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(32), // vy
-          ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(34), // x
-          ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(35), // y
+        ...ic(0), ...ls(8),
+        0x03, 0x40,
+          ...lg(20), ...lg(8), ...ic(2), 0x74, 0x6a, ...ic(0), 0x36, 0x02, 0x00,
+          ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
         0x0b,
-        // if !(vx >= -maxSpeed && vx <= maxSpeed && vy >= -maxSpeed && vy <= maxSpeed && (bpPtr == 0 || (|vx| <= 7.99 && |vy| <= 7.99))) -> hot!
-        ...lg(31), ...lg(27), 0x66, ...lg(31), ...lg(26), 0x65, 0x71,
-        ...lg(32), ...lg(27), 0x66, ...lg(32), ...lg(26), 0x65, 0x71, 0x71,
-        ...lg(9), 0x45,
-        ...lg(31), ...fc(-7.99), 0x66, ...lg(31), ...fc(7.99), 0x65, 0x71,
-        ...lg(32), ...fc(-7.99), 0x66, ...lg(32), ...fc(7.99), 0x65, 0x71, 0x71,
-        0x72, 0x71, 0x45,
+      0x0b,
+      // Init cellBounds[0..799] (9 x f32 per cell) if metaPtr[9] != 0
+      ...lg(7), 0x28, 0x02, 0x24, ...lt(20), ...ic(0), 0x47,
+      0x04, 0x40,
+        ...ic(0), ...ls(8),
+        0x03, 0x40,
+          ...lg(20), ...lg(8), ...ic(36), 0x6c, 0x6a, ...lt(21),
+          ...fc32(1e9), 0x38, 0x02, 0x00,
+          ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x04,
+          ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x08,
+          ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x0c,
+          ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x10,
+          ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x14,
+          ...lg(21), ...fc32(1e9), 0x38, 0x02, 0x18,
+          ...lg(21), ...fc32(-1e9), 0x38, 0x02, 0x1c,
+          ...lg(21), ...fc32(0), 0x38, 0x02, 0x20,
+          ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_CELLS), 0x48, 0x0d, 0,
+        0x0b,
+      0x0b,
+    0x05,
+      // Mode == 2: restore Pass 1 accumulators
+      ...lg(37), ...ic(2), 0x46,
+      0x04, 0x40,
+        ...lg(7), 0x28, 0x02, 0x64, ...ls(24),
+        ...lg(7), 0x28, 0x02, 0x68, ...ls(25),
+        ...lg(7), 0x2b, 0x03, 0x30, ...ls(28),
+        ...lg(7), 0x2b, 0x03, 0x38, ...ls(29),
+        ...lg(7), 0x2b, 0x03, 0x40, ...ls(30),
+      0x0b,
+    0x0b,
+    // Pass 1 (mode <= 2): count & bin [startIdx..endIdx)
+    ...lg(37), ...ic(2), 0x4c,
+    0x04, 0x40,
+      ...lg(38), ...ls(8),
+      ...emitInitSlabFromStart(38, 5, 18, 19),
+      0x02, 0x40,
+      0x03, 0x40,
+        ...lg(8), ...lg(39), 0x4e, 0x0d, 1,
+        ...lg(0), ...lg(8), ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00, ...lt(16),
+        ...ic(0), 0x48,
         0x04, 0x40,
-          ...ic(1), ...ls(25),
+          // dead: set hotBit
           ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(20),
           ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
           0x36, 0x02, 0x00,
-          ...lg(24), ...lg(6), 0x48,
-          0x04, 0x40,
-            ...lg(14), ...lg(24), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
-            ...lg(24), ...ic(1), 0x6a, ...ls(24),
-          0x05,
-            ...lg(7), ...ic(1), 0x36, 0x02, 0x1c,
-          0x0b,
         0x05,
-          ...lg(28), ...lg(31), 0x99, 0xa5, ...ls(28),
-          ...lg(29), ...lg(32), 0x99, 0xa5, ...ls(29),
-          // half = [12, 16, 24, 32][sc]
-          ...ic(0x2018100c), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, ...lt(33),
-          ...lg(30), 0xa5, ...ls(30),
-          // gx = clamp((trunc_sat(x + half) >> 4), 0, 31); keep cx0=x+half in 34 for cellBounds
-          ...lg(34), ...lg(33), 0xa0, ...lt(34), 0xfc, 0x02, ...ic(4), 0x75, ...ls(20),
-          ...ic(0), ...lg(20), ...lg(20), ...ic(0), 0x48, 0x1b, ...ls(20),
-          ...ic(31), ...lg(20), ...lg(20), ...ic(31), 0x4a, 0x1b, ...ls(20),
-          // gy = clamp((trunc_sat(y - half) >> 4), 0, 24); keep cy0=y-half in 35 for cellBounds
-          ...lg(35), ...lg(33), 0xa1, ...lt(35), 0xfc, 0x02, ...ic(4), 0x75, ...ls(21),
-          ...ic(0), ...lg(21), ...lg(21), ...ic(0), 0x48, 0x1b, ...ls(21),
-          ...ic(24), ...lg(21), ...lg(21), ...ic(24), 0x4a, 0x1b, ...ls(21),
-          // cell = (gy << 5) + gx; nonEmptyMask[gy] |= (1 << gx)
-          ...lg(21), ...ic(5), 0x74, ...lg(20), 0x6a, ...ls(22),
-          ...lg(15), ...lg(21), ...ic(2), 0x74, 0x6a, ...lt(23),
-          ...lg(23), 0x28, 0x02, 0x00, ...ic(1), ...lg(20), 0x74, 0x72, 0x36, 0x02, 0x00,
-          // Update cellBounds[cell * 36]
-          ...lg(7), 0x28, 0x02, 0x24, ...lt(23), ...ic(0), 0x47,
-          0x04, 0x40,
-            ...lg(23), ...lg(22), ...ic(36), 0x6c, 0x6a, ...ls(23),
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x00, ...lg(34), 0xb6, 0x96, 0x38, 0x02, 0x00,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x04, ...lg(34), 0xb6, 0x97, 0x38, 0x02, 0x04,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x08, ...lg(35), 0xb6, 0x96, 0x38, 0x02, 0x08,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x0c, ...lg(35), 0xb6, 0x97, 0x38, 0x02, 0x0c,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x10, ...lg(31), 0xb6, 0x96, 0x38, 0x02, 0x10,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x14, ...lg(31), 0xb6, 0x97, 0x38, 0x02, 0x14,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x18, ...lg(32), 0xb6, 0x96, 0x38, 0x02, 0x18,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x1c, ...lg(32), 0xb6, 0x97, 0x38, 0x02, 0x1c,
-            ...lg(23), ...lg(23), 0x2a, 0x02, 0x20, ...ic(0x1c150e0b), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, 0xb6, 0x97, 0x38, 0x02, 0x20,
+          // Check frontHotBitsPtr != 0 && (frontHotBits[i>>>5] & (1<<(i&31))) != 0
+          ...lg(41), ...ic(0), 0x47,
+          0x04, 0x7f,
+            ...lg(41), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
+            ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x71, ...ic(0), 0x47,
+          0x05,
+            ...ic(0),
           0x0b,
-          // scell = slab * 800 + cell; slabCount[scell]++ (no subCellOf write!)
-          ...lg(18), ...ic(TILE32_CELLS), 0x6c, ...lg(22), 0x6a, ...ls(23),
-          ...lg(12), ...lg(23), ...ic(2), 0x74, 0x6a, ...lt(20),
-          0x28, 0x02, 0x00, ...ls(21), // oldCnt in 21
-          ...lg(20), ...lg(21), ...ic(1), 0x6a, 0x36, 0x02, 0x00,
-          ...lg(21), 0x45,
-          ...lg(7), 0x28, 0x02, 0x4c, ...lt(20), ...ic(0), 0x47, 0x71,
           0x04, 0x40,
-            ...lg(20), ...lg(22), ...ic(2), 0x74, 0x6a, ...lt(20),
-            ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(18), 0x74, 0x72,
+            // live hot in front epoch -> keep hot in back epoch & push to hotListOut
+            ...ic(1), ...ls(25),
+            ...ic(0x2018100c), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, ...lt(33),
+            ...lg(30), 0xa5, ...ls(30),
+            ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(20),
+            ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
             0x36, 0x02, 0x00,
+            ...lg(24), ...lg(6), 0x48,
+            0x04, 0x40,
+              ...lg(14), ...lg(24), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+              ...lg(24), ...ic(1), 0x6a, ...ls(24),
+            0x05,
+              ...lg(7), ...ic(1), 0x36, 0x02, 0x1c,
+            0x0b,
+          0x05,
+            ...lg(36), ...ic(0), 0x47,
+            0x04, 0x40,
+              ...lg(8), ...ic(2), 0x74, ...ls(17),
+              ...lg(3), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(31),
+              ...lg(4), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(32),
+              ...lg(1), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(34),
+              ...lg(2), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(35),
+            0x05,
+              ...lg(8), ...ic(3), 0x74, ...ls(17),
+              ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(31),
+              ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(32),
+              ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(34),
+              ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(35),
+            0x0b,
+            // if !(vx >= -maxSpeed && vx <= maxSpeed && vy >= -maxSpeed && vy <= maxSpeed && (bpPtr == 0 || (|vx| <= 7.99 && |vy| <= 7.99))) -> hot!
+            ...lg(31), ...lg(27), 0x66, ...lg(31), ...lg(26), 0x65, 0x71,
+            ...lg(32), ...lg(27), 0x66, ...lg(32), ...lg(26), 0x65, 0x71, 0x71,
+            ...lg(9), 0x45,
+            ...lg(31), ...fc(-7.99), 0x66, ...lg(31), ...fc(7.99), 0x65, 0x71,
+            ...lg(32), ...fc(-7.99), 0x66, ...lg(32), ...fc(7.99), 0x65, 0x71, 0x71,
+            0x72, 0x71, 0x45,
+            0x04, 0x40,
+              ...ic(1), ...ls(25),
+              ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, ...lt(20),
+              ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x72,
+              0x36, 0x02, 0x00,
+              ...lg(24), ...lg(6), 0x48,
+              0x04, 0x40,
+                ...lg(14), ...lg(24), ...ic(2), 0x74, 0x6a, ...lg(8), 0x36, 0x02, 0x00,
+                ...lg(24), ...ic(1), 0x6a, ...ls(24),
+              0x05,
+                ...lg(7), ...ic(1), 0x36, 0x02, 0x1c,
+              0x0b,
+            0x05,
+              ...lg(28), ...lg(31), 0x99, 0xa5, ...ls(28),
+              ...lg(29), ...lg(32), 0x99, 0xa5, ...ls(29),
+              // half = [12, 16, 24, 32][sc]
+              ...ic(0x2018100c), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, ...lt(33),
+              ...lg(30), 0xa5, ...ls(30),
+              ...emitPredictPosAtDt(40, 36, 34, 35, 31, 32, 33, 42, 43, 44, 45),
+              // gx = clamp((trunc_sat(x + half) >> 4), 0, 31); keep cx0=x+half in 34 for cellBounds
+              ...lg(34), ...lg(33), 0xa0, ...lt(34), 0xfc, 0x02, ...ic(4), 0x75, ...ls(20),
+              ...ic(0), ...lg(20), ...lg(20), ...ic(0), 0x48, 0x1b, ...ls(20),
+              ...ic(31), ...lg(20), ...lg(20), ...ic(31), 0x4a, 0x1b, ...ls(20),
+              // gy = clamp((trunc_sat(y - half) >> 4), 0, 24); keep cy0=y-half in 35 for cellBounds
+              ...lg(35), ...lg(33), 0xa1, ...lt(35), 0xfc, 0x02, ...ic(4), 0x75, ...ls(21),
+              ...ic(0), ...lg(21), ...lg(21), ...ic(0), 0x48, 0x1b, ...ls(21),
+              ...ic(24), ...lg(21), ...lg(21), ...ic(24), 0x4a, 0x1b, ...ls(21),
+              // cell = (gy << 5) + gx; nonEmptyMask[gy] |= (1 << gx)
+              ...lg(21), ...ic(5), 0x74, ...lg(20), 0x6a, ...ls(22),
+              ...lg(15), ...lg(21), ...ic(2), 0x74, 0x6a, ...lt(23),
+              ...lg(23), 0x28, 0x02, 0x00, ...ic(1), ...lg(20), 0x74, 0x72, 0x36, 0x02, 0x00,
+              // Update cellBounds[cell * 36]
+              ...lg(7), 0x28, 0x02, 0x24, ...lt(23), ...ic(0), 0x47,
+              0x04, 0x40,
+                ...lg(23), ...lg(22), ...ic(36), 0x6c, 0x6a, ...ls(23),
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x00, ...lg(34), 0xb6, 0x96, 0x38, 0x02, 0x00,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x04, ...lg(34), 0xb6, 0x97, 0x38, 0x02, 0x04,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x08, ...lg(35), 0xb6, 0x96, 0x38, 0x02, 0x08,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x0c, ...lg(35), 0xb6, 0x97, 0x38, 0x02, 0x0c,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x10, ...lg(31), 0xb6, 0x96, 0x38, 0x02, 0x10,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x14, ...lg(31), 0xb6, 0x97, 0x38, 0x02, 0x14,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x18, ...lg(32), 0xb6, 0x96, 0x38, 0x02, 0x18,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x1c, ...lg(32), 0xb6, 0x97, 0x38, 0x02, 0x1c,
+                ...lg(23), ...lg(23), 0x2a, 0x02, 0x20, ...ic(0x1c150e0b), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(3), 0x74, 0x76, ...ic(255), 0x71, 0xb7, 0xb6, 0x97, 0x38, 0x02, 0x20,
+              0x0b,
+              // scell = slab * 800 + cell; slabCount[scell]++
+              ...lg(18), ...ic(TILE32_CELLS), 0x6c, ...lg(22), 0x6a, ...ls(23),
+              ...lg(12), ...lg(23), ...ic(2), 0x74, 0x6a, ...lt(20),
+              0x28, 0x02, 0x00, ...ls(21),
+              ...lg(20), ...lg(21), ...ic(1), 0x6a, 0x36, 0x02, 0x00,
+              ...lg(21), 0x45,
+              ...lg(7), 0x28, 0x02, 0x4c, ...lt(20), ...ic(0), 0x47, 0x71,
+              0x04, 0x40,
+                ...lg(20), ...lg(22), ...ic(2), 0x74, 0x6a, ...lt(20),
+                ...lg(20), 0x28, 0x02, 0x00, ...ic(1), ...lg(18), 0x74, 0x72,
+                0x36, 0x02, 0x00,
+              0x0b,
+            0x0b,
           0x0b,
         0x0b,
-      0x0b,
-      // slabAcc += 32; while (slabAcc >= n) { slabAcc -= n; slab++; }
-      ...lg(19), ...ic(TILE32_SLABS), 0x6a, ...ls(19),
-      0x02, 0x40, 0x03, 0x40,
-        ...lg(19), ...lg(5), 0x48, 0x0d, 1,
-        ...lg(19), ...lg(5), 0x6b, ...ls(19),
-        ...lg(18), ...ic(1), 0x6a, ...ls(18),
+        // slabAcc += 32; while (slabAcc >= n) { slabAcc -= n; slab++; }
+        ...lg(19), ...ic(TILE32_SLABS), 0x6a, ...ls(19),
+        0x02, 0x40, 0x03, 0x40,
+          ...lg(19), ...lg(5), 0x48, 0x0d, 1,
+          ...lg(19), ...lg(5), 0x6b, ...ls(19),
+          ...lg(18), ...ic(1), 0x6a, ...ls(18),
+          0x0c, 0,
+        0x0b, 0x0b,
+        ...lg(8), ...ic(1), 0x6a, ...ls(8),
         0x0c, 0,
       0x0b, 0x0b,
-      ...lg(8), ...ic(1), 0x6a, ...ls(8),
-      0x0c, 0,
-    0x0b, 0x0b,
-    // Prefix sum: slabStart[0..25599] & slabCount[k] = acc (write cursor)
-    ...ic(0), ...ls(8), ...ic(0), ...ls(18), // 18=acc
-    0x03, 0x40,
-      ...lg(12), ...lg(8), ...ic(2), 0x74, 0x6a, ...lt(20), 0x28, 0x02, 0x00, ...ls(21), // c
-      ...lg(13), ...lg(8), ...ic(2), 0x74, 0x6a, ...lg(18), 0x36, 0x02, 0x00,
-      ...lg(20), ...lg(18), 0x36, 0x02, 0x00,
-      ...lg(18), ...lg(21), 0x6a, ...ls(18),
-      ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_SLAB_CELLS), 0x48, 0x0d, 0,
+      // Persist Pass 1 accumulators
+      ...lg(7), ...lg(25), 0x36, 0x02, 0x20,
+      ...lg(7), ...lg(24), 0x36, 0x02, 0x64,
+      ...lg(7), ...lg(25), 0x36, 0x02, 0x68,
+      ...lg(7), ...lg(28), 0x39, 0x03, 0x30,
+      ...lg(7), ...lg(29), 0x39, 0x03, 0x38,
+      ...lg(7), ...lg(30), 0x39, 0x03, 0x40,
+      ...lg(37), ...ic(0), 0x47,
+      0x04, 0x40,
+        ...lg(24), 0x0f,
+      0x0b,
     0x0b,
-    ...lg(13), ...ic(TILE32_SLAB_CELLS * 4), 0x6a, ...lg(18), 0x36, 0x02, 0x00,
-    // Pass 2: scatter into bucketPtr (+ optional 16B bucketProxy in local 9) computing scell inline (0B subCellOf)
-    ...ic(0), ...ls(8), ...ic(0), ...ls(18), ...ic(0), ...ls(19),
+    // Prefix sum (mode == 0 || mode == 3): slabStart[0..25599] & slabCount[k] = acc
+    ...lg(37), ...ic(0), 0x46, ...lg(37), ...ic(3), 0x46, 0x72,
+    0x04, 0x40,
+      ...ic(0), ...ls(8), ...ic(0), ...ls(18),
+      0x03, 0x40,
+        ...lg(12), ...lg(8), ...ic(2), 0x74, 0x6a, ...lt(20), 0x28, 0x02, 0x00, ...ls(21),
+        ...lg(13), ...lg(8), ...ic(2), 0x74, 0x6a, ...lg(18), 0x36, 0x02, 0x00,
+        ...lg(20), ...lg(18), 0x36, 0x02, 0x00,
+        ...lg(18), ...lg(21), 0x6a, ...ls(18),
+        ...lg(8), ...ic(1), 0x6a, ...lt(8), ...ic(TILE32_SLAB_CELLS), 0x48, 0x0d, 0,
+      0x0b,
+      ...lg(13), ...ic(TILE32_SLAB_CELLS * 4), 0x6a, ...lg(18), 0x36, 0x02, 0x00,
+    0x0b,
+    // Pass 2 (mode == 0 || mode >= 3): scatter [startIdx..endIdx)
+    ...lg(38), ...ls(8),
+    ...emitInitSlabFromStart(38, 5, 18, 19),
     0x02, 0x40, 0x03, 0x40,
-      ...lg(8), ...lg(5), 0x4e, 0x0d, 1,
+      ...lg(8), ...lg(39), 0x4e, 0x0d, 1,
       ...lg(11), ...lg(8), ...ic(5), 0x76, ...ic(2), 0x74, 0x6a, 0x28, 0x02, 0x00,
       ...ic(1), ...lg(8), ...ic(31), 0x71, 0x74, 0x71, 0x45,
       0x04, 0x40,
@@ -717,11 +840,22 @@ function buildEpochTile32Body() {
           ...lg(8), ...ic(2), 0x74, ...ls(17),
           ...lg(1), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(34),
           ...lg(2), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(35),
+          ...lg(40), ...ic(0), 0x4a,
+          0x04, 0x40,
+            ...lg(3), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(31),
+            ...lg(4), ...lg(17), 0x6a, 0x2a, 0x02, 0x00, 0xbb, ...ls(32),
+          0x0b,
         0x05,
           ...lg(8), ...ic(3), 0x74, ...ls(17), // off8
           ...lg(1), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(34), // x
           ...lg(2), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(35), // y
+          ...lg(40), ...ic(0), 0x4a,
+          0x04, 0x40,
+            ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(31),
+            ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...ls(32),
+          0x0b,
         0x0b,
+        ...emitPredictPosAtDt(40, 36, 34, 35, 31, 32, 33, 42, 43, 44, 45),
         // gx = clamp((trunc_sat(x + half) >> 4), 0, 31)
         ...lg(34), ...lg(33), 0xa0, 0xfc, 0x02, ...ic(4), 0x75, ...ls(20),
         ...ic(0), ...lg(20), ...lg(20), ...ic(0), 0x48, 0x1b, ...ls(20),
@@ -747,7 +881,7 @@ function buildEpochTile32Body() {
           ...lg(3), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...fc(4096.0), 0xa2, 0xfc, 0x02, ...ic(0xffff), 0x71,
           ...lg(4), ...lg(17), 0x6a, 0x2b, 0x03, 0x00, ...fc(4096.0), 0xa2, 0xfc, 0x02, ...ic(16), 0x74, 0x72,
           0x36, 0x02, 0x08,
-          // bp[12] = i | (((p >>> 20) & 3) << 25) (rIdx in bits 0..24, sc in bits 25..26)
+          // bp[12] = i | (((p >>> 20) & 3) << 25)
           ...lg(22),
           ...lg(8), ...lg(16), ...ic(20), 0x76, ...ic(3), 0x71, ...ic(25), 0x74, 0x72,
           0x36, 0x02, 0x0c,
@@ -764,11 +898,7 @@ function buildEpochTile32Body() {
       ...lg(8), ...ic(1), 0x6a, ...ls(8),
       0x0c, 0,
     0x0b, 0x0b,
-    ...lg(7), ...lg(25), 0x36, 0x02, 0x20,
-    ...lg(7), ...lg(28), 0x39, 0x03, 0x30,
-    ...lg(7), ...lg(29), 0x39, 0x03, 0x38,
-    ...lg(7), ...lg(30), 0x39, 0x03, 0x40,
-    ...lg(24),
+    ...lg(7), 0x28, 0x02, 0x64,
     0x0b,
   ];
 }

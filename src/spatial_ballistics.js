@@ -14,7 +14,7 @@ import {
   wrapDir,
 } from './constants.js';
 import { ROCK_PACK_BIAS, packRockMeta, rockRadius, unpackRockSize } from './rocks.js';
-import { isWasmSimdEnabled } from './wasm_simd.js';
+import { DOUBLE_BUFFER_EPOCH_THRESHOLD, isWasmSimdEnabled } from './wasm_simd.js';
 import {
   TILE32_CELLS,
   TILE32_COLS,
@@ -596,12 +596,79 @@ export function markEpochRockHot(epoch, idx, pushToList = true) {
   }
 }
 
+export const MAX_INC_TAIL = 8192;
+export const MAX_INC_MUTATED = 8192;
+
+export function createEpochIncState() {
+  return {
+    active: false,
+    ready: false,
+    aborted: false,
+    phase: 'idle',
+    sliceIdx: 0,
+    pass1Slices: 0,
+    pass2Slices: 0,
+    pass1Cursor: 0,
+    pass2Cursor: 0,
+    buildRockCount: 0,
+    buildDt: 0,
+    fastRocks: false,
+    startHotLen: 0,
+    hotCount: 0,
+    hasHot: 0,
+    actualMaxSpeed: 0,
+    maxHalf: 32,
+    nextHorizon: 16,
+    wasmMemory: null,
+    mutatedMap: new Map(),
+  };
+}
+
+export function abortEpochIncrementalBuild(epoch) {
+  const inc = epoch?._inc;
+  if (!inc) return;
+  inc.active = false;
+  inc.ready = false;
+  inc.aborted = true;
+  inc.phase = 'idle';
+  inc.sliceIdx = 0;
+  inc.pass1Cursor = 0;
+  inc.pass2Cursor = 0;
+  inc.wasmMemory = null;
+  inc.mutatedMap.clear();
+}
+
+export function recordEpochIncrementalMutation(pool, epoch, idx) {
+  const inc = epoch?._inc;
+  if (!inc || !inc.active || inc.aborted) return;
+  if (idx < 0 || idx >= inc.pass1Cursor) return;
+  const weBack = pool?._wasmEpochBack;
+  if (!weBack) {
+    abortEpochIncrementalBuild(epoch);
+    return;
+  }
+  if ((weBack.hotBits[idx >>> 5] & (1 << (idx & 31))) !== 0) return;
+  if (inc.mutatedMap.has(idx)) return;
+  if (inc.mutatedMap.size >= MAX_INC_MUTATED) {
+    abortEpochIncrementalBuild(epoch);
+    return;
+  }
+  inc.mutatedMap.set(idx, {
+    x: pool.x[idx],
+    y: pool.y[idx],
+    vx: pool.vx[idx],
+    vy: pool.vy[idx],
+    packed: pool.packed[idx],
+  });
+}
+
 export function materializeSingleEpochRock(pool, epoch, idx, pushHot = true) {
   if (!epoch || !epoch.active) return;
   const w = idx >>> 5;
   if (w < epoch.hotBits.length && (epoch.hotBits[w] & (1 << (idx & 31))) !== 0) {
     return;
   }
+  recordEpochIncrementalMutation(pool, epoch, idx);
   const dt = epoch.dt;
   const p = pool.packed[idx];
   if (p >= 0 && dt > 0) {
@@ -621,7 +688,15 @@ export function materializeSingleEpochRock(pool, epoch, idx, pushHot = true) {
 }
 
 export function materializeAllEpochRocks(pool, epoch) {
-  if (!epoch || !epoch.active) return;
+  if (!epoch || !epoch.active) {
+    if (epoch?._inc) {
+      abortEpochIncrementalBuild(epoch);
+      epoch._inc.aborted = false;
+    }
+    return;
+  }
+  abortEpochIncrementalBuild(epoch);
+  epoch._inc.aborted = false;
   const dt = epoch.dt;
   if (dt > 0) {
     const n = Math.min(epoch.epochRockCount, pool.length);
@@ -731,7 +806,23 @@ export function buildCpuEpochState(pool, fastRocks, epoch = null) {
     queryHits: [],
     queryMask: new Uint32Array(TEMPORAL_MASK_WORDS),
     candSubs: new Int32Array(TEMPORAL_SUB_CELLS),
+    _inc: createEpochIncState(),
   };
+
+  if (!st._inc) st._inc = createEpochIncState();
+  st._inc.active = false;
+  st._inc.ready = false;
+  st._inc.aborted = false;
+  st._inc.phase = 'idle';
+  st._inc.sliceIdx = 0;
+  st._inc.pass1Cursor = 0;
+  st._inc.pass2Cursor = 0;
+  st._inc.wasmMemory = null;
+  st._inc.mutatedMap.clear();
+
+  if (n >= DOUBLE_BUFFER_EPOCH_THRESHOLD && pool.overflow === null && pool.ensureEpochBackBuffer) {
+    pool.ensureEpochBackBuffer();
+  }
 
   st.hotList.length = 0;
   st.fastRocks = Boolean(fastRocks);
@@ -1064,6 +1155,349 @@ export function syncEpochTile32Wasm(pool, epoch) {
     epoch._hotSyncLen = hotLen;
   }
   return !epoch._hotOverflow;
+}
+
+export function chooseIncrementalBuildPlan(n, horizon) {
+  if (n < DOUBLE_BUFFER_EPOCH_THRESHOLD || horizon < 10) return null;
+  let pass1Slices = 4;
+  let pass2Slices = 4;
+  if (n >= 8_000_000) {
+    pass1Slices = 10;
+    pass2Slices = 10;
+  } else if (n >= 2_500_000) {
+    pass1Slices = 8;
+    pass2Slices = 6;
+  } else if (n >= 900_000) {
+    pass1Slices = 6;
+    pass2Slices = 6;
+  }
+  const maxSlices = Math.max(4, horizon - 2);
+  let total = pass1Slices + pass2Slices;
+  if (total > maxSlices) {
+    total = maxSlices;
+    pass1Slices = Math.max(1, Math.round(total * 0.55));
+    pass2Slices = Math.max(1, total - pass1Slices);
+  }
+  return { pass1Slices, pass2Slices };
+}
+
+export function stepEpochIncrementalBuild(pool, epoch, fastRocks) {
+  if (!epoch || !epoch.active || !epoch.useWasmTile32 || epoch._incDisabled || pool?._incDisabled) return false;
+  const inc = epoch._inc || (epoch._inc = createEpochIncState());
+  if (inc.aborted) return false;
+  if (inc.ready) return true;
+  if (
+    pool.overflow !== null ||
+    pool.hasUnboundedMotion ||
+    pool.maxSize > 64 ||
+    !pool._wasmEpoch ||
+    !pool._wasmEpochOffsets ||
+    !pool._wasmEpochBack ||
+    !pool._wasmEpochBackOffsets ||
+    !pool._wasmInst?.exports.buildEpochTile32Wasm ||
+    !isWasmSimdEnabled()
+  ) {
+    if (inc.active) abortEpochIncrementalBuild(epoch);
+    return false;
+  }
+
+  if (!inc.active) {
+    const n = epoch.epochRockCount;
+    const plan = chooseIncrementalBuildPlan(n, epoch.horizon);
+    if (!plan) return false;
+    const startDt = epoch.horizon - (plan.pass1Slices + plan.pass2Slices);
+    if (epoch.dt < startDt || epoch.dt >= epoch.horizon) return false;
+    if (
+      pool._wasmMemory !== epoch._wasmMemory ||
+      epoch.hotBits !== pool._wasmEpoch.hotBits ||
+      (pool.length - n) > MAX_INC_TAIL ||
+      shouldCompactRocks(pool.deadCount, pool.length)
+    ) {
+      return false;
+    }
+    inc.active = true;
+    inc.ready = false;
+    inc.aborted = false;
+    inc.phase = 'pass1';
+    inc.sliceIdx = 0;
+    inc.pass1Slices = plan.pass1Slices;
+    inc.pass2Slices = plan.pass2Slices;
+    inc.pass1Cursor = 0;
+    inc.pass2Cursor = 0;
+    inc.buildRockCount = n;
+    inc.buildDt = epoch.horizon;
+    inc.fastRocks = Boolean(fastRocks);
+    inc.startHotLen = epoch.hotList.length;
+    inc.hotCount = 0;
+    inc.hasHot = 0;
+    inc.actualMaxSpeed = epoch.maxSpeed;
+    inc.maxHalf = 32;
+    inc.nextHorizon = epoch.horizon;
+    inc.wasmMemory = pool._wasmMemory;
+    inc.mutatedMap.clear();
+  } else if (
+    pool._wasmMemory !== inc.wasmMemory ||
+    pool._wasmMemory !== epoch._wasmMemory ||
+    epoch.hotBits !== pool._wasmEpoch.hotBits ||
+    (pool.length - inc.buildRockCount) > MAX_INC_TAIL ||
+    shouldCompactRocks(pool.deadCount, pool.length)
+  ) {
+    abortEpochIncrementalBuild(epoch);
+    return false;
+  }
+
+  if (!syncEpochTile32Wasm(pool, epoch)) {
+    abortEpochIncrementalBuild(epoch);
+    return false;
+  }
+
+  const weBack = pool._wasmEpochBack;
+  const eoBack = pool._wasmEpochBackOffsets;
+  const eoFront = pool._wasmEpochOffsets;
+  const o = pool._wasmOffsets;
+  const m = weBack.epochMetaI32;
+  const n = inc.buildRockCount;
+  m[1] = eoBack.bucketRockIdx;
+  m[2] = eoBack.hotBits;
+  m[3] = eoBack.slabCount;
+  m[4] = eoBack.slabStart;
+  m[5] = eoBack.hotListOut;
+  m[6] = eoBack.nonEmptyMask;
+  m[9] = eoBack.cellBounds;
+  m[18] = eoBack.bucketProxy || 0;
+  m[19] = eoBack.cellSlabMask || 0;
+  m[20] = pool.isDenseF32 ? 1 : 0;
+  m[23] = inc.buildDt;
+  m[24] = eoFront.hotBits;
+  weBack.epochMetaF64[5] = epoch.maxSpeed;
+
+  if (inc.phase === 'pass1') {
+    const s0 = inc.pass1Cursor;
+    const nextIdx = inc.sliceIdx + 1;
+    const s1 = nextIdx >= inc.pass1Slices ? n : Math.floor((nextIdx * n) / inc.pass1Slices);
+    m[0] = inc.sliceIdx === 0 ? 1 : 2;
+    m[21] = s0;
+    m[22] = s1;
+    pool._wasmInst.exports.buildEpochTile32Wasm(
+      o.packed, o.x, o.y, o.vx, o.vy, n, weBack.hotListOut.length, eoBack.epochMeta
+    );
+    if (m[7] !== 0) {
+      abortEpochIncrementalBuild(epoch);
+      return false;
+    }
+    inc.pass1Cursor = s1;
+    inc.sliceIdx = nextIdx;
+    if (inc.sliceIdx >= inc.pass1Slices) {
+      inc.phase = 'pass2';
+      inc.sliceIdx = 0;
+      inc.pass2Cursor = 0;
+      inc.hotCount = m[25];
+      inc.hasHot = m[26];
+      inc.actualMaxSpeed = Math.hypot(weBack.epochMetaF64[6], weBack.epochMetaF64[7]);
+      inc.maxHalf = weBack.epochMetaF64[8] || 32;
+      inc.nextHorizon = n >= TEMPORAL_WIDE_EPOCH_THRESHOLD
+        ? computeEpochInterval(inc.fastRocks, inc.actualMaxSpeed)
+        : computeEpochInterval(inc.fastRocks);
+    }
+    return false;
+  }
+
+  if (inc.phase === 'pass2') {
+    const s0 = inc.pass2Cursor;
+    const nextIdx = inc.sliceIdx + 1;
+    const s1 = nextIdx >= inc.pass2Slices ? n : Math.floor((nextIdx * n) / inc.pass2Slices);
+    m[0] = inc.sliceIdx === 0 ? 3 : 4;
+    m[21] = s0;
+    m[22] = s1;
+
+    let liveRestore = null;
+    if (inc.mutatedMap.size > 0) {
+      for (const [idx, saved] of inc.mutatedMap.entries()) {
+        if (idx >= s0 && idx < s1) {
+          if (!liveRestore) liveRestore = [];
+          liveRestore.push({
+            idx,
+            x: pool.x[idx],
+            y: pool.y[idx],
+            vx: pool.vx[idx],
+            vy: pool.vy[idx],
+            packed: pool.packed[idx],
+          });
+          pool.x[idx] = saved.x;
+          pool.y[idx] = saved.y;
+          pool.vx[idx] = saved.vx;
+          pool.vy[idx] = saved.vy;
+          pool.packed[idx] = saved.packed;
+        }
+      }
+    }
+    try {
+      pool._wasmInst.exports.buildEpochTile32Wasm(
+        o.packed, o.x, o.y, o.vx, o.vy, n, weBack.hotListOut.length, eoBack.epochMeta
+      );
+    } finally {
+      if (liveRestore) {
+        for (let k = 0; k < liveRestore.length; k++) {
+          const cur = liveRestore[k];
+          pool.x[cur.idx] = cur.x;
+          pool.y[cur.idx] = cur.y;
+          pool.vx[cur.idx] = cur.vx;
+          pool.vy[cur.idx] = cur.vy;
+          pool.packed[cur.idx] = cur.packed;
+        }
+      }
+    }
+    inc.pass2Cursor = s1;
+    inc.sliceIdx = nextIdx;
+    if (inc.sliceIdx >= inc.pass2Slices) {
+      inc.phase = 'ready';
+      inc.ready = true;
+    }
+    return inc.ready;
+  }
+
+  return false;
+}
+
+export function tryFlipIncrementalEpoch(pool, epoch, fastRocks) {
+  const inc = epoch?._inc;
+  if (!epoch || !epoch.active || !epoch.useWasmTile32 || !inc || !inc.ready || inc.aborted) {
+    return false;
+  }
+  if (
+    inc.buildDt !== epoch.dt ||
+    inc.fastRocks !== Boolean(fastRocks) ||
+    pool.overflow !== null ||
+    pool.hasUnboundedMotion ||
+    pool.maxSize > 64 ||
+    epoch._wasmPool !== pool ||
+    pool._wasmMemory !== inc.wasmMemory ||
+    pool._wasmMemory !== epoch._wasmMemory ||
+    epoch.hotBits !== pool._wasmEpoch?.hotBits ||
+    !pool._wasmEpochBack ||
+    !pool._wasmEpochBackOffsets ||
+    !pool._wasmInst?.exports.stepRocksEpochSimd ||
+    !isWasmSimdEnabled() ||
+    (pool.length - inc.buildRockCount) > MAX_INC_TAIL ||
+    shouldCompactRocks(pool.deadCount, pool.length) ||
+    !syncEpochTile32Wasm(pool, epoch)
+  ) {
+    abortEpochIncrementalBuild(epoch);
+    return false;
+  }
+
+  const weFront = pool._wasmEpoch;
+  const eoFront = pool._wasmEpochOffsets;
+  const weBack = pool._wasmEpochBack;
+  const backHotBits = weBack.hotBits;
+  const n = inc.buildRockCount;
+  const hotCap = weBack.hotInEpoch.length;
+
+  // Build merged hot list for the new epoch before mutating epoch.hotList or backHotBits.
+  const baseHotCount = inc.hotCount;
+  if (baseHotCount > hotCap) {
+    abortEpochIncrementalBuild(epoch);
+    return false;
+  }
+  const tailHot = inc.startHotLen < epoch.hotList.length
+    ? epoch.hotList.slice(inc.startHotLen)
+    : null;
+  const packed = pool.packed;
+  let newHotCount = baseHotCount;
+
+  // Compute extra live hot rocks added to front.hotList during [startDt..buildDt).
+  let extraLiveHot = null;
+  if (tailHot) {
+    for (let k = 0; k < tailHot.length; k++) {
+      const idx = tailHot[k];
+      if (idx < n) {
+        const w = idx >>> 5;
+        const bit = 1 << (idx & 31);
+        if ((backHotBits[w] & bit) === 0) {
+          if (packed[idx] >= 0) {
+            if (newHotCount >= hotCap) {
+              abortEpochIncrementalBuild(epoch);
+              return false;
+            }
+            if (!extraLiveHot) extraLiveHot = [];
+            extraLiveHot.push(idx);
+            newHotCount++;
+          }
+        }
+      }
+    }
+  }
+
+  // Advance all non-hot front rocks [0..n) from t = epochStart to t = epochStart + dt.
+  if (n > 0) {
+    const o = pool._wasmOffsets;
+    const stepEpochFn = pool.isDenseF32
+      ? pool._wasmInst.exports.stepRocksEpochSimdF32
+      : pool._wasmInst.exports.stepRocksEpochSimd;
+    stepEpochFn(o.x, o.y, o.vx, o.vy, o.packed, n, eoFront.hotBits, epoch.dt | 0);
+  }
+
+  // Patch backHotBits & backHotInEpoch for mid-build hotifications & kills.
+  if (tailHot) {
+    for (let k = 0; k < tailHot.length; k++) {
+      const idx = tailHot[k];
+      if (idx < n) backHotBits[idx >>> 5] |= 1 << (idx & 31);
+    }
+  }
+  if (inc.mutatedMap.size > 0) {
+    for (const idx of inc.mutatedMap.keys()) {
+      if (idx < n) backHotBits[idx >>> 5] |= 1 << (idx & 31);
+    }
+  }
+
+  epoch.hotList.length = 0;
+  for (let k = 0; k < baseHotCount; k++) {
+    const rIdx = weBack.hotListOut[k];
+    epoch.hotList.push(rIdx);
+    weBack.hotInEpoch[k] = rIdx;
+  }
+  if (extraLiveHot) {
+    let outK = baseHotCount;
+    for (let k = 0; k < extraLiveHot.length; k++) {
+      const rIdx = extraLiveHot[k];
+      epoch.hotList.push(rIdx);
+      weBack.hotInEpoch[outK++] = rIdx;
+    }
+  }
+
+  // Atomically swap WASM front/back epoch buffers and update JS epoch descriptors.
+  pool.swapWasmEpochBuffers();
+  const activeWasmEpoch = pool._wasmEpoch;
+  epoch.bucketRockIdx = activeWasmEpoch.bucketRockIdx;
+  epoch.bucketProxy = activeWasmEpoch.bucketProxy;
+  epoch.hotBits = activeWasmEpoch.hotBits;
+  epoch.slabStart = activeWasmEpoch.slabStart;
+  epoch.nonEmptyMask = activeWasmEpoch.nonEmptyMask;
+  epoch.cellSlabMask = activeWasmEpoch.cellSlabMask;
+  epoch.cellBounds = activeWasmEpoch.cellBounds;
+  epoch.epochRockCount = n;
+  epoch.actualMaxSpeed = inc.actualMaxSpeed;
+  epoch.maxHalf = inc.maxHalf;
+  epoch.horizon = inc.nextHorizon;
+  epoch.dt = 0;
+  epoch.active = true;
+  epoch.useWasmTile32 = true;
+  epoch._wasmPool = pool;
+  epoch._wasmMemory = pool._wasmMemory;
+  epoch._hotInCount = epoch.hotList.length;
+  epoch._hotSyncLen = epoch.hotList.length;
+  epoch._hotOverflow = false;
+
+  inc.active = false;
+  inc.ready = false;
+  inc.aborted = false;
+  inc.phase = 'idle';
+  inc.sliceIdx = 0;
+  inc.pass1Cursor = 0;
+  inc.pass2Cursor = 0;
+  inc.wasmMemory = null;
+  inc.mutatedMap.clear();
+  return true;
 }
 
 function bruteForceEpochFirstHit(pool, epoch, dt, qx, qy, entR, outermostFirst = false) {

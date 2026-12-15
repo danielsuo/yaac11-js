@@ -95,10 +95,14 @@ function makeBitBtn(kind, onClick, extraStyle = {}) {
 }
 
 export class YaacUI {
-  constructor({ engine, audio, storage }) {
+  constructor({ engine, audio, storage, now } = {}) {
     this.engine = engine;
     this.audio = audio;
     this.storage = storage;
+    this._now = typeof now === 'function'
+      ? now
+      : () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now());
+    this._lastDenseHudMs = -Infinity;
 
     // Main window & HUD elements
     this.desktop = document.getElementById('desktop');
@@ -189,6 +193,7 @@ export class YaacUI {
       shl: null,
       msg: null,
       caption: null,
+      state: null,
     };
 
     this._applyPlayfieldSize(this.playfieldW, this.playfieldH);
@@ -1461,6 +1466,19 @@ export class YaacUI {
     }
 
     if (!force && !e.config.drawStatus && e.isInActiveGame()) return;
+
+    const rockCount = e._rockPool ? e._rockPool.length : (e.rocks?.length || 0);
+    const tNow = typeof this._now === 'function'
+      ? Number(this._now())
+      : (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now());
+    if (!force && e.state === GameState.PLAYING && rockCount >= 100_000) {
+      const critical = e.wave !== c.wave || (e.score === 0 && c.score !== 0) || e.state !== c.state;
+      if (!critical && this._lastDenseHudMs >= 0 && Number.isFinite(tNow) && (tNow - this._lastDenseHudMs) < 67) {
+        return;
+      }
+    }
+    if (Number.isFinite(tNow)) this._lastDenseHudMs = tNow;
+    c.state = e.state;
 
     if (force || e.score !== c.score) {
       c.score = e.score;

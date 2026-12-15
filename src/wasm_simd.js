@@ -20,6 +20,7 @@ const VIRTUAL_HEIGHT = 400;
 
 export const DENSE_F32_THRESHOLD = 1_000_000;
 export const DENSE_WASM_SPAWN_THRESHOLD = 10_000;
+export const DOUBLE_BUFFER_EPOCH_THRESHOLD = 250_000;
 export const WASM32_MAX_BYTES = Math.floor(3.8 * 1024 * 1024 * 1024);
 
 const align16 = (n) => Math.ceil(n / 16) * 16;
@@ -1643,7 +1644,7 @@ function getCompiledRockModule() {
 export const WASM_GRID_PAIR_CAP = 16384;
 export const WASM_VIS_OUT_CAP = 2048;
 
-function computeRockPoolLayout(cap) {
+export function computeRockPoolLayout(cap, includeBackBuffer = true) {
   const isDenseF32 = cap >= DENSE_F32_THRESHOLD;
   const coordBytesLen = align16(cap * (isDenseF32 ? 4 : 8));
   const pBytesLen = align16(cap * 4);
@@ -1657,6 +1658,7 @@ function computeRockPoolLayout(cap) {
   let totalBytes = offsets.packed + pBytesLen;
   let scratchOffsets = null;
   let epochOffsets = null;
+  let epochBackOffsets = null;
   const hitsCap = cap >= 16384 ? Math.min(TILE32_HITS_CAP, cap) : 16384;
   if (cap >= 1024) {
     let sp = align16(totalBytes);
@@ -1704,14 +1706,14 @@ function computeRockPoolLayout(cap) {
     };
     totalBytes = sp;
   }
-  if (cap >= 4096) {
-    let ep = align16(totalBytes);
+  const allocEpochSection = (baseBytes) => {
+    let ep = align16(baseBytes);
     const allocE = (bytes) => {
       const ptr = ep;
       ep += align16(bytes);
       return ptr;
     };
-    epochOffsets = {
+    const e = {
       bucketRockIdx: allocE(cap * 4),
       // Keep 16B bucketProxy for f64 waves (< 1M); dense f32 waves gather directly in 4-wide SIMD at ~24.1 B/rock.
       bucketProxy: isDenseF32 ? 0 : allocE(cap * 16),
@@ -1725,9 +1727,23 @@ function computeRockPoolLayout(cap) {
       cellBounds: allocE(TILE32_CELLS * 9 * 4),
       epochMeta: allocE(128),
     };
-    totalBytes = ep;
+    return { offsets: e, endBytes: ep };
+  };
+  let backTotalBytes = totalBytes;
+  if (cap >= 4096) {
+    const front = allocEpochSection(totalBytes);
+    epochOffsets = front.offsets;
+    totalBytes = front.endBytes;
+    backTotalBytes = totalBytes;
+    if (includeBackBuffer && cap >= DOUBLE_BUFFER_EPOCH_THRESHOLD) {
+      const back = allocEpochSection(totalBytes);
+      if (back.endBytes <= WASM32_MAX_BYTES) {
+        epochBackOffsets = back.offsets;
+        backTotalBytes = back.endBytes;
+      }
+    }
   }
-  return { offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes };
+  return { offsets, scratchOffsets, epochOffsets, epochBackOffsets, isDenseF32, totalBytes, backTotalBytes };
 }
 
 export function estimateRockPoolBytes(cap) {
@@ -1755,23 +1771,34 @@ export function allocRockPoolMemory(cap) {
   const mod = getCompiledRockModule();
   if (!mod) return null;
 
-  const { offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes } = computeRockPoolLayout(cap);
+  let layout = computeRockPoolLayout(cap, true);
   const maxCap = getMaxDenseRockCap();
-  if (totalBytes > WASM32_MAX_BYTES) {
-    const reqMiB = (totalBytes / (1024 * 1024)).toFixed(1);
+  if (layout.totalBytes > WASM32_MAX_BYTES) {
+    const reqMiB = (layout.totalBytes / (1024 * 1024)).toFixed(1);
     const maxMiB = (WASM32_MAX_BYTES / (1024 * 1024)).toFixed(1);
     throw new RangeError(
       `RockPool capacity ${cap.toLocaleString()} requires ${reqMiB} MiB, exceeding wasm32 safe limit (${maxMiB} MiB, max ~${maxCap.toLocaleString()} rocks)`
     );
   }
-  const pages = Math.max(1, Math.ceil(totalBytes / 65536));
+  const pages = Math.max(1, Math.ceil(layout.totalBytes / 65536));
+  const maxPages = layout.epochBackOffsets ? Math.max(pages, Math.ceil(layout.backTotalBytes / 65536)) : 0;
 
   try {
-    const memory = new WebAssembly.Memory({ initial: pages });
+    const memory = new WebAssembly.Memory(maxPages > pages ? { initial: pages, maximum: maxPages } : { initial: pages });
     const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
-    return { memory, inst, offsets, scratchOffsets, epochOffsets, isDenseF32, totalBytes };
+    return { memory, inst, ...layout };
   } catch (err) {
-    const reqMiB = (totalBytes / (1024 * 1024)).toFixed(1);
+    if (layout.epochBackOffsets !== null) {
+      layout = computeRockPoolLayout(cap, false);
+      try {
+        const memory = new WebAssembly.Memory({ initial: pages });
+        const inst = new WebAssembly.Instance(mod, { env: { mem: memory } });
+        return { memory, inst, ...layout };
+      } catch (err2) {
+        err = err2;
+      }
+    }
+    const reqMiB = (layout.totalBytes / (1024 * 1024)).toFixed(1);
     throw new RangeError(
       `WebAssembly.Memory allocation failed for ${cap.toLocaleString()} rocks (${reqMiB} MiB, ${pages} pages): ${err?.message || err}`
     );

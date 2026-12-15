@@ -40,6 +40,7 @@ import {
 } from './rocks.js';
 import {
   TEMPORAL_BUCKET_THRESHOLD,
+  abortEpochIncrementalBuild,
   buildCpuEpochState,
   ensureEpochHotCapacity,
   markEpochRockHot,
@@ -47,9 +48,12 @@ import {
   materializeSingleEpochRock,
   queryEpochAllHits,
   queryEpochFirstHit,
+  recordEpochIncrementalMutation,
   shouldCompactRocks,
+  stepEpochIncrementalBuild,
   stepSingleCpuRock,
   syncEpochTile32Wasm,
+  tryFlipIncrementalEpoch,
   wrapCpuX,
   wrapCpuY,
 } from './spatial_ballistics.js';
@@ -891,6 +895,7 @@ export class YaacEngine {
   }
 
   _enterTitle() {
+    this._invalidateEpoch();
     this.fb.blitFull(this.assets.titlePixels);
     this.statusMessage = formatKeysStatusMessage(this.config.keys);
     this.currentSaveName = '';
@@ -905,6 +910,7 @@ export class YaacEngine {
   }
 
   _beginGameOver() {
+    this._invalidateEpoch();
     if (this.instantTransitions) {
       this.fadeLevel = 0;
       this._finishGameOver();
@@ -963,6 +969,8 @@ export class YaacEngine {
 
   _invalidateEpoch() {
     if (this._epoch) {
+      abortEpochIncrementalBuild(this._epoch);
+      if (this._epoch._inc) this._epoch._inc.aborted = false;
       this._epoch.active = false;
       this._epoch.dt = 0;
     }
@@ -1256,6 +1264,7 @@ export class YaacEngine {
     const w = idx >>> 5;
     const bit = 1 << (idx & 31);
     if ((epoch.hotBits[w] & bit) !== 0) return;
+    recordEpochIncrementalMutation(pool, epoch, idx);
     const p = pool.packed[idx];
     if (p >= 0 && epoch.dt > 0) {
       let sz;
@@ -1275,6 +1284,9 @@ export class YaacEngine {
   // (seg2:21b3..24ff & seg3:1b0e..1e25).
   _destroyRock(rock, awardScore, impactSource = null) {
     if (rock.dead) return;
+    if (this._epoch?.active && rock._idx >= 0) {
+      recordEpochIncrementalMutation(this._rockPool, this._epoch, rock._idx);
+    }
     rock.dead = true;
     if (impactSource) {
       rock.vx = (rock.vx + impactSource.vx) * 0.5;
@@ -1341,10 +1353,12 @@ export class YaacEngine {
     let c2 = 0;
     let c3 = 0;
 
+    const epochIncActive = Boolean(this._epoch?.active && this._epoch._inc?.active && !this._epoch._inc.aborted);
     for (let k = 0; k < n; k++) {
       const idx = indices[k];
       const p = packed[idx];
       if (p < 0) continue;
+      if (epochIncActive) recordEpochIncrementalMutation(pool, this._epoch, idx);
       packed[idx] = p | (1 << 31);
       killedIdx[killed++] = idx;
       const sc = (p >>> 20) & 3;
@@ -2166,10 +2180,13 @@ export class YaacEngine {
         pool.hasUnboundedMotion ||
         pool.maxSize > 64 ||
         pool.length < TEMPORAL_BUCKET_THRESHOLD ||
-        this._epoch.fastRocks !== Boolean(this.fastRocks) ||
-        this._epoch.dt >= this._epoch.horizon
+        this._epoch.fastRocks !== Boolean(this.fastRocks)
       ) {
         this._materializeEpoch();
+      } else if (this._epoch.dt >= this._epoch.horizon) {
+        if (!tryFlipIncrementalEpoch(pool, this._epoch, this.fastRocks)) {
+          this._materializeEpoch();
+        }
       }
     }
     if ((!this._epoch || !this._epoch.active)) {
@@ -2220,6 +2237,7 @@ export class YaacEngine {
       }
       this._rockGridValid = false;
       if (anyDead) this._compactRocksIfNeeded(false);
+      stepEpochIncrementalBuild(pool, epoch, this.fastRocks);
       return;
     }
 
