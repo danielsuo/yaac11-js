@@ -106,6 +106,7 @@ export const ACTIVE_RANGE_BYTES = 16;
 export const BULLET_DEAD_TABLE_LEN = 1024;
 export const GPU_SHRAPNEL_CAP = 16384;
 export const MOBILE_GPU_SHRAPNEL_CAP = 2048;
+export const GPU_FIREBALL_CAP = 512;
 export const MOBILE_MAX_RENDER_ROCKS = 1536;
 export const DESKTOP_MAX_RENDER_ROCKS = 8192;
 export const COMPUTE_RASTER_THRESHOLD = 128;
@@ -190,11 +191,12 @@ export function buildBulletBitmaskGrid(bullets, start, bcount, outU32, gridOffse
 }
 
 export const EASY_ATLAS_W = 1024;
-export const EASY_ATLAS_H = 2320;
+export const EASY_ATLAS_H = 2328;
 const ROCKSET_STRIDE_H = 280; // 128 (64px) + 96 (48px) + 32 (32px) + 24 (24px)
 const SHIP_Y_OFFSET = ROCKSET_COUNT * ROCKSET_STRIDE_H; // 2240
 const SHIELD_Y_OFFSET = SHIP_Y_OFFSET + 32; // 2272
 const MISC_Y_OFFSET = SHIELD_Y_OFFSET + 32; // 2304
+export const FIREBALL_ATLAS_X = 128;
 
 export function sanitizeSyncTicks(value, fallback = DEFAULT_GPU_SYNC_TICKS) {
   const n = Math.trunc(Number(value));
@@ -272,6 +274,16 @@ export function packEasySpriteAtlasRgba(assets) {
   for (let f = 1; f <= DEFAULTS.particleFrames; f++) {
     writeIndexedSprite(data, EASY_ATLAS_W, assets.shrapnel?.[f], 16 + (f - 1) * 2, MISC_Y_OFFSET, palette);
     writeIndexedSprite(data, EASY_ATLAS_W, assets.thrust?.[f], 64 + (f - 1) * 2, MISC_Y_OFFSET, palette);
+  }
+  for (let f = 1; f <= DEFAULTS.fireballFrames; f++) {
+    writeIndexedSprite(
+      data,
+      EASY_ATLAS_W,
+      assets.fireballs?.[f],
+      FIREBALL_ATLAS_X + (f - 1) * DEFAULTS.fireballSize,
+      MISC_Y_OFFSET,
+      palette
+    );
   }
 
   return { data, width: EASY_ATLAS_W, height: EASY_ATLAS_H };
@@ -373,6 +385,7 @@ const GPU_Z_SLABS_U: u32 = ${GPU_Z_SLABS}u;
 const GPU_BUCKET_CELLS_U: u32 = ${GPU_BUCKET_CELLS}u;
 const GPU_BUCKET_SLOTS_U: u32 = ${GPU_BUCKET_SLOTS}u;
 const GPU_CELL_SLAB_MASK_OFFSET_U: u32 = ${GPU_CELL_SLAB_MASK_OFFSET}u;
+const GPU_FIREBALL_CAP_U: u32 = ${GPU_FIREBALL_CAP}u;
 const BULLET_GRID_THRESHOLD_U: u32 = ${BULLET_GRID_THRESHOLD}u;
 
 struct SimState {
@@ -443,7 +456,7 @@ struct StepUniforms {
   epoch_dt: u32,
   fast_rocks: u32,
   max_half_px: u32,
-  _pad_ep1: u32,
+  fireball_enabled: u32,
   active_cell_mask: array<vec4<u32>, 7>,
 };
 
@@ -480,7 +493,7 @@ struct RenderUniforms {
   epoch_dt: u32,
   fast_rocks: u32,
   max_half_px: u32,
-  _pad_r0: u32,
+  draw_fireball: u32,
   _pad_r1: u32,
   _pad_r2: u32,
   bullets: array<BulletUniformR, 128>,
@@ -1519,6 +1532,11 @@ struct IndirectCount {
   first_instance: u32,
 };
 
+struct IndirectCommands {
+  shrapnel: IndirectCount,
+  fireball: IndirectCount,
+};
+
 struct Counters {
   score_lo: u32,
   score_hi: u32,
@@ -1531,14 +1549,18 @@ struct Counters {
   bullets_hit: u32,
   shrapnel_head: u32,
   shrapnel_last_tick: u32,
+  fireball_head: u32,
+  fireball_last_tick: u32,
   _pad1: u32,
+  _pad2: u32,
+  _pad3: u32,
 };
 
 struct RenderGpuState {
   alive_count: u32,
   render_rocks: u32,
   shrapnel_count: u32,
-  _pad: u32,
+  fireball_count: u32,
   dead_bullet_mask: vec4<u32>,
 };
 
@@ -1548,7 +1570,7 @@ struct RenderGpuState {
 @group(0) @binding(3) var<storage, read> bulletDeadId: array<u32, 1024>;
 @group(0) @binding(4) var<storage, read> counters: Counters;
 @group(0) @binding(5) var<storage, read_write> renderIndirect: IndirectCount;
-@group(0) @binding(6) var<storage, read_write> shrapnelIndirect: IndirectCount;
+@group(0) @binding(6) var<storage, read_write> shrapnelIndirect: IndirectCommands;
 @group(0) @binding(7) var<storage, read_write> renderGpuState: RenderGpuState;
 
 @group(1) @binding(0) var<uniform> bulletData: BulletStepUniforms;
@@ -1586,12 +1608,18 @@ fn main(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     let s_last = counters.shrapnel_last_tick;
     let s_active = (uniforms.shrapnel_enabled != 0u) && (s_head > 0u) && (s_last > 0u) && ((uniforms.tick + 1u) < s_last + 16u);
     let s_count = select(0u, min(s_head, uniforms.shrapnel_cap), s_active);
-    shrapnelIndirect = IndirectCount(6u, s_count, 0u, 0u);
+    shrapnelIndirect.shrapnel = IndirectCount(6u, s_count, 0u, 0u);
+
+    let fb_head = counters.fireball_head;
+    let fb_last = counters.fireball_last_tick;
+    let fb_active = (uniforms.fireball_enabled != 0u) && (fb_head > 0u) && (fb_last > 0u) && ((uniforms.tick + 1u) < fb_last + 12u);
+    let fb_count = select(0u, min(fb_head, GPU_FIREBALL_CAP_U), fb_active);
+    shrapnelIndirect.fireball = IndirectCount(6u, fb_count, 0u, 0u);
 
     renderGpuState.alive_count = tail;
     renderGpuState.render_rocks = render_rocks;
     renderGpuState.shrapnel_count = s_count;
-    renderGpuState._pad = 0u;
+    renderGpuState.fireball_count = fb_count;
     renderGpuState.dead_bullet_mask = vec4<u32>(
       atomicLoad(&wg_dead_words[0u]),
       atomicLoad(&wg_dead_words[1u]),
@@ -1693,7 +1721,11 @@ struct Counters {
   bullets_hit: atomic<u32>,
   shrapnel_head: atomic<u32>,
   shrapnel_last_tick: atomic<u32>,
+  fireball_head: atomic<u32>,
+  fireball_last_tick: atomic<u32>,
   _pad1: u32,
+  _pad2: u32,
+  _pad3: u32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: StepUniforms;
@@ -1711,6 +1743,7 @@ struct Counters {
 var<workgroup> wg_any_hit: atomic<u32>;
 var<workgroup> wg_child_alloc: atomic<u32>;
 var<workgroup> wg_shr_alloc: atomic<u32>;
+var<workgroup> wg_fb_alloc: atomic<u32>;
 var<workgroup> wg_dead_cnt: atomic<u32>;
 var<workgroup> wg_score_sum: atomic<u32>;
 var<workgroup> wg_k01_sum: atomic<u32>;
@@ -1718,6 +1751,7 @@ var<workgroup> wg_k23_sum: atomic<u32>;
 var<workgroup> wg_bs_sum: atomic<u32>;
 var<workgroup> wg_base_out: u32;
 var<workgroup> wg_shrapnel_base: u32;
+var<workgroup> wg_fb_base: u32;
 
 const TWO_PI: f32 = 6.28318530718;
 
@@ -1759,6 +1793,7 @@ fn main(
     atomicStore(&wg_any_hit, 0u);
     atomicStore(&wg_child_alloc, 0u);
     atomicStore(&wg_shr_alloc, 0u);
+    atomicStore(&wg_fb_alloc, 0u);
     atomicStore(&wg_dead_cnt, 0u);
     atomicStore(&wg_score_sum, 0u);
     atomicStore(&wg_k01_sum, 0u);
@@ -1797,12 +1832,16 @@ fn main(
   var rspin: i32 = 1;
   var my_out: u32 = 0u;
   var my_shrapnel: u32 = 0u;
+  var my_fb: u32 = 0u;
   var my_child_off: u32 = 0u;
   var my_shr_off: u32 = 0u;
+  var my_fb_off: u32 = 0u;
   var killed: bool = false;
   var deflected: bool = false;
   var impact_x: f32 = 0.0;
   var impact_y: f32 = 0.0;
+  var rock_cx: f32 = 0.0;
+  var rock_cy: f32 = 0.0;
 
   if (is_alive) {
     let pf = eval_rock_pos_frame(raw, uniforms.epoch_dt);
@@ -1818,6 +1857,8 @@ fn main(
     let half = fsize * 0.5;
     let rcx = rx + half;
     let rcy = ry - half;
+    rock_cx = rcx;
+    rock_cy = rcy;
     let rad = tier_radius(rsize);
 
     var kill_by_shield = false;
@@ -1955,6 +1996,10 @@ fn main(
       if (uniforms.shrapnel_enabled != 0u && uniforms.shrapnel_cap > 0u) {
         my_shrapnel = shrapnel_n;
       }
+      if (uniforms.fireball_enabled != 0u) {
+        my_fb = 1u;
+        my_fb_off = atomicAdd(&wg_fb_alloc, 1u);
+      }
       if (my_out > 0u) {
         my_child_off = atomicAdd(&wg_child_alloc, my_out);
       }
@@ -1994,6 +2039,13 @@ fn main(
     } else {
       wg_shrapnel_base = 0u;
     }
+    let wg_fb_total = atomicLoad(&wg_fb_alloc);
+    if (wg_fb_total > 0u) {
+      wg_fb_base = atomicAdd(&counters.fireball_head, wg_fb_total);
+      atomicMax(&counters.fireball_last_tick, uniforms.tick + 1u);
+    } else {
+      wg_fb_base = 0u;
+    }
 
     let s = atomicLoad(&wg_score_sum);
     if (s > 0u) {
@@ -2029,6 +2081,11 @@ fn main(
 
   if (!killed && !deflected) {
     return;
+  }
+
+  if (killed && my_fb != 0u) {
+    let fb_slot = uniforms.shrapnel_cap + ((wg_fb_base + my_fb_off) % GPU_FIREBALL_CAP_U);
+    shrapnelOut[fb_slot] = Shrapnel(rock_cx - 12.0, rock_cy + 12.0, rvx, rvy, uniforms.tick + 1u, 0u);
   }
 
   if (killed && my_shrapnel > 0u) {
@@ -2099,12 +2156,12 @@ struct RenderGpuState {
   alive_count: u32,
   render_rocks: u32,
   shrapnel_count: u32,
-  _pad: u32,
+  fireball_count: u32,
   dead_bullet_mask: vec4<u32>,
 };
 
 struct PassParams {
-  pass_kind: u32, // 0=ship+bullets, 1=shrapnel, 2=rocks, 3=stars, 4=raster_rocks
+  pass_kind: u32, // 0=ship+bullets, 1=shrapnel, 2=rocks, 3=stars, 4=raster_rocks, 5=fireballs
   _p0: u32,
   _p1: u32,
   _p2: u32,
@@ -2136,8 +2193,8 @@ const QUAD = array<vec2<f32>, 6>(
   vec2<f32>(0.0, 1.0)
 );
 
-const ATLAS_W: f32 = 1024.0;
-const ATLAS_H: f32 = 2320.0;
+const ATLAS_W: f32 = ${EASY_ATLAS_W}.0;
+const ATLAS_H: f32 = ${EASY_ATLAS_H}.0;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
@@ -2233,6 +2290,24 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
       u0 = f32(f * 24u);
       v0 = rs_base + 256.0;
     }
+  } else if (passParams.pass_kind == 5u) {
+    let fb_idx = u.shrapnel_cap + iid;
+    if (u.draw_fireball == 0u || iid >= min(gpuState.fireball_count, ${GPU_FIREBALL_CAP}u) || fb_idx >= arrayLength(&shrapnel)) { return out; }
+    let fb = shrapnel[fb_idx];
+    if (fb.birth == 0u) { return out; }
+    let born = fb.birth - 1u;
+    if (u.tick < born) { return out; }
+    let age = u.tick - born;
+    if (age >= ${DEFAULTS.fireballFrames}u) { return out; }
+    let fx = wrap_x(fb.x + fb.vx * f32(age));
+    let fy = wrap_y(fb.y - fb.vy * f32(age), ${DEFAULTS.fireballSize}.0);
+    px = round(fx);
+    py = round(fy) - ${DEFAULTS.fireballSize}.0;
+    w = ${DEFAULTS.fireballSize}.0;
+    h = ${DEFAULTS.fireballSize}.0;
+    z = 0.03;
+    u0 = ${FIREBALL_ATLAS_X}.0 + f32(age) * ${DEFAULTS.fireballSize}.0;
+    v0 = ${MISC_Y_OFFSET}.0;
   } else if (passParams.pass_kind == 4u) {
     if (iid != 0u) { return out; }
     px = 0.0;
@@ -2553,18 +2628,25 @@ export function cpuStepEasyReference(rocksIn, uniforms, countersU32, bulletDeadI
 }
 
 // Double-buffered non-blocking sync scheduler state machine.
-// Coordinates 2 staging slots ('idle' | 'mapping'), periodic every-N-tick syncs,
+// Coordinates 2 staging slots ('idle' | 'mapping'), periodic every-N-tick + adaptive wall-clock syncs,
 // immediate forced flushes (wave clear / toggle-off / save), and stale-wave token rejection.
-export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS } = {}) {
+export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS, adaptiveWallMs = 150, now = null } = {}) {
   let interval = sanitizeSyncTicks(syncIntervalTicks);
+  const wallMs = Math.max(16, Math.trunc(Number(adaptiveWallMs) || 150));
+  const nowFn = typeof now === 'function'
+    ? now
+    : () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
   let ticksSinceSync = 0;
   let waveToken = 1;
   const slots = ['idle', 'idle'];
   let nextSlot = 0;
   let inFlightCount = 0;
+  let lastSyncTimeMs = nowFn();
 
   return {
     getInterval: () => interval,
+    getAdaptiveWallMs: () => wallMs,
+    getLastSyncTimeMs: () => lastSyncTimeMs,
     setIntervalTicks(n) {
       interval = sanitizeSyncTicks(n);
       return interval;
@@ -2576,11 +2658,14 @@ export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS
     onWaveReset() {
       waveToken++;
       ticksSinceSync = 0;
+      lastSyncTimeMs = nowFn();
     },
-    onTickDispatched({ force = false, ticks = 1 } = {}) {
+    onTickDispatched({ force = false, ticks = 1, adaptive = false, nowMs = null } = {}) {
       const stepN = Math.max(1, Math.trunc(Number(ticks) || 1));
       ticksSinceSync += stepN;
-      if (!force && ticksSinceSync < interval) {
+      const curMs = nowMs === null || nowMs === undefined ? nowFn() : Number(nowMs);
+      const wallDue = Boolean(adaptive && Number.isFinite(curMs) && (curMs - lastSyncTimeMs >= wallMs));
+      if (!force && !wallDue && ticksSinceSync < interval) {
         return { shouldSync: false, slot: -1, waveToken };
       }
       let chosen = -1;
@@ -2599,7 +2684,8 @@ export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS
       nextSlot = chosen ^ 1;
       inFlightCount++;
       ticksSinceSync = 0;
-      return { shouldSync: true, slot: chosen, waveToken };
+      lastSyncTimeMs = Number.isFinite(curMs) ? curMs : nowFn();
+      return { shouldSync: true, slot: chosen, waveToken, wallDue: !force && wallDue };
     },
     completeSlot(slot, token) {
       if (slot !== 0 && slot !== 1) return { accepted: false };
@@ -2615,6 +2701,7 @@ export function createSyncScheduler({ syncIntervalTicks = DEFAULT_GPU_SYNC_TICKS
       slots[0] = 'idle';
       slots[1] = 'idle';
       inFlightCount = 0;
+      lastSyncTimeMs = nowFn();
     },
   };
 }

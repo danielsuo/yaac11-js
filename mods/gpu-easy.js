@@ -38,6 +38,7 @@ import {
   GPU_BUCKET_CELLS,
   GPU_BUCKET_SLOTS,
   GPU_CELL_SLAB_MASK_OFFSET,
+  GPU_FIREBALL_CAP,
   GPU_SHRAPNEL_CAP,
   MAX_GPU_BULLETS,
   MAX_GPU_SPEED,
@@ -87,10 +88,11 @@ const BULLET_STEP_UNIFORM_BATCH_BYTES = MAX_GPU_SPEED * BULLET_STEP_UNIFORM_STRI
 const SPAWN_UNIFORM_BYTES = 32;
 const DISPATCH_ARGS_BYTES = 32;
 const PASS_PARAMS_STRIDE = 256;
-const COUNTERS_STORAGE_BYTES = 48; // 12 x u32
+const COUNTERS_STORAGE_BYTES = 64; // 16 x u32 (first 48B copied to stagingBufs)
 const MOBILE_MAX_BIND_BYTES = 96 * 1024 * 1024; // 96 MiB/buffer cap (~12.58M rocks at 8 B/rock)
 const DESKTOP_MAX_BIND_BYTES = 256 * 1024 * 1024;
-const NEAR_WAVE_CLEAR_ROCKS = 16;
+const NEAR_WAVE_CLEAR_ROCKS = 64;
+const APPROACHING_WAVE_CLEAR_ROCKS = 256;
 
 export function detectMobileDevice(
   win = typeof window !== 'undefined' ? window : null,
@@ -189,6 +191,11 @@ export class WebGPUEasyEngine {
     this.lastKnownRocksAlive = 0;
     this.lastKnownTailCount = 0;
     this.lastKnownDeadCount = 0;
+    this._waveInitialRocks = 0;
+    this._lastSyncRocksAlive = 0;
+    this._lastSyncKills = 0;
+    this._lastSyncAliveDrop = 0;
+    this._hasActiveCombat = false;
     this.pendingSyncPromise = null;
     this._syncInFlightPromises = new Set();
 
@@ -217,6 +224,7 @@ export class WebGPUEasyEngine {
     this._simStateZeroU32 = new Uint32Array([0, 0, 0, 0]);
     this._simStateSpawnU32 = new Uint32Array([0, 0, 0, 0]);
     this._indirectZeroU32 = new Uint32Array([6, 0, 0, 0]);
+    this._indirectZero2U32 = new Uint32Array([6, 0, 0, 0, 6, 0, 0, 0]);
     this._indirectRenderU32 = new Uint32Array([6, 0, 0, 0]);
     this._renderStateInitU32 = new Uint32Array(RENDER_GPU_STATE_BYTES / 4);
     this._compactEpoch = 0;
@@ -322,7 +330,7 @@ export class WebGPUEasyEngine {
     const GPUTex = globalThis.GPUTextureUsage;
     const GPUShd = globalThis.GPUShaderStage;
 
-    // Atlas texture (1024 x 2320 RGBA8)
+    // Atlas texture (1024 x 2328 RGBA8)
     const atlas = packEasySpriteAtlasRgba(this.assets);
     this.atlasTex = dev.createTexture({
       size: [EASY_ATLAS_W, EASY_ATLAS_H, 1],
@@ -369,9 +377,9 @@ export class WebGPUEasyEngine {
       usage: GPUBuf.UNIFORM | GPUBuf.COPY_DST,
     });
 
-    this.passParamsBuf = dev.createBuffer({ size: PASS_PARAMS_STRIDE * 5, usage: GPUBuf.UNIFORM | GPUBuf.COPY_DST });
-    const passData = new Uint32Array((PASS_PARAMS_STRIDE * 5) / 4);
-    for (let k = 0; k < 5; k++) passData[(k * PASS_PARAMS_STRIDE) / 4] = k;
+    this.passParamsBuf = dev.createBuffer({ size: PASS_PARAMS_STRIDE * 6, usage: GPUBuf.UNIFORM | GPUBuf.COPY_DST });
+    const passData = new Uint32Array((PASS_PARAMS_STRIDE * 6) / 4);
+    for (let k = 0; k < 6; k++) passData[(k * PASS_PARAMS_STRIDE) / 4] = k;
     dev.queue.writeBuffer(this.passParamsBuf, 0, passData);
 
     this.countersBuf = dev.createBuffer({
@@ -387,7 +395,7 @@ export class WebGPUEasyEngine {
       usage: GPUBuf.STORAGE | GPUBuf.INDIRECT | GPUBuf.COPY_DST,
     });
     this.shrapnelIndirectBuf = dev.createBuffer({
-      size: 16,
+      size: 32,
       usage: GPUBuf.STORAGE | GPUBuf.INDIRECT | GPUBuf.COPY_DST,
     });
     this.renderGpuStateBuf = dev.createBuffer({
@@ -423,7 +431,7 @@ export class WebGPUEasyEngine {
       usage: GPUBuf.STORAGE | GPUBuf.COPY_DST,
     });
     this.shrapnelBuf = dev.createBuffer({
-      size: this.shrapnelCap * SHRAPNEL_STRIDE_BYTES,
+      size: (this.shrapnelCap + GPU_FIREBALL_CAP) * SHRAPNEL_STRIDE_BYTES,
       usage: GPUBuf.STORAGE | GPUBuf.COPY_DST,
     });
     this.stagingBufs = [
@@ -933,6 +941,11 @@ export class WebGPUEasyEngine {
     this.lastKnownRocksAlive = alive;
     this.lastKnownTailCount = alive;
     this.lastKnownDeadCount = 0;
+    this._waveInitialRocks = alive;
+    this._lastSyncRocksAlive = alive;
+    this._lastSyncKills = 0;
+    this._lastSyncAliveDrop = 0;
+    this._hasActiveCombat = false;
 
     this._simStateSpawnU32[0] = 0;
     this._simStateSpawnU32[1] = alive;
@@ -946,7 +959,7 @@ export class WebGPUEasyEngine {
     this._indirectRenderU32[2] = 0;
     this._indirectRenderU32[3] = 0;
     dev.queue.writeBuffer(this.renderIndirectBuf, 0, this._indirectRenderU32);
-    dev.queue.writeBuffer(this.shrapnelIndirectBuf, 0, this._indirectZeroU32);
+    dev.queue.writeBuffer(this.shrapnelIndirectBuf, 0, this._indirectZero2U32);
 
     this._renderStateInitU32.fill(0);
     this._renderStateInitU32[0] = alive;
@@ -956,7 +969,7 @@ export class WebGPUEasyEngine {
     const enc = dev.createCommandEncoder();
     enc.clearBuffer(this.countersBuf, 0, COUNTERS_STORAGE_BYTES);
     enc.clearBuffer(this.bulletDeadIdBuf, 0, BULLET_DEAD_TABLE_LEN * 4);
-    enc.clearBuffer(this.shrapnelBuf, 0, this.shrapnelCap * SHRAPNEL_STRIDE_BYTES);
+    enc.clearBuffer(this.shrapnelBuf, 0, (this.shrapnelCap + GPU_FIREBALL_CAP) * SHRAPNEL_STRIDE_BYTES);
     dev.queue.submit([enc.finish()]);
   }
 
@@ -1117,14 +1130,14 @@ export class WebGPUEasyEngine {
     return true;
   }
 
-  _packEpochMetaAndMaskAt(u, wordOff, s, bullets, start, bcount, epochDt = null) {
+  _packEpochMetaAndMaskAt(u, wordOff, s, bullets, start, bcount, epochDt = null, fireballEnabled = 0) {
     const dt = epochDt === null ? ((this.epochDt || 0) + 1) : epochDt;
     const maxHalf = this.waveMaxHalf || 32;
     const maxRad = maxHalf <= 12 ? 11 : (maxHalf <= 16 ? 14 : (maxHalf <= 24 ? 21 : 28));
     u[wordOff + STEP_EPOCH_META_U32_OFFSET] = dt >>> 0;
     u[wordOff + STEP_EPOCH_META_U32_OFFSET + 1] = this.fastRocks ? 1 : 0;
     u[wordOff + STEP_EPOCH_META_U32_OFFSET + 2] = maxHalf >>> 0;
-    u[wordOff + STEP_EPOCH_META_U32_OFFSET + 3] = 0;
+    u[wordOff + STEP_EPOCH_META_U32_OFFSET + 3] = fireballEnabled >>> 0;
 
     buildActiveCellMask800(this._activeMaskTmp, {
       bullets,
@@ -1190,7 +1203,11 @@ export class WebGPUEasyEngine {
       }
     }
 
-    this._packEpochMetaAndMaskAt(u, wordOff, s, bullets, start, bcount, epochDt);
+    const fireballEnabled = engine.config?.drawFireball ? 1 : 0;
+    this._hasActiveCombat = Boolean(
+      bcount > 0 || (s && s.shieldOn && (engine.destructoShield || engine.repulsorShield))
+    );
+    this._packEpochMetaAndMaskAt(u, wordOff, s, bullets, start, bcount, epochDt, fireballEnabled);
   }
 
   _bulletStepUploadBytes(bcount) {
@@ -1400,7 +1417,7 @@ export class WebGPUEasyEngine {
     u[10] = (this.epochDt || 0) >>> 0;
     u[11] = this.fastRocks ? 1 : 0;
     u[12] = (this.waveMaxHalf || 32) >>> 0;
-    u[13] = 0;
+    u[13] = engine.config?.drawFireball ? 1 : 0;
     u[14] = 0;
     u[15] = 0;
 
@@ -1465,7 +1482,11 @@ export class WebGPUEasyEngine {
       if (!accepted) return null;
 
       const folded = foldCounterBlock(view);
+      const prevAlive = this._lastSyncRocksAlive;
       this.lastKnownRocksAlive = folded.rocksAlive;
+      this._lastSyncRocksAlive = folded.rocksAlive;
+      this._lastSyncKills = folded.kills?.total || 0;
+      this._lastSyncAliveDrop = prevAlive > folded.rocksAlive ? (prevAlive - folded.rocksAlive) : 0;
       if (syncEpoch === this._compactEpoch) {
         this.lastKnownTailCount = folded.tailCount;
         this.lastKnownDeadCount = folded.deadCount;
@@ -1617,9 +1638,14 @@ export class WebGPUEasyEngine {
       );
     }
 
-    // Trigger immediate sync on low rock counts or explicit forceSync / every N ticks
+    // Trigger immediate sync on low rock counts, large cleared-rock deltas, ~150ms active-clearing cadence, or explicit forceSync
     const nearWaveClear = this.lastKnownRocksAlive <= NEAR_WAVE_CLEAR_ROCKS;
-    const plan = this.scheduler.onTickDispatched({ force: forceSync || nearWaveClear, ticks: n });
+    const deltaThreshold = Math.max(32, Math.floor((this._waveInitialRocks || 0) * 0.01));
+    const largeDelta = this._lastSyncKills >= deltaThreshold || this._lastSyncAliveDrop >= deltaThreshold;
+    const approachingClear = this.lastKnownRocksAlive <= APPROACHING_WAVE_CLEAR_ROCKS;
+    const adaptive = Boolean(this._hasActiveCombat || largeDelta || approachingClear || this._lastSyncKills > 0);
+    const forceAdaptive = forceSync || nearWaveClear || (largeDelta && this.scheduler.getTicksSinceSync() >= 2);
+    const plan = this.scheduler.onTickDispatched({ force: forceAdaptive, ticks: n, adaptive });
     if (shared) {
       this._pendingRebuildCount = rebuildCount;
       if (plan.shouldSync) {
@@ -1831,7 +1857,11 @@ export class WebGPUEasyEngine {
     pass.setBindGroup(1, this.renderPassBindGroup, [0]);
     pass.draw(6, 1 + bcount, 0, 0);
 
-    // 2. Shrapnel via indirect count (z = 0.02; 0 instances when idle)
+    // 2. Fireballs (z = 0.03) + Shrapnel (z = 0.02) via indirect counts (0 instances when idle)
+    if (engine.config?.drawFireball) {
+      pass.setBindGroup(1, this.renderPassBindGroup, [PASS_PARAMS_STRIDE * 5]);
+      pass.drawIndirect(this.shrapnelIndirectBuf, 16);
+    }
     if (engine.config?.drawShrapnel) {
       pass.setBindGroup(1, this.renderPassBindGroup, [PASS_PARAMS_STRIDE]);
       pass.drawIndirect(this.shrapnelIndirectBuf, 0);

@@ -2876,9 +2876,9 @@ export function initUnboundedScoreMod({ engine, ui, doc, win, storage, now } = {
             left = Math.round(easyRect.left + (easyRect.width - scoreW) / 2);
             top = Math.round(easyRect.top - scoreH - 8);
           } else {
-            top = Math.round(easyRect.top + (easyRect.height - scoreH) / 2);
-            left = easyRect.left - scoreW - 8 >= 6
-              ? Math.round(easyRect.left - scoreW - 8)
+            top = Math.round(easyRect.top);
+            left = easyRect.left - scoreW - 12 >= 6
+              ? Math.round(easyRect.left - scoreW - 12)
               : Math.round(easyRect.right + 8);
           }
         } else {

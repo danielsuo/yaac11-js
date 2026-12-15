@@ -1785,12 +1785,20 @@ export function initEasyButtonMod({ engine, ui, audio, doc, win, gpuEngine: inje
 
       if (isPortraitTouch) {
         const gapTop = Math.round(winRect.bottom);
-        const gap = Math.max(0, barTop - gapTop);
-        left = isExpanded && scoreEl
-          ? Math.max(6, Math.round((vw - dockW - 120) / 2))
-          : Math.round((vw - dockW) / 2);
-        top = Math.round(gapTop + Math.max(6, (gap - dockH) * 0.5));
-        top = Math.max(gapTop + 6, Math.min(Math.round(barTop - dockH - 6), top));
+        const scoreCollapsed = Boolean(scoreEl && scoreEl.classList?.contains('collapsed'));
+        const scoreW = scoreCollapsed ? (Math.round(scoreEl.getBoundingClientRect?.().width) || 112) : 0;
+        if (scoreEl && scoreCollapsed && !isExpanded) {
+          const pairGap = 12;
+          const pairStart = Math.max(6, Math.round((vw - (scoreW + pairGap + dockW)) / 2));
+          left = pairStart + scoreW + pairGap;
+        } else if (scoreEl && scoreCollapsed && isExpanded && dockW + 8 + scoreW <= vw - 12) {
+          left = Math.max(6, Math.round((vw - (dockW + 8 + scoreW)) / 2));
+        } else if (isExpanded && scoreEl) {
+          left = Math.max(6, Math.round((vw - dockW - 120) / 2));
+        } else {
+          left = Math.round((vw - dockW) / 2);
+        }
+        top = Math.max(gapTop + 6, Math.min(Math.round(barTop - dockH - 6), gapTop + 10));
       } else if (isLandscapeTouch) {
         if (padRect) {
           left = Math.round(padRect.left + (padRect.width - dockW) / 2);

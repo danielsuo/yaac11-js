@@ -21,7 +21,9 @@ import {
   EASY_ATLAS_W,
   FINALIZE_TICK_WGSL,
   FIND_BULLET_WINNERS_WGSL,
+  FIREBALL_ATLAS_X,
   GPU_CELL_SLAB_MASK_OFFSET,
+  GPU_FIREBALL_CAP,
   MAX_GPU_BULLETS,
   MAX_GPU_SPEED,
   MOBILE_DEFAULT_GPU_SYNC_TICKS,
@@ -59,7 +61,8 @@ import {
   initEasyButtonMod,
   sanitizeEasySettings,
 } from '../mods/easy-button.js';
-import { createUnboundedScoreController } from '../mods/unbounded-score.js';
+import { createUnboundedScoreController, initUnboundedScoreMod } from '../mods/unbounded-score.js';
+import { rectsOverlap } from '../mods/window-manager.js';
 import { GameState, ROCK_TIERS, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from '../src/constants.js';
 import { IndexedFramebuffer, loadGraphicsAssets } from '../src/assets.js';
 import { YaacEngine } from '../src/engine.js';
@@ -3626,6 +3629,383 @@ test('Wave F4: CPU/WASM hot-path parity — _destroyRocksBatch, repulsor mid-epo
     }
   } finally {
     setWasmSimdEnabled(prevWasm);
+  }
+});
+
+test('Wave F5: WebGPU fireball blast-ring parity, adaptive HUD sync scheduler, and mobile portrait ?touch=1 layout polish', async () => {
+  const assets = await getAssets();
+
+  // 1) Fireball sprite atlas packing + WGSL bindings/shader contracts (<= 8 storage buffers, <= 2 vertex storage buffers)
+  assert.equal(EASY_ATLAS_W, 1024);
+  assert.equal(EASY_ATLAS_H, 2328);
+  assert.equal(FIREBALL_ATLAS_X, 128);
+  assert.equal(GPU_FIREBALL_CAP, 512);
+
+  const { data: atlas } = packEasySpriteAtlasRgba(assets);
+  for (let f = 1; f <= 12; f++) {
+    const x0 = FIREBALL_ATLAS_X + (f - 1) * 24;
+    const y0 = 2304;
+    let opaque = 0;
+    for (let dy = 0; dy < 24; dy++) {
+      for (let dx = 0; dx < 24; dx++) {
+        const off = ((y0 + dy) * EASY_ATLAS_W + (x0 + dx)) * 4;
+        if (atlas[off + 3] > 0) opaque++;
+      }
+    }
+    assert.ok(opaque > 10, `fireball frame ${f} must pack opaque pixels at (${x0}, ${y0})`);
+  }
+
+  assert.ok(!STEP_EASY_WGSL.includes('@binding(9)'), 'STEP_EASY_WGSL must stay within 8 storage buffer floor');
+  assert.ok(!RENDER_EASY_WGSL.includes('@binding(4) var<storage'), 'RENDER_EASY_WGSL must stay within 2 vertex storage buffers');
+  assert.ok(STEP_EASY_WGSL.includes('fireball_enabled') && STEP_EASY_WGSL.includes('fireball_head'));
+  assert.ok(FINALIZE_TICK_WGSL.includes('shrapnelIndirect.fireball') && FINALIZE_TICK_WGSL.includes('fireball_count'));
+  assert.ok(RENDER_EASY_WGSL.includes('passParams.pass_kind == 5u') && RENDER_EASY_WGSL.includes('u.shrapnel_cap + iid'));
+
+  // 2) WebGPUEasyEngine fireball uniform wiring + renderFrame drawIndirect(offset 16) + 1.0 submit/frame + unchanged idle writeBytes
+  {
+    const prevMapMode = globalThis.GPUMapMode;
+    const prevBufUsage = globalThis.GPUBufferUsage;
+    globalThis.GPUMapMode = { READ: 1 };
+    globalThis.GPUBufferUsage = { STORAGE: 2, COPY_SRC: 4, COPY_DST: 8 };
+    try {
+      const fakeBuf = () => ({ destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {} });
+      const fEng = new WebGPUEasyEngine({ assets });
+      const writes = [];
+      const indirectDraws = [];
+      const passOffsets = [];
+      let submitCount = 0;
+      fEng.ready = true;
+      fEng.active = true;
+      fEng.rockCapacity = 8192;
+      fEng.lastKnownRocksAlive = 1000;
+      fEng.epochValid = true;
+      fEng.epochDt = 0;
+      fEng.stepUniformBuf = fakeBuf();
+      fEng.bulletStepUniformBuf = fakeBuf();
+      fEng.renderUniformBuf = fakeBuf();
+      fEng.epochRebuildUniformBuf = fakeBuf();
+      fEng.dispatchArgsBuf = fakeBuf();
+      fEng.activeDispatchArgsBuf = fakeBuf();
+      fEng.countersBuf = fakeBuf();
+      fEng.slabCellCountsBuf = fakeBuf();
+      fEng.activeRangesBuf = fakeBuf();
+      fEng.bucketRockIdsBuf = fakeBuf();
+      fEng.shrapnelIndirectBuf = fakeBuf();
+      fEng.renderIndirectBuf = fakeBuf();
+      fEng.renderGpuStateBuf = fakeBuf();
+      fEng.stagingBufs = [fakeBuf(), fakeBuf()];
+      fEng.countBufs = [fakeBuf(), fakeBuf()];
+      fEng.preparePipeline = {};
+      fEng.rebaseCompactPipeline = {};
+      fEng.countBucketsPipeline = {};
+      fEng.prefixSumBucketsPipeline = {};
+      fEng.scatterBucketsPipeline = {};
+      fEng.activePrepPipeline = {};
+      fEng.findWinnersPipeline = {};
+      fEng.stepPipeline = {};
+      fEng.finalizePipeline = {};
+      fEng.computeRasterPipeline = {};
+      fEng.renderPipeline = {};
+      fEng.rockRasterTex = {};
+      fEng.depthView = {};
+      fEng.prepareBindGroups = [{}, {}];
+      fEng.rebaseCompactBindGroups = [{}, {}];
+      fEng.countBucketsBindGroups = [{}, {}];
+      fEng.prefixSumBucketsBindGroups = [{}, {}];
+      fEng.scatterBucketsBindGroups = [{}, {}];
+      fEng.activePrepBindGroups = [{}, {}];
+      fEng.findWinnersBindGroups = [{}, {}];
+      fEng.stepBindGroups = [{}, {}];
+      fEng.finalizeBindGroups = [{}, {}];
+      fEng.computeRasterBindGroups = [{}, {}];
+      fEng.renderBindGroups = [{}, {}];
+      fEng.renderPassBindGroup = {};
+      fEng.bulletStepBindGroup = {};
+      fEng.device = {
+        queue: {
+          writeBuffer(buf, dstOff, data, srcOff = 0, len) {
+            const elemBytes = data.BYTES_PER_ELEMENT || 1;
+            const byteLen = len !== undefined ? len * elemBytes : (data.byteLength - srcOff * elemBytes);
+            writes.push({ buf, dstOff, byteLen });
+          },
+          submit(cmds) { submitCount += cmds.length; },
+        },
+        createCommandEncoder() {
+          return {
+            clearBuffer() {},
+            copyBufferToBuffer() {},
+            beginComputePass() {
+              return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {}, end() {} };
+            },
+            beginRenderPass() {
+              return {
+                setPipeline() {},
+                setBindGroup(idx, _bg, dynOffsets) {
+                  if (idx === 1 && Array.isArray(dynOffsets)) passOffsets.push(dynOffsets[0]);
+                },
+                draw() {},
+                drawIndirect(buf, off) { indirectDraws.push({ buf, off }); },
+                end() {},
+              };
+            },
+            finish() { return { ok: true }; },
+          };
+        },
+      };
+
+      const stars = [{ x: 10, y: 20, color: 5 }];
+      const engine = {
+        ship: { x: 250, y: 200, vx: 0, vy: 0, dir: 1, shieldOn: false },
+        bullets: [],
+        stars,
+        tick: 1,
+        rockSetIndex: 0,
+        config: { drawStarfield: true, drawShrapnel: true, drawFireball: true },
+      };
+
+      // Warm up star packing on frame 0
+      fEng.beginFrame();
+      fEng.stepTick(engine);
+      fEng.renderFrame(engine, {});
+      fEng.endFrame();
+      assert.equal(fEng._stepBatchU32[15], 1, 'StepUniforms word 15 sets fireball_enabled=1');
+      assert.equal(fEng._renderU32[13], 1, 'RenderUniforms word 13 sets draw_fireball=1');
+      assert.ok(passOffsets.includes(256 * 5), 'renderFrame selects pass_kind=5 for fireballs');
+      assert.ok(
+        indirectDraws.some((d) => d.buf === fEng.shrapnelIndirectBuf && d.off === 16),
+        'renderFrame draws fireballs via shrapnelIndirectBuf offset 16'
+      );
+
+      // Idle frame 1 with 0 bullets and cached stars: exact 320B writeBuffer (256B step + 64B render) & 1.0 submit/frame
+      writes.length = 0;
+      submitCount = 0;
+      passOffsets.length = 0;
+      indirectDraws.length = 0;
+      engine.config.drawFireball = false;
+      fEng.beginFrame();
+      fEng.stepTick(engine);
+      fEng.renderFrame(engine, {});
+      fEng.endFrame();
+      const totalWriteBytes = writes.reduce((acc, w) => acc + w.byteLen, 0);
+      assert.equal(totalWriteBytes, 256 + 64, 'idle frame preserves exact 320 B/frame writeBuffer budget');
+      assert.equal(submitCount, 1, '1.0 queue.submit()/frame invariant preserved');
+      assert.ok(!passOffsets.includes(256 * 5), 'drawFireball=false skips fireball pass');
+
+      // Adaptive sync triggers inside WebGPUEasyEngine.commitSubSteps:
+      // (a) nearWaveClear (<= 64 rocks alive), (b) largeDelta (>= 1% wave), (c) _hasActiveCombat
+      let copyCount = 0;
+      const origCreateEnc = fEng.device.createCommandEncoder.bind(fEng.device);
+      fEng.device.createCommandEncoder = () => {
+        const enc = origCreateEnc();
+        const origCopy = enc.copyBufferToBuffer.bind(enc);
+        enc.copyBufferToBuffer = (src, srcOff, dst, dstOff, sz) => {
+          if (src === fEng.countersBuf && (dst === fEng.stagingBufs[0] || dst === fEng.stagingBufs[1])) {
+            copyCount++;
+          }
+          return origCopy(src, srcOff, dst, dstOff, sz);
+        };
+        return enc;
+      };
+      fEng.scheduler = createSyncScheduler({ syncIntervalTicks: 1000, adaptiveWallMs: 100000 });
+      fEng._waveInitialRocks = 10000;
+      fEng.lastKnownRocksAlive = 50; // <= 64 (nearWaveClear)
+      fEng._lastSyncAliveDrop = 0;
+      fEng._lastSyncKills = 0;
+      fEng._hasActiveCombat = false;
+      fEng.beginFrame();
+      fEng.packSubStep(0, engine);
+      fEng.commitSubSteps(1);
+      fEng.endFrame();
+      assert.equal(copyCount, 1, 'nearWaveClear triggers adaptive counter sync before 1000-tick interval');
+      fEng.scheduler.completeSlot(0, fEng.waveToken);
+
+      fEng.lastKnownRocksAlive = 5000;
+      fEng._lastSyncAliveDrop = 200; // 200 >= 1% of 10000 (largeDelta)
+      // Requires >= 2 ticks elapsed before largeDelta fires on the next tick
+      for (let t = 0; t < 3; t++) {
+        fEng.beginFrame();
+        fEng.packSubStep(0, engine);
+        fEng.commitSubSteps(1);
+        fEng.endFrame();
+      }
+      assert.equal(copyCount, 2, 'largeDelta (>=1% wave) triggers adaptive counter sync');
+      fEng.scheduler.completeSlot(1, fEng.waveToken);
+
+      fEng._lastSyncAliveDrop = 0;
+      let combatNow = 1000;
+      fEng.scheduler = createSyncScheduler({ syncIntervalTicks: 1000, adaptiveWallMs: 150, now: () => combatNow });
+      combatNow = 1200; // >= 150ms since scheduler init
+      const combatEngine = { ...engine, destructoShield: true, ship: { ...engine.ship, shieldOn: true } };
+      fEng.beginFrame();
+      fEng.packSubStep(0, combatEngine);
+      fEng.commitSubSteps(1);
+      fEng.endFrame();
+      assert.equal(copyCount, 3, '_hasActiveCombat + wallMs triggers adaptive counter sync');
+    } finally {
+      if (prevMapMode === undefined) delete globalThis.GPUMapMode;
+      else globalThis.GPUMapMode = prevMapMode;
+      if (prevBufUsage === undefined) delete globalThis.GPUBufferUsage;
+      else globalThis.GPUBufferUsage = prevBufUsage;
+    }
+  }
+
+  // 3) Adaptive HUD sync scheduler: wall-clock ~150ms during active clearing + delta threshold + near-wave-clear + backpressure safety
+  {
+    let fakeNow = 1000;
+    const sched = createSyncScheduler({ syncIntervalTicks: 30, adaptiveWallMs: 150, now: () => fakeNow });
+
+    // Non-adaptive does not sync early even after 500ms
+    fakeNow = 1500;
+    assert.equal(sched.onTickDispatched({ adaptive: false }).shouldSync, false);
+
+    // Adaptive syncs crisply at >= 150ms even with mobile 30-tick interval!
+    fakeNow = 1000;
+    sched.reset();
+    assert.equal(sched.onTickDispatched({ adaptive: true, nowMs: 1050 }).shouldSync, false);
+    const sWall = sched.onTickDispatched({ adaptive: true, nowMs: 1150 });
+    assert.equal(sWall.shouldSync, true);
+    assert.equal(sWall.wallDue, true);
+    assert.equal(sWall.slot, 0);
+
+    // Second adaptive sync after 150ms uses slot 1; third while both mapping returns backpressure without double-mapping!
+    const sWall2 = sched.onTickDispatched({ adaptive: true, nowMs: 1300 });
+    assert.equal(sWall2.shouldSync, true);
+    assert.equal(sWall2.slot, 1);
+    const sBlocked = sched.onTickDispatched({ force: true, adaptive: true, nowMs: 1500 });
+    assert.equal(sBlocked.shouldSync, false);
+    assert.equal(sBlocked.backpressure, true);
+    assert.deepEqual(sched.getSlotStates(), ['mapping', 'mapping']);
+    sched.completeSlot(0, sWall.waveToken);
+    sched.completeSlot(1, sWall2.waveToken);
+    assert.deepEqual(sched.getSlotStates(), ['idle', 'idle']);
+  }
+
+  // 4) Mobile ?touch=1 (390x844) portrait layout tightens playfield-to-dock gap without overlap
+  {
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const makeLayoutEl = (tag) => {
+      const listeners = new Map();
+      const classes = new Set();
+      let _rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        style: {},
+        dataset: {},
+        children: [],
+        textContent: '',
+        classList: {
+          add: (...xs) => xs.forEach((x) => classes.add(x)),
+          remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+          toggle: (x, f) => {
+            if (f === undefined) { if (classes.has(x)) classes.delete(x); else classes.add(x); }
+            else if (f) classes.add(x); else classes.delete(x);
+            return classes.has(x);
+          },
+          contains: (x) => classes.has(x),
+        },
+        appendChild(c) { this.children.push(c); return c; },
+        append(...cs) { this.children.push(...cs); },
+        remove() {},
+        setAttribute() {},
+        getAttribute() { return null; },
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        removeEventListener() {},
+        closest() { return null; },
+        querySelector() { return null; },
+        blur() {},
+        setRect(r) { _rect = { ...r }; },
+        getBoundingClientRect() {
+          const left = el.style.left ? parseFloat(el.style.left) : _rect.left;
+          const top = el.style.top ? parseFloat(el.style.top) : _rect.top;
+          const w = el.style.width ? parseFloat(el.style.width) : _rect.width;
+          const h = el.style.height ? parseFloat(el.style.height) : _rect.height;
+          return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+        },
+      };
+      Object.defineProperty(el, 'className', {
+        get: () => [...classes].join(' '),
+        set: (v) => { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      });
+      return el;
+    };
+
+    try {
+      const head = makeLayoutEl('head');
+      const body = makeLayoutEl('body');
+      body.classList.add('yaac-touch-portrait');
+      const desktop = makeLayoutEl('div');
+      const windowEl = makeLayoutEl('div');
+      windowEl.setRect({ left: 5, top: 48, width: 380, height: 291 });
+      const touchBar = makeLayoutEl('div');
+      touchBar.setRect({ left: 105, top: 656, width: 180, height: 34 });
+      const byId = new Map();
+      const doc = {
+        head,
+        body,
+        hidden: false,
+        createElement(tag) {
+          const node = makeLayoutEl(tag);
+          Object.defineProperty(node, 'id', {
+            get: () => node._id || '',
+            set: (v) => {
+              node._id = v;
+              if (v) byId.set(v, node);
+              if (v === 'yaac-easy-dock') node.setRect({ left: 0, top: 0, width: 112, height: 151 });
+              if (v === 'yaac-score-dock') node.setRect({ left: 0, top: 0, width: 112, height: 87 });
+            },
+          });
+          return node;
+        },
+        getElementById: (id) => byId.get(id) || null,
+        querySelector: (sel) => (sel === '.yaac-touch-bar' ? touchBar : null),
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      const win = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
+      globalThis.window = win;
+      globalThis.document = doc;
+
+      const ui = {
+        desktop,
+        windowEl,
+        playfieldW: 500,
+        playfieldH: 400,
+        maximized: false,
+        fitToViewport() {},
+        render() {},
+        syncHud() {},
+        syncMenuStates() {},
+        openModal() {},
+      };
+      const eng = new YaacEngine(assets, { instantTransitions: true });
+      const easyMod = initEasyButtonMod({ engine: eng, ui, doc, win });
+      const scoreMod = initUnboundedScoreMod({ engine: eng, ui, doc, win, storage: null });
+
+      const gameR = windowEl.getBoundingClientRect();
+      const easyR = easyMod.dock.getBoundingClientRect();
+      const scoreR = scoreMod.dock.getBoundingClientRect();
+      const barR = touchBar.getBoundingClientRect();
+
+      assert.ok(gameR.top <= 20, `portrait game.top tightened (got ${gameR.top})`);
+      assert.equal(easyR.top - gameR.bottom, 10, 'EASY dock anchored 10px below #game-window');
+      assert.equal(scoreR.top - gameR.bottom, 10, 'SCORE+ dock anchored 10px below #game-window');
+      assert.equal(rectsOverlap(gameR, easyR), false);
+      assert.equal(rectsOverlap(gameR, scoreR), false);
+      assert.equal(rectsOverlap(scoreR, easyR), false);
+      assert.equal(rectsOverlap(easyR, barR), false);
+      assert.equal(rectsOverlap(scoreR, barR), false);
+
+      scoreMod.destroy();
+      easyMod.destroy();
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+    }
   }
 });
 

@@ -445,6 +445,9 @@ export function acquireWindowManager({ ui, doc, win } = {}) {
           ui.windowEl.style.left = `${clamped.left}px`;
           ui.windowEl.style.top = `${clamped.top}px`;
           ui.windowEl.style.margin = '0';
+        } else if (d.body?.classList?.contains('yaac-touch-portrait') && !ui.maximized && ui.windowEl?.style) {
+          const topPad = Math.max(12, Math.min(20, Math.round(vh * 0.022)));
+          ui.windowEl.style.top = `${topPad}px`;
         }
         if (easyEntry) easyEntry.onLayout?.(null, { vw, vh, touch: true });
         if (scoreEntry) scoreEntry.onLayout?.(null, { vw, vh, touch: true });
