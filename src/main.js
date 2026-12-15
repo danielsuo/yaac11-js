@@ -75,9 +75,15 @@ async function boot() {
       const dt = now - lastTime;
       lastTime = now;
       if (!ui.isMenuOpen() && !engine.modalOpen) {
-        const stepped = engine.advanceMs(dt);
-        if (stepped > 0) {
-          ui.render(false);
+        const hook = ui._gpuEasyHook;
+        if (hook?.beginFrame) hook.beginFrame();
+        try {
+          const stepped = engine.advanceMs(dt);
+          if (stepped > 0) {
+            ui.render(false);
+          }
+        } finally {
+          if (hook?.endFrame) hook.endFrame();
         }
       }
       requestAnimationFrame(frame);

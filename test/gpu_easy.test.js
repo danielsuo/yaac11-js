@@ -5,9 +5,15 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
+  BUILD_ACTIVE_PREP_WGSL,
   BULLET_DEAD_TABLE_LEN,
   BULLET_GRID_COLS,
   BULLET_GRID_ROWS,
+  BULLET_GRID_THRESHOLD,
+  BULLET_STEP_GRID_U32_OFFSET,
+  BULLET_STEP_UNIFORM_BYTES,
+  BULLET_STEP_UNIFORM_STRIDE,
+  COMPUTE_RASTER_WGSL,
   COUNTERS_U32,
   DEFAULT_GPU_SPEED,
   DEFAULT_GPU_SYNC_TICKS,
@@ -15,18 +21,23 @@ import {
   EASY_ATLAS_W,
   FINALIZE_TICK_WGSL,
   FIND_BULLET_WINNERS_WGSL,
+  GPU_CELL_SLAB_MASK_OFFSET,
   MAX_GPU_BULLETS,
   MAX_GPU_SPEED,
   MOBILE_DEFAULT_GPU_SYNC_TICKS,
   MOBILE_GPU_SHRAPNEL_CAP,
   MOBILE_MAX_RENDER_ROCKS,
+  PREFIX_SUM_BUCKETS_WGSL,
   PREPARE_DISPATCH_WGSL,
   RENDER_EASY_WGSL,
+  RENDER_STAR_U32_OFFSET,
+  RENDER_UNIFORM_BYTES,
   ROCK_STRIDE_BYTES,
   SHRAPNEL_STRIDE_BYTES,
   SPAWN_WAVE_WGSL,
   STEP_BULLETS_U32_OFFSET,
   STEP_EASY_WGSL,
+  STEP_UNIFORM_BYTES,
   STEP_UNIFORM_HEADER_U32S,
   addCarrySafeScore,
   buildBulletBitmaskGrid,
@@ -893,24 +904,30 @@ test('Regression: async readBackRocks race holds CPU stepTick, restores while PA
 test('Regression: _packStepUniforms uploads newest MAX_GPU_BULLETS and shaders clamp ROCK_COUNT & dead table', async () => {
   const assets = await getAssets();
   const gpuEng = new WebGPUEasyEngine({ assets });
-  let written = null;
+  let writtenStep = null;
+  let writtenBullets = null;
+  gpuEng.stepUniformBuf = { tag: 'step' };
+  gpuEng.bulletStepUniformBuf = { tag: 'bullets' };
   gpuEng.device = {
     queue: {
-      writeBuffer(buf, offset, data) {
-        written = new Uint32Array(data.slice(0));
+      writeBuffer(buf, _offset, data, srcOff = 0, len = data.byteLength) {
+        const view = ArrayBuffer.isView(data)
+          ? new Uint32Array(data.buffer.slice(data.byteOffset + srcOff, data.byteOffset + srcOff + len))
+          : new Uint32Array(data.slice(0));
+        if (buf === gpuEng.stepUniformBuf) writtenStep = view;
+        if (buf === gpuEng.bulletStepUniformBuf) writtenBullets = view;
       },
     },
   };
-  gpuEng.stepUniformBuf = {};
   const bullets = [];
   for (let i = 1; i <= 200; i++) {
     bullets.push({ x: i, y: 100, vx: 1, vy: 0, _gpuId: i, dead: false });
   }
   gpuEng._packStepUniforms({ ship: { x: 250, y: 200, vx: 0, vy: 0, shieldOn: false }, bullets, tick: 10, config: { drawShrapnel: false } });
-  assert.equal(written[7], MAX_GPU_BULLETS);
+  assert.equal(writtenStep[7], MAX_GPU_BULLETS);
   // First uploaded bullet must be newest-window start: 200 - 128 + 1 = 73!
-  assert.equal(written[STEP_BULLETS_U32_OFFSET + 4], 200 - MAX_GPU_BULLETS + 1);
-  assert.equal(written[STEP_BULLETS_U32_OFFSET + (MAX_GPU_BULLETS - 1) * 8 + 4], 200);
+  assert.equal(writtenBullets[4], 200 - MAX_GPU_BULLETS + 1);
+  assert.equal(writtenBullets[(MAX_GPU_BULLETS - 1) * 8 + 4], 200);
 
   assert.ok(STEP_EASY_WGSL.includes('array<atomic<u32>, 1152>'));
   assert.ok(RENDER_EASY_WGSL.includes('min(gpuState.alive_count, arrayLength(&rocks))'));
@@ -927,6 +944,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   const writes = [];
   const submits = [];
   const stepOffsets = [];
+  const stepBulletOffsets = [];
   const finPasses = [];
   const fakeBuf = () => ({ destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {} });
   const gpuEng = new WebGPUEasyEngine({ assets, isMobile: true });
@@ -938,6 +956,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.rockCapacity = 8192;
   gpuEng.lastKnownRocksAlive = 1000;
   gpuEng.stepUniformBuf = fakeBuf();
+  gpuEng.bulletStepUniformBuf = fakeBuf();
   gpuEng.epochRebuildUniformBuf = fakeBuf();
   gpuEng.dispatchArgsBuf = fakeBuf();
   gpuEng.activeDispatchArgsBuf = fakeBuf();
@@ -965,6 +984,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.findWinnersBindGroups = [{}, {}];
   gpuEng.stepBindGroups = [{}, {}];
   gpuEng.finalizeBindGroups = [{}, {}];
+  gpuEng.bulletStepBindGroup = {};
   gpuEng.epochValid = true;
   gpuEng.epochDt = 0;
   gpuEng.spawnWave = () => { gpuEng.lastKnownRocksAlive = 1000; return true; };
@@ -975,7 +995,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   gpuEng.device = {
     queue: {
       writeBuffer(buf, dstOff, data, srcOff, len) {
-        writes.push({ dstOff, len });
+        writes.push({ buf, dstOff, len });
       },
       submit(cmds) {
         submits.push(cmds);
@@ -989,9 +1009,10 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
           let pipe = null;
           return {
             setPipeline(p) { pipe = p; },
-            setBindGroup(_idx, _bg, dyn) {
-              if (pipe === gpuEng.stepPipeline) stepOffsets.push(dyn?.[0] ?? -1);
-              if (pipe === gpuEng.finalizePipeline) finPasses.push(dyn?.[0] ?? -1);
+            setBindGroup(idx, _bg, dyn) {
+              if (pipe === gpuEng.stepPipeline && idx === 0) stepOffsets.push(dyn?.[0] ?? -1);
+              if (pipe === gpuEng.stepPipeline && idx === 1) stepBulletOffsets.push(dyn?.[0] ?? -1);
+              if (pipe === gpuEng.finalizePipeline && idx === 0) finPasses.push(dyn?.[0] ?? -1);
             },
             dispatchWorkgroups() {},
             dispatchWorkgroupsIndirect() {},
@@ -1014,6 +1035,7 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   writes.length = 0;
   submits.length = 0;
   stepOffsets.length = 0;
+  stepBulletOffsets.length = 0;
   finPasses.length = 0;
 
   // 1) advanceMs(55) at gpuSpeed=4 -> 4 batched sub-steps in 1 command encoder + 1 queue.submit!
@@ -1021,10 +1043,18 @@ test('Batched GPU sub-stepping (packSubStep + commitSubSteps) and mobile default
   assert.equal(stepped, 4);
   assert.equal(submits.length, 1, '4x GPU sub-steps must submit in 1 queue.submit');
   assert.deepEqual(stepOffsets, [0, STEP_UNIFORM_STRIDE, STEP_UNIFORM_STRIDE * 2, STEP_UNIFORM_STRIDE * 3]);
+  assert.deepEqual(stepBulletOffsets, [0, BULLET_STEP_UNIFORM_STRIDE, BULLET_STEP_UNIFORM_STRIDE * 2, BULLET_STEP_UNIFORM_STRIDE * 3]);
   assert.deepEqual(finPasses, [STEP_UNIFORM_STRIDE * 3], 'finalizePass runs once at the end of the batch');
   assert.equal(writes[0].len, 4 * STEP_UNIFORM_STRIDE);
 
-  // 2) stepTicks(6) -> batches all 6 sub-steps into 1 queue.submit!
+  // 2) Zero-bullet sub-step skips bulletStepUniformBuf upload completely & binds offset 0!
+  writes.length = 0;
+  stepBulletOffsets.length = 0;
+  gpuEng.stepTick({ ship: engine.ship, bullets: [], tick: engine.tick, config: engine.config });
+  assert.equal(writes.some((w) => w.buf === gpuEng.bulletStepUniformBuf), false, 'zero-bullet step skips bullet uniform upload');
+  assert.deepEqual(stepBulletOffsets, [0]);
+
+  // 3) stepTicks(6) -> batches all 6 sub-steps into 1 queue.submit!
   submits.length = 0;
   stepOffsets.length = 0;
   finPasses.length = 0;
@@ -3091,6 +3121,302 @@ test('Wave F2: compact 16B bucketProxy (24M cap), zero persistent subCellOf, 64K
     }
   } finally {
     setWasmSimdEnabled(prevSimd);
+  }
+});
+
+test('Wave F3: split StepUniforms/BulletStepUniforms, cellSlabMask O(1) skip + recull_wg_cells, and lazy packed RenderUniforms', async () => {
+  const assets = await getAssets();
+
+  // 1) Binary uniform layout & shader contracts
+  assert.equal(STEP_UNIFORM_BYTES, 176);
+  assert.equal(STEP_UNIFORM_STRIDE, 256);
+  assert.equal(BULLET_STEP_UNIFORM_BYTES, 16896);
+  assert.equal(BULLET_GRID_THRESHOLD, 16);
+  assert.equal(GPU_CELL_SLAB_MASK_OFFSET, 25633);
+  assert.equal(RENDER_UNIFORM_BYTES, 5760);
+
+  assert.ok(PREFIX_SUM_BUCKETS_WGSL.includes('slabCellStart[GPU_CELL_SLAB_MASK_OFFSET_U + c] = mask'));
+  assert.ok(BUILD_ACTIVE_PREP_WGSL.includes('slabCellStart[GPU_CELL_SLAB_MASK_OFFSET_U + i]'));
+  assert.ok(COMPUTE_RASTER_WGSL.includes('recull_wg_cells'));
+  assert.ok(COMPUTE_RASTER_WGSL.includes('countLeadingZeros(avail)'));
+  assert.ok(FIND_BULLET_WINNERS_WGSL.includes('bcount <= BULLET_GRID_THRESHOLD_U'));
+  assert.ok(STEP_EASY_WGSL.includes('bcount <= BULLET_GRID_THRESHOLD_U'));
+  assert.ok(FINALIZE_TICK_WGSL.includes('var<uniform> bulletData: BulletStepUniforms'));
+  assert.ok(RENDER_EASY_WGSL.includes('unpack4x8unorm(st.rgba)'));
+
+  // 2) Lazy RenderUniforms upload + packed rgba stars + bcount<=16 grid skip
+  const gpuEng = new WebGPUEasyEngine({ assets });
+  const writes = [];
+  gpuEng.stepUniformBuf = { tag: 'step' };
+  gpuEng.bulletStepUniformBuf = { tag: 'bullets' };
+  gpuEng.renderUniformBuf = { tag: 'render' };
+  gpuEng.device = {
+    queue: {
+      writeBuffer(buf, dstOff, data, srcOff = 0, len) {
+        const elemBytes = data.BYTES_PER_ELEMENT || 1;
+        const byteLen = len !== undefined ? len * elemBytes : (data.byteLength - srcOff * elemBytes);
+        const bufCopy = ArrayBuffer.isView(data)
+          ? new Uint32Array(data.buffer.slice(data.byteOffset + srcOff * elemBytes, data.byteOffset + srcOff * elemBytes + byteLen))
+          : new Uint32Array(data.slice(0));
+        writes.push({ buf, dstOff, byteLen, u32: bufCopy });
+      },
+    },
+  };
+
+  const starsA = [{ x: 10, y: 20, color: 5 }, { x: 30, y: 40, color: 12 }];
+  const starsB = [{ x: 50, y: 60, color: 9 }];
+  const baseEngine = {
+    ship: { x: 250, y: 200, vx: 0, vy: 0, dir: 1, shieldOn: false },
+    bullets: [],
+    stars: starsA,
+    tick: 1,
+    rockSetIndex: 0,
+    config: { drawStarfield: true, drawShrapnel: false },
+  };
+
+  // First render pack uploads full RENDER_UNIFORM_BYTES (5760 B) including packed stars
+  gpuEng._packRenderUniforms(baseEngine);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].byteLen, RENDER_UNIFORM_BYTES);
+  const pOff = (5 & 255) * 4;
+  const expRgba = ((assets.palette[pOff] & 255) | ((assets.palette[pOff + 1] & 255) << 8) | ((assets.palette[pOff + 2] & 255) << 16) | 0xFF000000) >>> 0;
+  assert.equal(writes[0].u32[RENDER_STAR_U32_OFFSET + 2], expRgba);
+
+  // Second render pack with 0 bullets and same stars uploads only 64 B header!
+  writes.length = 0;
+  gpuEng._packRenderUniforms(baseEngine);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].byteLen, 64);
+
+  // Render pack with 3 bullets and same stars uploads 64 + 3*32 = 160 B!
+  writes.length = 0;
+  baseEngine.bullets = [
+    { x: 10, y: 20, vx: 1, vy: 0, _gpuId: 1, dead: false },
+    { x: 15, y: 25, vx: 1, vy: 0, _gpuId: 2, dead: false },
+    { x: 20, y: 30, vx: 1, vy: 0, _gpuId: 3, dead: false },
+  ];
+  gpuEng._packRenderUniforms(baseEngine);
+  assert.equal(writes[0].byteLen, 64 + 3 * 32);
+
+  // Changing stars array reference triggers full 5760 B upload again
+  writes.length = 0;
+  baseEngine.stars = starsB;
+  gpuEng._packRenderUniforms(baseEngine);
+  assert.equal(writes[0].byteLen, RENDER_UNIFORM_BYTES);
+
+  // 3) Step uniforms: bcount <= 16 skips CPU buildBulletBitmaskGrid & uploads only bcount*32 B; bcount > 16 populates full grid
+  writes.length = 0;
+  gpuEng._bulletStepBatchU32.fill(0xDEADBEEF);
+  baseEngine.bullets = Array.from({ length: 5 }, (_, i) => ({ x: 100 + i * 20, y: 200, vx: 1, vy: 0, _gpuId: i + 1, dead: false }));
+  gpuEng._packStepUniforms(baseEngine);
+  const smallWrite = writes.find((w) => w.buf === gpuEng.bulletStepUniformBuf);
+  assert.ok(smallWrite);
+  assert.equal(smallWrite.byteLen, 5 * 32, 'bcount <= 16 uploads only active bullet entries (5 * 32 = 160 B)');
+  assert.equal(gpuEng._bulletStepBatchU32[BULLET_STEP_GRID_U32_OFFSET], 0xDEADBEEF, 'bcount <= 16 skips bullet_grid fill');
+
+  writes.length = 0;
+  baseEngine.bullets = Array.from({ length: 20 }, (_, i) => ({ x: 100 + i * 10, y: 200, vx: 1, vy: 0, _gpuId: i + 1, dead: false }));
+  gpuEng._packStepUniforms(baseEngine);
+  const bigWrite = writes.find((w) => w.buf === gpuEng.bulletStepUniformBuf);
+  assert.ok(bigWrite);
+  assert.equal(bigWrite.byteLen, BULLET_STEP_UNIFORM_BYTES, 'bcount > 16 uploads full BULLET_STEP_UNIFORM_BYTES (16,896 B)');
+  let nonZeroGrid = 0;
+  for (let w = BULLET_STEP_GRID_U32_OFFSET; w < bigWrite.u32.length; w++) {
+    if (bigWrite.u32[w] !== 0) { nonZeroGrid++; break; }
+  }
+  assert.ok(nonZeroGrid > 0, 'bcount > 16 populates bullet_grid');
+
+  // 4) Single-submit frame loop + 16x low-bullet writeBytes + back-to-back commitSubSteps flush ordering
+  {
+    const prevMapMode = globalThis.GPUMapMode;
+    const prevBufUsage = globalThis.GPUBufferUsage;
+    globalThis.GPUMapMode = { READ: 1 };
+    globalThis.GPUBufferUsage = { STORAGE: 2, COPY_SRC: 4, COPY_DST: 8 };
+    try {
+    const fakeBuf = () => ({ destroy() {}, mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(64), unmap() {} });
+    const fEng = new WebGPUEasyEngine({ assets });
+    let encodersCreated = 0;
+    let submitCount = 0;
+    let renderPasses = 0;
+    let computePasses = 0;
+    const frameWrites = [];
+    const events = [];
+    fEng.ready = true;
+    fEng.active = true;
+    fEng.rockCapacity = 8192;
+    fEng.lastKnownRocksAlive = 1000;
+    fEng.epochValid = true;
+    fEng.epochDt = 0;
+    fEng.stepUniformBuf = fakeBuf();
+    fEng.bulletStepUniformBuf = fakeBuf();
+    fEng.renderUniformBuf = fakeBuf();
+    fEng.epochRebuildUniformBuf = fakeBuf();
+    fEng.dispatchArgsBuf = fakeBuf();
+    fEng.activeDispatchArgsBuf = fakeBuf();
+    fEng.countersBuf = fakeBuf();
+    fEng.slabCellCountsBuf = fakeBuf();
+    fEng.activeRangesBuf = fakeBuf();
+    fEng.bucketRockIdsBuf = fakeBuf();
+    fEng.stagingBufs = [fakeBuf(), fakeBuf()];
+    fEng.countBufs = [fakeBuf(), fakeBuf()];
+    fEng.preparePipeline = {};
+    fEng.rebaseCompactPipeline = {};
+    fEng.countBucketsPipeline = {};
+    fEng.prefixSumBucketsPipeline = {};
+    fEng.scatterBucketsPipeline = {};
+    fEng.activePrepPipeline = {};
+    fEng.findWinnersPipeline = {};
+    fEng.stepPipeline = {};
+    fEng.finalizePipeline = {};
+    fEng.computeRasterPipeline = {};
+    fEng.renderPipeline = {};
+    fEng.rockRasterTex = {};
+    fEng.depthView = {};
+    fEng.prepareBindGroups = [{}, {}];
+    fEng.rebaseCompactBindGroups = [{}, {}];
+    fEng.countBucketsBindGroups = [{}, {}];
+    fEng.prefixSumBucketsBindGroups = [{}, {}];
+    fEng.scatterBucketsBindGroups = [{}, {}];
+    fEng.activePrepBindGroups = [{}, {}];
+    fEng.findWinnersBindGroups = [{}, {}];
+    fEng.stepBindGroups = [{}, {}];
+    fEng.finalizeBindGroups = [{}, {}];
+    fEng.computeRasterBindGroups = [{}, {}];
+    fEng.renderBindGroups = [{}, {}];
+    fEng.renderPassBindGroup = {};
+    fEng.bulletStepBindGroup = {};
+    fEng.device = {
+      queue: {
+        writeBuffer(buf, dstOff, data, srcOff = 0, len) {
+          const elemBytes = data.BYTES_PER_ELEMENT || 1;
+          const byteLen = len !== undefined ? len * elemBytes : (data.byteLength - srcOff * elemBytes);
+          frameWrites.push({ buf, dstOff, byteLen });
+          events.push({ type: 'write', buf, byteLen });
+        },
+        submit(cmds) {
+          submitCount += cmds.length;
+          events.push({ type: 'submit', count: cmds.length });
+        },
+      },
+      createCommandEncoder() {
+        encodersCreated += 1;
+        return {
+          clearBuffer() {},
+          copyBufferToBuffer() {},
+          beginComputePass() {
+            computePasses += 1;
+            return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {}, end() {} };
+          },
+          beginRenderPass() {
+            renderPasses += 1;
+            return { setPipeline() {}, setBindGroup() {}, draw() {}, drawIndirect() {}, end() {} };
+          },
+          finish() { return { ok: true }; },
+        };
+      },
+    };
+
+    const targetView = {};
+    fEng.beginFrame();
+    fEng.stepTick(baseEngine);
+    assert.equal(submitCount, 0, 'stepTick inside beginFrame defers submit');
+    fEng.renderFrame(baseEngine, targetView);
+    assert.equal(submitCount, 0, 'renderFrame inside beginFrame defers submit until endFrame');
+    fEng.endFrame();
+    assert.equal(encodersCreated, 1, 'beginFrame+stepTick+renderFrame+endFrame creates 1 encoder');
+    assert.equal(submitCount, 1, 'beginFrame+stepTick+renderFrame+endFrame emits 1 queue.submit');
+    assert.ok(computePasses >= 3 && renderPasses === 1);
+
+    // 16x active low-bullet firing (5 bullets/substep): compact 2,560 B bullet writes instead of 270,336 B!
+    frameWrites.length = 0;
+    baseEngine.bullets = Array.from({ length: 5 }, (_, i) => ({ x: 100 + i * 20, y: 200, vx: 1, vy: 0, _gpuId: i + 1, dead: false }));
+    fEng.beginFrame();
+    for (let s = 0; s < 16; s++) fEng.packSubStep(s, baseEngine);
+    fEng.commitSubSteps(16);
+    fEng.renderFrame(baseEngine, targetView);
+    fEng.endFrame();
+    const bulletBytes16x = frameWrites
+      .filter((w) => w.buf === fEng.bulletStepUniformBuf)
+      .reduce((acc, w) => acc + w.byteLen, 0);
+    assert.equal(bulletBytes16x, 16 * 5 * 32, '16x low-bullet firing uploads only 16 * 5 * 32 = 2,560 B');
+
+    // Back-to-back commitSubSteps inside beginFrame flushes prior encoder BEFORE writing new step uniforms
+    events.length = 0;
+    fEng.beginFrame();
+    fEng.stepTick(baseEngine);
+    fEng.stepTick(baseEngine);
+    fEng.endFrame();
+    const firstSubmitIdx = events.findIndex((e) => e.type === 'submit');
+    const secondStepWriteIdx = events.findIndex((e, idx) => idx > firstSubmitIdx && e.type === 'write' && e.buf === fEng.stepUniformBuf);
+    const firstStepWriteIdx = events.findIndex((e) => e.type === 'write' && e.buf === fEng.stepUniformBuf);
+    assert.ok(firstSubmitIdx > firstStepWriteIdx, 'prior encoder submits before second commitSubSteps writes');
+    assert.ok(secondStepWriteIdx > firstSubmitIdx, 'second commitSubSteps writes after prior encoder flush');
+
+    // _ensureRockCapacity flushes open _pendingFrameEnc BEFORE destroying old rockBufs
+    events.length = 0;
+    fEng.prepareLayout = {};
+    fEng.rebaseCompactLayout = {};
+    fEng.countBucketsLayout = {};
+    fEng.prefixSumBucketsLayout = {};
+    fEng.scatterBucketsLayout = {};
+    fEng.activePrepLayout = {};
+    fEng.findWinnersLayout = {};
+    fEng.stepLayout0 = {};
+    fEng.finalizeLayout0 = {};
+    fEng.computeRasterLayout = {};
+    fEng.renderLayout0 = {};
+    fEng.atlasTex = { createView() { return {}; } };
+    fEng.rockRasterTex = { createView() { return {}; } };
+    fEng.atlasView = {};
+    fEng.atlasSampler = {};
+    fEng.rockRowMasksBuf = fakeBuf();
+    fEng.slabCellStartBuf = fakeBuf();
+    fEng.slabCellWriteBuf = fakeBuf();
+    fEng.bulletDeadIdBuf = fakeBuf();
+    fEng.shrapnelBuf = fakeBuf();
+    fEng.shrapnelIndirectBuf = fakeBuf();
+    fEng.renderIndirectBuf = fakeBuf();
+    fEng.renderGpuStateBuf = fakeBuf();
+    fEng.rockRasterTexView = {};
+    fEng.device.createBuffer = () => fakeBuf();
+    fEng.device.createBindGroup = () => ({});
+    let destroyedBeforeSubmit = false;
+    const oldRock0 = {
+      destroy() {
+        if (!events.some((e) => e.type === 'submit')) destroyedBeforeSubmit = true;
+      },
+    };
+    fEng.rockBufs = [oldRock0, fakeBuf()];
+    fEng.beginFrame();
+    fEng.stepTick(baseEngine);
+    fEng.lastKnownRocksAlive = 7000; // > 0.65 * 8192 -> triggers _ensureRockCapacity inside next commitSubSteps
+    fEng.stepTick(baseEngine);
+    fEng.endFrame();
+    assert.equal(destroyedBeforeSubmit, false, '_ensureRockCapacity flushes _pendingFrameEnc before destroying old rockBufs');
+
+    // Standalone stepTick + renderFrame without beginFrame still submits immediately (no leaked encoder)
+    encodersCreated = 0;
+    submitCount = 0;
+    fEng.stepTick(baseEngine);
+    fEng.renderFrame(baseEngine, targetView);
+    assert.equal(encodersCreated, 2);
+    assert.equal(submitCount, 2);
+
+    // beginFrame + stepTick without renderFrame still flushes on endFrame
+    encodersCreated = 0;
+    submitCount = 0;
+    fEng.beginFrame();
+    fEng.stepTick(baseEngine);
+    assert.equal(submitCount, 0);
+    fEng.endFrame();
+    assert.equal(encodersCreated, 1);
+    assert.equal(submitCount, 1);
+    } finally {
+      if (prevMapMode === undefined) delete globalThis.GPUMapMode;
+      else globalThis.GPUMapMode = prevMapMode;
+      if (prevBufUsage === undefined) delete globalThis.GPUBufferUsage;
+      else globalThis.GPUBufferUsage = prevBufUsage;
+    }
   }
 });
 

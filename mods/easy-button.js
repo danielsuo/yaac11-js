@@ -477,9 +477,15 @@ export function createEasyController({
     if (ui && typeof ui.setGpuEasyHook === 'function') {
       ui.setGpuEasyHook({
         active: true,
+        beginFrame: () => {
+          if (typeof gpuEngine.beginFrame === 'function') gpuEngine.beginFrame();
+        },
         renderFrame: () => {
           gpuEngine.renderFrame(engine);
           scoreBridgeHooks?.onGpuFrameRendered?.();
+        },
+        endFrame: () => {
+          if (typeof gpuEngine.endFrame === 'function') gpuEngine.endFrame();
         },
       });
     }
