@@ -14,6 +14,7 @@ export const DEFAULT_CPU_RESERVOIR_WINDOW = 131_072;
 export const DEFAULT_GPU_RESERVOIR_THRESHOLD = 30_000_000;
 export const DEFAULT_GPU_RESERVOIR_WINDOW = 4_000_000;
 export const DEFAULT_GPU_MOBILE_RESERVOIR_WINDOW = 2_000_000;
+export const RESERVOIR_ACCUM_SCALE = 1_000_000_000n;
 
 export const ROCK_KILLS_PER_TIER = Object.freeze({
   64: 10n,
@@ -160,6 +161,7 @@ export class RockReservoir {
     this.seed = 1;
     this.streamSeq = 0;
     this.replenishedTotal = 0n;
+    this.ramKillAccumScaled = 0n;
     this.inFlightBudget = 0n;
     this.budgetQueue = [];
   }
@@ -199,6 +201,7 @@ export class RockReservoir {
     this.perReserveKills = mods.babyRocks ? 1n : 10n;
     this.seed = seed;
     this.replenishedTotal = 0n;
+    this.ramKillAccumScaled = 0n;
     this.inFlightBudget = 0n;
     this.budgetQueue = [];
 
@@ -229,6 +232,7 @@ export class RockReservoir {
 
     this.active = true;
     this.reserveRemaining = reserveRemaining;
+    this.ramKillAccumScaled = reserveRemaining > 0n ? toNonNegBigInt(opts.ramKillAccumScaled, 0n) : 0n;
     this.streamSeq = (opts.streamSeq !== undefined && opts.streamSeq !== null)
       ? (Number(opts.streamSeq) >>> 0)
       : (initialSpawnCount >>> 0);
@@ -271,6 +275,7 @@ export class RockReservoir {
     this.seed = (Number(saved.seed) >>> 0) || 1;
     this.streamSeq = (Number(saved.streamSeq) >>> 0) || 0;
     this.replenishedTotal = toNonNegBigInt(saved.replenishedTotal, 0n);
+    this.ramKillAccumScaled = reserveRemaining > 0n ? toNonNegBigInt(saved.ramKillAccumScaled, 0n) : 0n;
     this.inFlightBudget = 0n;
     this.budgetQueue = [];
     return true;
@@ -292,6 +297,75 @@ export class RockReservoir {
       justMiners: this.justMiners,
       bonusORama: this.bonusORama,
       replenishedTotal: this.replenishedTotal.toString(),
+      ramKillAccumScaled: this.ramKillAccumScaled.toString(),
+    };
+  }
+
+  // Proportionally absorb unspawned reservoir roots when Destructo Shield rams materialized rocks.
+  // Preserves exact wave conservation (materialized + reserve + killed === initial) using fixed-point BigInt
+  // accumulation and respects inFlightBudget so async GPU replenishes can never double-spend reserve roots.
+  absorbShieldRamKills({ ramKills = 0, matAliveBefore = 0, matTotalKillsBefore = null } = {}) {
+    const empty = {
+      rootsAbsorbed: 0n,
+      killsAbsorbed: 0n,
+      scoreDelta: 0n,
+      bySize: { 64: 0n, 48: 0n, 32: 0n, 24: 0n },
+    };
+    if (!this.active || this.reserveRemaining <= 0n) {
+      this.ramKillAccumScaled = 0n;
+      return empty;
+    }
+    const availableReserve = this.reserveRemaining > this.inFlightBudget
+      ? (this.reserveRemaining - this.inFlightBudget)
+      : 0n;
+    if (availableReserve <= 0n) return empty;
+    const rk = toNonNegBigInt(ramKills, 0n);
+    if (rk <= 0n) return empty;
+
+    const perRoot = this.perReserveKills;
+    const resKillsRem = availableReserve * perRoot;
+    const matKillsDenom = matTotalKillsBefore !== null && matTotalKillsBefore !== undefined
+      ? toNonNegBigInt(matTotalKillsBefore, 0n)
+      : (toNonNegBigInt(matAliveBefore, 0n) * perRoot);
+    const safeDenom = matKillsDenom > 0n ? matKillsDenom : rk;
+
+    const deltaKillsScaled = (rk * resKillsRem * RESERVOIR_ACCUM_SCALE) / safeDenom;
+    const totalKillsScaled = this.ramKillAccumScaled + deltaKillsScaled;
+    const rootUnitScaled = perRoot * RESERVOIR_ACCUM_SCALE;
+    let rootsAbsorbed = totalKillsScaled / rootUnitScaled;
+    let nextAccumScaled = totalKillsScaled % rootUnitScaled;
+
+    if (rootsAbsorbed >= availableReserve) {
+      rootsAbsorbed = availableReserve;
+      nextAccumScaled = 0n;
+    }
+
+    this.ramKillAccumScaled = nextAccumScaled;
+    if (rootsAbsorbed <= 0n) return empty;
+
+    this.reserveRemaining -= rootsAbsorbed;
+    if (this.reserveRemaining === 0n) {
+      this.ramKillAccumScaled = 0n;
+    }
+
+    if (this.babyRocks) {
+      return {
+        rootsAbsorbed,
+        killsAbsorbed: rootsAbsorbed,
+        scoreDelta: rootsAbsorbed * 250n,
+        bySize: { 64: 0n, 48: 0n, 32: 0n, 24: rootsAbsorbed },
+      };
+    }
+    return {
+      rootsAbsorbed,
+      killsAbsorbed: rootsAbsorbed * 10n,
+      scoreDelta: rootsAbsorbed * 1900n,
+      bySize: {
+        64: rootsAbsorbed,
+        48: rootsAbsorbed,
+        32: rootsAbsorbed * 2n,
+        24: rootsAbsorbed * 6n,
+      },
     };
   }
 

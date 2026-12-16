@@ -580,6 +580,7 @@ export function parseFullSavePayload(raw) {
         justMiners: Boolean(rawRes.justMiners ?? eng.justMiners),
         bonusORama: Boolean(rawRes.bonusORama ?? eng.bonusORama),
         replenishedTotal: toNonNegativeBigInt(rawRes.replenishedTotal).toString(),
+        ramKillAccumScaled: toNonNegativeBigInt(rawRes.ramKillAccumScaled).toString(),
         compactO1: Boolean(rawRes.compactO1),
       };
     })(),
@@ -625,7 +626,7 @@ export function parseFullSavePayload(raw) {
       bulletsFired: intRange(tel.combat?.bulletsFired, 0, 1e9, 0),
       bulletsHit: intRange(tel.combat?.bulletsHit, 0, 1e9, 0),
       bulletKills: intRange(tel.combat?.bulletKills, 0, 1e9, 0),
-      shieldRamKills: intRange(tel.combat?.shieldRamKills, 0, 1e9, 0),
+      shieldRamKills: serializeJsonCount(tel.combat?.shieldRamKills),
     },
     bonuses: {
       total: intRange(tel.bonuses?.total, 0, 1e9, 0),
@@ -710,6 +711,7 @@ export function captureFullSaveState(engine, stats) {
         justMiners: Boolean(activeRes.justMiners ?? engine.justMiners),
         bonusORama: Boolean(activeRes.bonusORama ?? engine.bonusORama),
         replenishedTotal: toNonNegativeBigInt(activeRes.replenishedTotal).toString(),
+        ramKillAccumScaled: toNonNegativeBigInt(activeRes.ramKillAccumScaled).toString(),
         compactO1: true,
       };
     } else {
@@ -727,6 +729,7 @@ export function captureFullSaveState(engine, stats) {
         justMiners: Boolean(activeRes.justMiners ?? engine.justMiners),
         bonusORama: Boolean(activeRes.bonusORama ?? engine.bonusORama),
         replenishedTotal: toNonNegativeBigInt(activeRes.replenishedTotal).toString(),
+        ramKillAccumScaled: toNonNegativeBigInt(activeRes.ramKillAccumScaled).toString(),
         compactO1: false,
       };
     }
@@ -1134,7 +1137,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     };
   }
 
-  const spawnCpuReservoirWave = (waveN, { overrideReserve = null, overrideSeed = null, overrideStreamSeq = null, skipInitialSpawn = false } = {}) => {
+  const spawnCpuReservoirWave = (waveN, { overrideReserve = null, overrideSeed = null, overrideStreamSeq = null, overrideRamKillAccumScaled = null, skipInitialSpawn = false } = {}) => {
     const mods = computeWaveModifiersBigInt(waveN);
     let msg = `WAVE ${formatCount(waveN)}`;
     engine.fastRocks = mods.fastRocks;
@@ -1201,6 +1204,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       seed,
       initialMaterialized: spawnN,
       reserveRemaining: nextReserve,
+      ramKillAccumScaled: overrideRamKillAccumScaled ?? 0n,
       streamSeq: (startSeq + spawnN) >>> 0,
     });
     cpuReservoir = r;
@@ -1268,13 +1272,22 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       const gpuRes = engine._gpuEasyBridge.getReservoirInfo?.();
       if (gpuRes?.active) {
         const totalAlive = toNonNegativeBigInt(gpuRes.totalAlive);
+        const totalKills = toNonNegativeBigInt(gpuRes.totalKillsRemaining ?? totalAlive);
         const liveOut = totalAlive <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(totalAlive) : totalAlive;
+        const totalOut = totalKills <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(totalKills) : totalKills;
+        const resRem = toNonNegativeBigInt(gpuRes.reserveRemaining);
+        const resRemOut = resRem <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(resRem) : resRem;
         return {
           live: liveOut,
-          total: liveOut,
+          total: totalOut,
           materializedLive: Math.max(0, Math.trunc(Number(gpuRes.materializedAlive) || 0)),
-          reserveRemaining: toNonNegativeBigInt(gpuRes.reserveRemaining),
-          bySize: { 64: 0, 48: 0, 32: 0, 24: 0 },
+          reserveRemaining: resRem,
+          bySize: {
+            64: gpuRes.babyRocks ? 0 : resRemOut,
+            48: 0,
+            32: 0,
+            24: gpuRes.babyRocks ? resRemOut : 0,
+          },
           gpuMode: true,
           reservoirActive: true,
         };
@@ -1518,7 +1531,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         24: toSafeCount(t.rocks?.[24]),
       },
       aliens: { ...t.aliens },
-      combat: { ...t.combat },
+      combat: {
+        ...t.combat,
+        shieldRamKills: toSafeCount(t.combat?.shieldRamKills),
+      },
       bonuses: { ...t.bonuses },
     };
     score = toNonNegativeBigInt(t.score);
@@ -1822,6 +1838,27 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     };
   }
 
+  const applyCpuReserveAbsorption = (absorbed) => {
+    if (!absorbed || absorbed.rootsAbsorbed <= 0n) return;
+    if (absorbed.scoreDelta > 0n) {
+      score += absorbed.scoreDelta;
+      const stockVal = Number(score > STOCK_MAX_SCORE ? STOCK_MAX_SCORE : score);
+      if (origSetScore) origSetScore(stockVal);
+      else if (engine) engine.score = stockVal;
+      if (engine) engine.scoreDirty = true;
+      updateBestIfNeeded();
+    }
+    if (absorbed.killsAbsorbed > 0n) {
+      counters.rocks.total = addCounterPreserveInt(counters.rocks.total, absorbed.killsAbsorbed);
+      counters.rocks[64] = addCounterPreserveInt(counters.rocks[64], absorbed.bySize[64]);
+      counters.rocks[48] = addCounterPreserveInt(counters.rocks[48], absorbed.bySize[48]);
+      counters.rocks[32] = addCounterPreserveInt(counters.rocks[32], absorbed.bySize[32]);
+      counters.rocks[24] = addCounterPreserveInt(counters.rocks[24], absorbed.bySize[24]);
+      counters.combat.shieldRamKills = addCounterPreserveInt(counters.combat.shieldRamKills, absorbed.killsAbsorbed);
+    }
+    syncCpuReservoirToEngine();
+  };
+
   if (origDestroyRock) {
     engine._destroyRock = function wrappedDestroyRock(rock, awardScore, impactSource = null) {
       const pool = engine?._rockPool;
@@ -1829,6 +1866,22 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
       const wasAlive = Boolean(rock && !rock.dead);
       const eligible = Boolean(wasAlive && awardScore);
       const size = rock ? rock.size : 0;
+      const canAbsorb = Boolean(
+        eligible &&
+        !impactSource &&
+        cpuReservoir &&
+        cpuReservoir.active &&
+        cpuReservoir.reserveRemaining > 0n &&
+        !engine?._gpuEasyBridge?.isActive?.()
+      );
+      if (canAbsorb && lenBefore >= 0 && (rocksLeftDirty || lenBefore !== cachedRocksLen || (Number(engine?.wave) || 0) !== cachedRocksWave)) {
+        cachedRocksLeft = computeRocksLeft(engine);
+        cachedRocksLen = lenBefore;
+        cachedRocksWave = Number(engine?.wave) || 0;
+        rocksLeftDirty = false;
+      }
+      const matAliveBefore = canAbsorb ? cachedRocksLeft.live : 0;
+      const matTotalBefore = canAbsorb ? cachedRocksLeft.total : 0;
       const canDecrementEarly = wasAlive && !rocksLeftDirty && lenBefore === cachedRocksLen && lenBefore >= 0;
       if (canDecrementEarly) {
         const rem = ROCK_REMAINING_KILLS[size] || 0;
@@ -1852,7 +1905,15 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         if (impactSource) {
           counters.combat.bulletKills++;
         } else {
-          counters.combat.shieldRamKills++;
+          counters.combat.shieldRamKills = addCounterPreserveInt(counters.combat.shieldRamKills, 1);
+          if (canAbsorb) {
+            const absorbed = cpuReservoir.absorbShieldRamKills({
+              ramKills: 1,
+              matAliveBefore,
+              matTotalKillsBefore: matTotalBefore,
+            });
+            applyCpuReserveAbsorption(absorbed);
+          }
         }
         if (stepDepth === 0) emit(false, { allowThrottle: true });
       } else if (wasAlive && rock && rock.dead) {
@@ -1870,6 +1931,21 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         return origDestroyRocksBatch(indices, awardScore);
       }
       const lenBefore = pool.length;
+      const canAbsorb = Boolean(
+        awardScore &&
+        cpuReservoir &&
+        cpuReservoir.active &&
+        cpuReservoir.reserveRemaining > 0n &&
+        !engine?._gpuEasyBridge?.isActive?.()
+      );
+      if (canAbsorb && (rocksLeftDirty || lenBefore !== cachedRocksLen || (Number(engine?.wave) || 0) !== cachedRocksWave)) {
+        cachedRocksLeft = computeRocksLeft(engine);
+        cachedRocksLen = lenBefore;
+        cachedRocksWave = Number(engine?.wave) || 0;
+        rocksLeftDirty = false;
+      }
+      const matAliveBefore = canAbsorb ? cachedRocksLeft.live : 0;
+      const matTotalBefore = canAbsorb ? cachedRocksLeft.total : 0;
       batchTierCounts[4] = 0;
       const killed = origDestroyRocksBatch(indices, awardScore, batchTierCounts);
       const lenAfter = pool.length;
@@ -1912,7 +1988,15 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         } else {
           counters.rocks.total = addCounterPreserveInt(counters.rocks.total, killed);
         }
-        counters.combat.shieldRamKills += killed;
+        counters.combat.shieldRamKills = addCounterPreserveInt(counters.combat.shieldRamKills, killed);
+        if (canAbsorb) {
+          const absorbed = cpuReservoir.absorbShieldRamKills({
+            ramKills: killed,
+            matAliveBefore,
+            matTotalKillsBefore: matTotalBefore,
+          });
+          applyCpuReserveAbsorption(absorbed);
+        }
         if (stepDepth === 0) emit(false, { allowThrottle: true });
       } else if (killed > 0 && stepDepth === 0) {
         emit(false, { allowThrottle: true });
@@ -1979,7 +2063,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
         else if (a.alienKind === AlienKind.HEFTY) counters.aliens.hefty++;
 
         if (ramKilledAliens.has(a)) {
-          counters.combat.shieldRamKills++;
+          counters.combat.shieldRamKills = addCounterPreserveInt(counters.combat.shieldRamKills, 1);
           ramKilledAliens.delete(a);
         } else {
           counters.combat.bulletKills++;
@@ -2018,7 +2102,10 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
     engine._gpuEasyBridge.attachScoreHooks({
       applyGpuSyncDelta(folded) {
         if (!folded) return;
-        const delta = toNonNegativeBigInt(folded.deltaScore);
+        const abs = folded.absorbedReserve || null;
+        const absKills = toNonNegativeBigInt(abs?.killsAbsorbed);
+        const absBySize = abs?.bySize || {};
+        const delta = toNonNegativeBigInt(folded.deltaScoreBigInt ?? folded.deltaScore);
         if (delta > 0n) {
           score += delta;
           const stockVal = Number(score > STOCK_MAX_SCORE ? STOCK_MAX_SCORE : score);
@@ -2028,13 +2115,16 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
           updateBestIfNeeded();
         }
         const k = folded.kills || {};
-        counters.rocks[64] = addCounterPreserveInt(counters.rocks[64], Number(k[64] || 0));
-        counters.rocks[48] = addCounterPreserveInt(counters.rocks[48], Number(k[48] || 0));
-        counters.rocks[32] = addCounterPreserveInt(counters.rocks[32], Number(k[32] || 0));
-        counters.rocks[24] = addCounterPreserveInt(counters.rocks[24], Number(k[24] || 0));
-        counters.rocks.total = addCounterPreserveInt(counters.rocks.total, Number(k.total || 0));
+        counters.rocks[64] = addCounterPreserveInt(counters.rocks[64], BigInt(Number(k[64] || 0)) + toNonNegativeBigInt(absBySize[64]));
+        counters.rocks[48] = addCounterPreserveInt(counters.rocks[48], BigInt(Number(k[48] || 0)) + toNonNegativeBigInt(absBySize[48]));
+        counters.rocks[32] = addCounterPreserveInt(counters.rocks[32], BigInt(Number(k[32] || 0)) + toNonNegativeBigInt(absBySize[32]));
+        counters.rocks[24] = addCounterPreserveInt(counters.rocks[24], BigInt(Number(k[24] || 0)) + toNonNegativeBigInt(absBySize[24]));
+        counters.rocks.total = addCounterPreserveInt(counters.rocks.total, BigInt(Number(k.total || 0)) + absKills);
         counters.combat.bulletKills += Number(folded.bulletKills || 0);
-        counters.combat.shieldKills += Number(folded.shieldKills || 0);
+        counters.combat.shieldRamKills = addCounterPreserveInt(
+          counters.combat.shieldRamKills,
+          BigInt(Number(folded.shieldKills || 0)) + absKills
+        );
         counters.combat.bulletsHit += Number(folded.bulletsHit || 0);
         counters.peakRocks = maxCountPreserveInt(counters.peakRocks, Number(folded.rocksAlive || 0));
         rocksLeftDirty = true;
@@ -2095,6 +2185,7 @@ export function createUnboundedScoreController({ engine, ui, storage, win, now, 
             overrideReserve: totalRem,
             overrideSeed: gpuResInfo?.seed ?? null,
             overrideStreamSeq: gpuResInfo?.streamSeq ?? null,
+            overrideRamKillAccumScaled: gpuResInfo?.ramKillAccumScaled ?? null,
           });
           rocksLeftDirty = true;
         } else if (origInitWave) {

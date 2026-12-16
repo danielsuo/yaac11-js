@@ -18,6 +18,7 @@ import {
   DEFAULT_GPU_MOBILE_RESERVOIR_WINDOW,
   DEFAULT_GPU_RESERVOIR_THRESHOLD,
   DEFAULT_GPU_RESERVOIR_WINDOW,
+  ROCK_KILLS_PER_TIER,
   RockReservoir,
   toWaveBigInt,
 } from './rock-reservoir.js';
@@ -220,6 +221,7 @@ export class WebGPUEasyEngine {
     this.lastKnownRocksAlive = 0;
     this.lastKnownTailCount = 0;
     this.lastKnownDeadCount = 0;
+    this.materializedTotalKills = 0n;
     this._waveInitialRocks = 0;
     this._lastSyncRocksAlive = 0;
     this._lastSyncKills = 0;
@@ -298,11 +300,17 @@ export class WebGPUEasyEngine {
   }
 
   getReservoirInfo() {
+    const matAlive = BigInt(Math.max(0, Math.trunc(Number(this.lastKnownRocksAlive) || 0)));
+    const matKills = this.materializedTotalKills > matAlive ? this.materializedTotalKills : matAlive;
     return {
       active: this.reservoir.active,
       wave: this.currentWave,
       materializedAlive: this.lastKnownRocksAlive,
+      materializedTotalKills: matKills,
       reserveRemaining: this.reservoir.reserveRemaining,
+      totalAlive: matAlive + this.reservoir.reserveRemaining,
+      totalKillsRemaining: matKills + this.reservoir.reserveRemaining * this.reservoir.perReserveKills,
+      threshold: this.reservoir.threshold,
       windowSize: this.reservoir.windowSize,
       babyRocks: this.reservoir.babyRocks,
       fastRocks: this.reservoir.fastRocks,
@@ -310,6 +318,8 @@ export class WebGPUEasyEngine {
       bonusORama: this.reservoir.bonusORama,
       perReserveKills: this.reservoir.perReserveKills,
       totalInitial: this.reservoir.totalInitial,
+      replenishedTotal: this.reservoir.replenishedTotal,
+      ramKillAccumScaled: this.reservoir.ramKillAccumScaled,
       seed: this.reservoir.seed,
       streamSeq: this.reservoir.streamSeq,
     };
@@ -1169,6 +1179,7 @@ export class WebGPUEasyEngine {
     const fastRocks = this.reservoir.fastRocks;
     this.waveMaxHalf = babyRocks ? 12 : 32;
     this._resetGpuBuffersForWave(count);
+    this.materializedTotalKills = BigInt(count) * this.reservoir.perReserveKills;
 
     const dev = this.device;
     this._spawnU32[0] = Number(wBig & 0xffffffffn) >>> 0;
@@ -1241,6 +1252,7 @@ export class WebGPUEasyEngine {
 
     this.currentWave = Math.max(1, Math.trunc(Number(waveNum) || 1)) >>> 0;
     let maxSz = 0;
+    let matTotalKills = 0n;
     if (pool) {
       const len = pool.length;
       const packed = pool.packed;
@@ -1251,20 +1263,24 @@ export class WebGPUEasyEngine {
           if (p < 0) continue;
           const sz = unpackRockSize(p);
           if (sz > maxSz) maxSz = sz;
+          matTotalKills += ROCK_KILLS_PER_TIER[sz] || 1n;
         } else {
           if (pool.isDead(i)) continue;
           const sz = pool.getSize(i);
           if (sz > maxSz) maxSz = sz;
+          matTotalKills += ROCK_KILLS_PER_TIER[sz] || 1n;
         }
       }
     } else {
       for (let i = 0; i < count; i++) {
         const sz = alive[i].size || 24;
         if (sz > maxSz) maxSz = sz;
+        matTotalKills += ROCK_KILLS_PER_TIER[sz] || 1n;
       }
     }
     this.waveMaxHalf = maxSz > 0 ? (maxSz >> 1) : 32;
     this._resetGpuBuffersForWave(count);
+    this.materializedTotalKills = matTotalKills;
 
     if (count > 0) {
       const buf = new ArrayBuffer(count * ROCK_STRIDE_BYTES);
@@ -1704,10 +1720,33 @@ export class WebGPUEasyEngine {
       if (!accepted) return null;
 
       const folded = foldCounterBlock(view);
-      if (this.reservoir.active) {
-        this.reservoir.settleGpuSync(syncSerial, folded.replenishedCount || 0);
-      }
       const prevAlive = this._lastSyncRocksAlive;
+      const prevMatTotal = this.materializedTotalKills;
+      const spawnedCount = folded.replenishedCount || 0;
+      if (this.reservoir.active) {
+        this.reservoir.settleGpuSync(syncSerial, spawnedCount);
+        if (folded.shieldKills > 0 && this.reservoir.reserveRemaining > 0n) {
+          const absorbed = this.reservoir.absorbShieldRamKills({
+            ramKills: folded.shieldKills,
+            matAliveBefore: prevAlive,
+            matTotalKillsBefore: prevMatTotal,
+          });
+          if (absorbed.rootsAbsorbed > 0n) {
+            folded.absorbedReserve = absorbed;
+            folded.deltaScoreBigInt = BigInt(folded.deltaScore || 0) + absorbed.scoreDelta;
+          }
+        }
+        const perRoot = this.reservoir.perReserveKills;
+        let nextMatTotal = prevMatTotal - BigInt(folded.kills?.total || 0) + BigInt(spawnedCount) * perRoot;
+        const minPossible = BigInt(folded.rocksAlive);
+        if (nextMatTotal < minPossible) nextMatTotal = minPossible;
+        this.materializedTotalKills = nextMatTotal;
+      } else {
+        let nextMatTotal = prevMatTotal - BigInt(folded.kills?.total || 0);
+        const minPossible = BigInt(folded.rocksAlive);
+        if (nextMatTotal < minPossible) nextMatTotal = minPossible;
+        this.materializedTotalKills = nextMatTotal;
+      }
       this.lastKnownRocksAlive = folded.rocksAlive;
       this._lastSyncRocksAlive = folded.rocksAlive;
       this._lastSyncKills = folded.kills?.total || 0;
